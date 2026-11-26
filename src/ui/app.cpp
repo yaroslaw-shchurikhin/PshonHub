@@ -301,13 +301,15 @@ void app_t::add_input(const std::string& text, std::string_view mode) {
         notify("Сначала войдите в комнату", toast_level_t::warning);
         return;
     }
-    ++m_adding;
+    const uint64_t id = m_next_add++;
+    m_pending_adds.push_back({id, nullptr, time::steady_ms()});
     const std::string mode_copy(mode);
-    m_media->resolve_input(input, [this, mode_copy, alive = m_alive](result_t<std::vector<media_item_t>> items) {
+    auto cancel = m_media->resolve_input(input, [this, id, mode_copy, alive = m_alive](
+                                                    result_t<std::vector<media_item_t>> items) {
         if (!*alive) {
             return;
         }
-        --m_adding;
+        std::erase_if(m_pending_adds, [id](const pending_add_t& p) { return p.m_id == id; });
         if (!items) {
             notify(items.error().m_message, toast_level_t::error);
             return;
@@ -317,6 +319,30 @@ void app_t::add_input(const std::string& text, std::string_view mode) {
             notify(std::format("Добавлено элементов: {}", items->size()), toast_level_t::success);
         }
     });
+    // Колбэк мог уже выполниться синхронно (ссылка не распознана) — тогда записи нет.
+    for (auto& pending : m_pending_adds) {
+        if (pending.m_id == id) {
+            pending.m_cancel = std::move(cancel);
+        }
+    }
+}
+
+int64_t app_t::adding_elapsed_ms() const {
+    int64_t oldest = time::steady_ms();
+    for (const auto& pending : m_pending_adds) {
+        oldest = std::min(oldest, pending.m_started_ms);
+    }
+    return time::steady_ms() - oldest;
+}
+
+void app_t::cancel_adding() {
+    // Отмена прерывает запущенный yt-dlp; отменённая операция колбэк не вызывает.
+    for (auto& pending : m_pending_adds) {
+        if (pending.m_cancel) {
+            pending.m_cancel->cancel();
+        }
+    }
+    m_pending_adds.clear();
 }
 
 void app_t::add_items(const std::vector<media_item_t>& items, std::string_view mode) {

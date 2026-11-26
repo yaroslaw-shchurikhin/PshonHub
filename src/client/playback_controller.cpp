@@ -34,6 +34,10 @@ playback_controller_t::~playback_controller_t() {
     }
 }
 
+int64_t playback_controller_t::resolving_ms() const {
+    return m_phase == local_phase_t::resolving ? time::steady_ms() - m_resolve_started_ms : 0;
+}
+
 bool playback_controller_t::is_live() const {
     if (m_request) {
         return m_request->m_is_live;
@@ -139,6 +143,7 @@ void playback_controller_t::resolve(const media_item_t& item, double start, bool
     if (!keep_phase) {
         m_phase = local_phase_t::resolving;
     }
+    m_resolve_started_ms = time::steady_ms();
     media::playback_preferences_t prefs = m_hooks.m_preferences ? m_hooks.m_preferences() : media::playback_preferences_t{};
     if (!m_quality_override.empty()) {
         prefs.m_quality = m_quality_override;

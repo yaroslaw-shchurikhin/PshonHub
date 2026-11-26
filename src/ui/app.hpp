@@ -102,7 +102,9 @@ public:
 
     // Очередь и поиск
     void add_input(const std::string& text, std::string_view mode);
-    bool adding() const { return m_adding > 0; }
+    bool adding() const { return !m_pending_adds.empty(); }
+    int64_t adding_elapsed_ms() const; // сколько ждёт самая старая операция добавления
+    void cancel_adding();
     void add_items(const std::vector<media_item_t>& items, std::string_view mode);
     void run_search();
     search_state_t& search() { return m_search; }
@@ -175,7 +177,13 @@ private:
     search_state_t m_search;
     deps_state_t m_deps_state;
     std::deque<toast_t> m_toasts;
-    int m_adding = 0;
+    struct pending_add_t {
+        uint64_t m_id = 0;
+        std::shared_ptr<cancel_source_t> m_cancel;
+        int64_t m_started_ms = 0;
+    };
+    std::vector<pending_add_t> m_pending_adds;
+    uint64_t m_next_add = 1;
     std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
 };
 

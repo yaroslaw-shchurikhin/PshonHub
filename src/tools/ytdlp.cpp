@@ -84,7 +84,9 @@ result_t<nlohmann::json> ytdlp_t::dump_json(const std::string& url, const std::v
     }
     std::vector<std::string> args = {
         "--dump-single-json", "--no-warnings", "--no-progress", "--ignore-config", "--no-cache-dir",
-        "--encoding", "utf-8", "--socket-timeout", "20",
+        // Короткий сетевой таймаут и без повторов извлечения: если сайт недоступен (блокировка,
+        // нерабочий прокси), пользователь узнаёт об этом за секунды, а не через минуту.
+        "--encoding", "utf-8", "--socket-timeout", "8", "--extractor-retries", "0",
     };
     if (!config.m_js_runtime.empty()) {
         args.push_back("--js-runtimes");
@@ -109,6 +111,10 @@ result_t<nlohmann::json> ytdlp_t::dump_json(const std::string& url, const std::v
     log::debug(k_log, "resolving {}", url);
     auto result = run_process(config.m_executable, args, options);
     if (!result) {
+        if (result.error().m_code == errc_t::timeout) {
+            return make_error(errc_t::timeout, "Сервис не ответил вовремя — проверьте подключение к интернету и прокси "
+                                               "(Настройки → Сеть и прокси).");
+        }
         return result.error();
     }
     if (result->m_exit_code != 0) {

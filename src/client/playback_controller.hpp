@@ -69,6 +69,8 @@ public:
 
     local_phase_t phase() const { return m_phase; }
     const std::string& error() const { return m_error; }
+    // Сколько длится текущее получение потока (для индикации в интерфейсе).
+    int64_t resolving_ms() const;
     const media::playback_request_t* request() const { return m_request ? &*m_request : nullptr; }
     const std::string& current_subtitle() const { return m_subtitle_id; }
     const sync_diagnostics_t& diagnostics() const { return m_diag; }
@@ -101,6 +103,7 @@ private:
     std::optional<media::playback_request_t> m_request;
     std::shared_ptr<cancel_source_t> m_resolve_cancel;
     uint64_t m_load_generation = 0;
+    int64_t m_resolve_started_ms = 0;
     local_phase_t m_phase = local_phase_t::idle;
     std::string m_error;
     std::string m_quality_override;

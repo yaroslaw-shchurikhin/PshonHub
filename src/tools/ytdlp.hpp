@@ -20,7 +20,7 @@ struct ytdlp_config_t {
     std::filesystem::path m_js_runtime;      // путь к deno/node/bun (пусто — не найден)
     std::string m_js_runtime_name;           // "deno", "node", "bun"
     bool m_allow_remote_components = false;  // --remote-components ejs:github
-    std::chrono::seconds m_timeout{60};
+    std::chrono::seconds m_timeout{45};
 };
 
 // Обёртка над yt-dlp: формирует аргументы, запускает процесс, разбирает JSON и

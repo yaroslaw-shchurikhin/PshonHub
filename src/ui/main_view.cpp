@@ -377,7 +377,7 @@ void draw_placeholder(app_t& app, main_ui_state_t& state, ImVec2 min, ImVec2 max
     } else if (pb.phase() == client::local_phase_t::error) {
         text = pb.error();
     } else if (pb.phase() == client::local_phase_t::resolving) {
-        text = "Получение потока…";
+        text = std::format("Получение потока… {} с", pb.resolving_ms() / 1000);
     } else {
         text = "Загрузка…";
     }
@@ -686,11 +686,18 @@ void draw_queue_tab(app_t& app, main_ui_state_t& state) {
                                                 ImGuiInputTextFlags_EnterReturnsTrue);
     ImGui::SameLine();
     if (app.adding()) {
-        spinner("##adding", tok::spinner, color(palette().m_accent));
+        if (icon_button("##cancel_add", icon_t::close, {.m_size = tok::icon_lg, .m_tooltip = "Отменить добавление"})) {
+            app.cancel_adding();
+        }
     } else if (icon_button("##add", icon_t::plus, {.m_size = tok::icon_lg, .m_tooltip = "Добавить в очередь", .m_disabled = !can_edit}) ||
                (enter && can_edit)) {
         app.add_input(state.m_add_link.data(), "end");
         state.m_add_link[0] = '\0';
+    }
+    if (app.adding()) {
+        spinner("##adding", tok::spinner, color(palette().m_accent));
+        ImGui::SameLine();
+        text_dim(std::format("Получение сведений о видео… {} с", app.adding_elapsed_ms() / 1000));
     }
     const auto& items = room.room().m_queue.m_items;
     const std::string& current = room.room().m_playback.m_timeline.m_item_id;
