@@ -49,7 +49,7 @@ openssl_dep = dependency('openssl', version : '>=3.0')
 
 asio_args = ['-DBOOST_ASIO_NO_DEPRECATED']
 if host_system == 'windows'
-  asio_deps = [cpp.find_library('ws2_32'), cpp.find_library('mswsock'), cpp.find_library('crypt32')]
+  asio_deps = [cpp.find_library('ws2_32'), cpp.find_library('mswsock'), cpp.find_library('crypt32'), cpp.find_library('bcrypt')]
 else
   asio_deps = []
 endif
