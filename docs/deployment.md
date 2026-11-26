@@ -18,13 +18,15 @@ docker compose -f deploy/docker-compose.yml up -d
 ### TLS (wss://) через Caddy
 
 ```bash
-PSHONHUB_DOMAIN=watch.example.com docker compose -f deploy/docker-compose.yml --profile tls up -d
+PSHONHUB_DOMAIN=watch.example.com docker compose -f deploy/docker-compose.tls.yml up -d
 ```
 
-Caddy получает сертификат Let's Encrypt (нужны открытые порты 80/443 и DNS-запись на сервер) и
-проксирует `/ws`. Адрес для клиентов: `wss://watch.example.com/ws`. Сервер запускается с
-`--trust-forwarded-for`, чтобы лимиты по IP работали за прокси; **не включайте этот флаг**, если сервер
-доступен напрямую — заголовок можно подделать. В режиме TLS имеет смысл не публиковать порт 8787 наружу.
+Отдельный файл Compose: Caddy получает сертификат Let's Encrypt (нужны открытые порты 80/443 и DNS-запись
+на сервер) и проксирует `/ws`, `/api/*`, `/assets/*`, `/health`. Адрес для клиентов: `wss://watch.example.com/ws`.
+Порт сервера в этом варианте наружу **не публикуется** — к нему можно попасть только через Caddy, поэтому
+сервер запускается с `--trust-forwarded-for` и берёт IP клиента для лимитов из `X-Forwarded-For`
+(Caddy не доверяет этому заголовку от клиентов и выставляет его сам). В обычном `docker-compose.yml` порт
+опубликован напрямую, и флаг **не используется**: иначе любой клиент мог бы подставить чужой IP.
 
 ## Без Docker
 

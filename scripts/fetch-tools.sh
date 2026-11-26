@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Загрузка внешних инструментов для поставки вместе с приложением:
-# официальная standalone-сборка yt-dlp (с проверкой SHA-256) и deno.
+# официальные сборки yt-dlp и deno, обе с проверкой SHA-256 по файлам контрольных сумм релизов.
 # Использование: scripts/fetch-tools.sh <macos|linux|windows> <каталог>
 set -euo pipefail
 
@@ -27,6 +27,10 @@ target_name=$( [ "$os" = windows ] && echo yt-dlp.exe || echo yt-dlp )
 [ "$ytdlp" = "$target_name" ] || mv "$dir/$ytdlp" "$dir/$target_name"
 chmod +x "$dir/$target_name"
 
-curl -fsSL -o "$dir/deno.zip" "https://github.com/denoland/deno/releases/latest/download/$deno"
+deno_base=https://github.com/denoland/deno/releases/latest/download
+curl -fsSL -o "$dir/deno.zip" "$deno_base/$deno"
+expected=$(curl -fsSL "$deno_base/$deno.sha256sum" | cut -d' ' -f1)
+actual=$( (sha256sum "$dir/deno.zip" 2>/dev/null || shasum -a 256 "$dir/deno.zip") | cut -d' ' -f1)
+[ -n "$expected" ] && [ "$expected" = "$actual" ] || { echo "deno checksum mismatch" >&2; exit 1; }
 (cd "$dir" && unzip -oq deno.zip && rm deno.zip)
 echo "Инструменты в $dir"

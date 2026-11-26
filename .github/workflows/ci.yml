@@ -6,6 +6,10 @@ on:
     tags: ['v*']
   pull_request:
 
+env:
+  # Тестовый HLS-поток Apple: проверка воспроизведения без YouTube (IP раннеров GitHub часто блокируются).
+  SMOKE_URL: https://devstreaming-cdn.apple.com/videos/streaming/examples/img_bipbop_adv_example_fmp4/master.m3u8
+
 jobs:
   linux:
     name: Linux x86_64 (Ubuntu 26.04)
@@ -17,7 +21,7 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            git ca-certificates g++ meson ninja-build pkg-config file \
+            git ca-certificates curl unzip binutils g++ meson ninja-build pkg-config file \
             libboost-dev libboost-process-dev libboost-filesystem-dev libssl-dev nlohmann-json3-dev \
             libsdl3-dev libmpv-dev libx11-dev libgl-dev libwebp-dev
       - uses: actions/checkout@v4
@@ -27,13 +31,48 @@ jobs:
         run: ninja -C build
       - name: Test
         run: meson test -C build --print-errorlogs
+      - name: Package
+        run: |
+          scripts/fetch-tools.sh linux dist/tools
+          scripts/package-linux.sh build dist
+          tar -czf dist/pshonhub-server-$(grep -m1 "version :" meson.build | sed -E "s/.*'([^']+)'.*/\1/")-linux-x86_64.tar.gz \
+            -C build/src pshonhub-server
       - uses: actions/upload-artifact@v4
         with:
           name: pshonhub-linux-x86_64
-          path: |
-            build/src/app/pshonhub
-            build/src/app/pshonhub-probe
-            build/src/pshonhub-server
+          path: dist/*.tar.gz
+
+  linux-package-test:
+    name: Linux package on a clean system
+    needs: linux
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    steps:
+      - name: Desktop runtime only (no build dependencies)
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates xvfb xauth libgl1 libegl1 libgl1-mesa-dri libgbm1 libdrm2 libvulkan1 \
+            libva2 libva-drm2 libva-x11-2 libva-wayland2 libvdpau1 libx11-6 libxcb1 libxcb-shape0 \
+            libxcb-render0 libxcb-xfixes0 libxext6 libwayland-client0 libwayland-egl1 libwayland-cursor0 \
+            libasound2t64 libfreetype6 libfontconfig1 libexpat1 zlib1g
+      - uses: actions/download-artifact@v4
+        with:
+          name: pshonhub-linux-x86_64
+      - name: Smoke test
+        run: |
+          tar -xzf PshonHub-*-linux-x86_64.tar.gz
+          cd PshonHub-*-linux-x86_64
+          for b in bin/*; do ! LD_LIBRARY_PATH=$PWD/lib ldd "$b" | grep "not found"; done
+          ./share/pshonhub/tools/yt-dlp --version
+          ./share/pshonhub/tools/deno --version
+          ./pshonhub-probe "$SMOKE_URL" --seconds 3
+          HOME=/tmp xvfb-run -a -s "-screen 0 1600x1000x24" ./pshonhub --selftest "$GITHUB_WORKSPACE/shots" --selftest-url "$SMOKE_URL"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: selftest-linux
+          path: shots/*.png
 
   macos:
     name: macOS ARM64
@@ -51,7 +90,18 @@ jobs:
       - name: Test
         run: meson test -C build --print-errorlogs
       - name: Package
-        run: scripts/package-macos.sh build dist
+        run: |
+          scripts/fetch-tools.sh macos dist/tools
+          scripts/package-macos.sh build dist
+      - name: Smoke test the bundle
+        run: |
+          app=dist/PshonHub.app
+          /usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" $app/Contents/Info.plist
+          # Пакет не должен ссылаться на библиотеки Homebrew.
+          ! otool -L $app/Contents/MacOS/PshonHub $app/Contents/Frameworks/*.dylib | grep -E "/opt/homebrew|/usr/local/opt"
+          $app/Contents/Resources/tools/yt-dlp --version
+          $app/Contents/Resources/tools/deno --version
+          $app/Contents/MacOS/pshonhub-probe "$SMOKE_URL" --seconds 3
       - uses: actions/upload-artifact@v4
         with:
           name: pshonhub-macos-arm64
@@ -70,7 +120,7 @@ jobs:
           msystem: UCRT64
           update: true
           install: >-
-            git zip
+            git zip unzip
             mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-meson mingw-w64-ucrt-x86_64-ninja
             mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-boost mingw-w64-ucrt-x86_64-openssl
             mingw-w64-ucrt-x86_64-nlohmann-json mingw-w64-ucrt-x86_64-sdl3 mingw-w64-ucrt-x86_64-mpv
@@ -82,7 +132,18 @@ jobs:
       - name: Test
         run: meson test -C build --print-errorlogs
       - name: Package
-        run: scripts/package-windows.sh build dist
+        run: |
+          scripts/fetch-tools.sh windows dist/tools
+          scripts/package-windows.sh build dist
+      - name: Smoke test the package outside MSYS2
+        shell: cmd
+        run: |
+          set PATH=C:\Windows\System32;C:\Windows
+          cd dist\PshonHub
+          assets\tools\yt-dlp.exe --version || exit /b 1
+          assets\tools\deno.exe --version || exit /b 1
+          pshonhub-probe.exe "%SMOKE_URL%" --seconds 3 || exit /b 1
+          pshonhub-server.exe --help || exit /b 1
       - uses: actions/upload-artifact@v4
         with:
           name: pshonhub-windows-x86_64
@@ -95,6 +156,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build image (runs server tests inside)
         run: docker build -f Dockerfile.server -t pshonhub-server:ci .
+      - name: Compose quick start without a domain
+        run: docker compose -f deploy/docker-compose.yml config >/dev/null
       - name: Smoke test
         run: |
           docker run -d --name ph -p 8787:8787 pshonhub-server:ci

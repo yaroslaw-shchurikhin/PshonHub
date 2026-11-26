@@ -4,6 +4,7 @@
 #include "core/log.hpp"
 #include "core/paths.hpp"
 #include "core/time.hpp"
+#include "image/image.hpp"
 #include "platform/platform.hpp"
 #include "ui/app.hpp"
 #include "ui/gl.hpp"
@@ -24,6 +25,7 @@
 #include <atomic>
 #include <cmath>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <optional>
 
@@ -127,6 +129,22 @@ SDL_WindowID event_window(const SDL_Event& e) {
             return e.window.windowID;
         }
         return 0;
+    }
+}
+
+// Иконка окна (панель задач, переключатель окон) из ресурсов приложения.
+void set_window_icon(SDL_Window* window, const std::filesystem::path& resources) {
+    std::ifstream in(resources / "icons" / "pshonhub.png", std::ios::binary);
+    const std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    auto image = image::decode(as_bytes(data), image_limits_t{});
+    if (!image) {
+        return;
+    }
+    SDL_Surface* surface = SDL_CreateSurfaceFrom(image->m_width, image->m_height, SDL_PIXELFORMAT_RGBA32,
+                                                 image->m_pixels.data(), image->m_width * 4);
+    if (surface) {
+        SDL_SetWindowIcon(window, surface);
+        SDL_DestroySurface(surface);
     }
 }
 
@@ -309,6 +327,7 @@ bool application_t::init() {
     }
 
     restore_main_geometry();
+    set_window_icon(m_main.m_window, m_resources);
     SDL_ShowWindow(m_main.m_window);
     m_main.touch(time::steady_ms()); // несколько первых кадров, пока ImGui стабилизирует раскладку
     m_hotkeys = platform::make_global_hotkeys();
@@ -378,6 +397,7 @@ void application_t::open_pip() {
             return;
         }
         SDL_SetWindowMinimumSize(m_pip.m_window, 200, 112);
+        set_window_icon(m_pip.m_window, m_resources);
         SDL_SetWindowHitTest(m_pip.m_window, pip_hit_test, nullptr);
         const bool positioned = s.m_pip_window.m_x >= 0 && s.m_pip_window.m_y >= 0;
         const SDL_Point saved{s.m_pip_window.m_x + 20, s.m_pip_window.m_y + 20};

@@ -41,13 +41,19 @@ Linux `~/.local/share/PshonHub/PshonHub`. Там же `settings.json` и `pshonh
 
 ## Что поставляется в релизе
 
-Пользователю не нужно ничего собирать:
+Пользователю не нужно ничего собирать и доустанавливать. Пакеты собираются в CI и проверяются там же:
 
-- macOS: `scripts/package-macos.sh` собирает `.app` и через `dylibbundler` кладёт libmpv, FFmpeg, SDL3,
-  OpenSSL и их зависимости в `Contents/Frameworks`; `scripts/fetch-tools.sh macos dist/tools` добавляет
-  yt-dlp и deno в `Contents/Resources/tools`.
-- Windows: `scripts/package-windows.sh` (MSYS2 UCRT64) копирует exe и все DLL из MSYS2.
-- Linux: пока предполагаются пакеты дистрибутива (libmpv, SDL3, Boost); AppImage — в roadmap.
-
-Скрипты упаковки macOS и Windows выполняются в CI и собирают архивы; запуск пакетов на чистой системе
-и `fetch-tools.sh` пока не проверялись (см. roadmap).
+- **macOS** (`scripts/package-macos.sh`): `.app`, в котором `dylibbundler` переносит libmpv, FFmpeg, SDL3,
+  OpenSSL и их зависимости в `Contents/Frameworks`; yt-dlp и Deno — в `Contents/Resources/tools`.
+  `LSMinimumSystemVersion` вычисляется по фактическому `minos` всех исполняемых файлов и библиотек
+  (бинарные пакеты Homebrew собраны под ОС сборочной машины — сейчас macOS 15). Подпись — ad-hoc:
+  сертификата Developer ID и нотаризации нет (см. README, раздел «Установка»).
+- **Windows** (`scripts/package-windows.sh`, MSYS2 UCRT64): exe + все DLL из префикса MSYS2, включая
+  `vulkan-1.dll`, которую импортирует libmpv (берётся из пакета, а не из `System32` сборочной машины);
+  yt-dlp и Deno — в `assets/tools`. В CI пакет запускается с `PATH`, содержащим только каталоги Windows.
+- **Linux** (`scripts/package-linux.sh`): переносимый `tar.gz` с библиотеками из `ldd` и скриптом запуска.
+  Из системы берутся только glibc, OpenGL/EGL/Vulkan/DRM/VA-API (привязаны к драйверам), X11/xcb/Wayland,
+  ALSA и fontconfig. Минимальная glibc записана в файле `REQUIRES_GLIBC` пакета. В CI пакет проверяется на
+  чистом Ubuntu 26.04 без пакетов разработки (самотест под Xvfb).
+- Инструменты скачиваются `scripts/fetch-tools.sh` из официальных релизов yt-dlp и Deno с проверкой
+  SHA-256 по опубликованным контрольным суммам.

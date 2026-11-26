@@ -32,7 +32,14 @@ platform_dep = declare_dependency(link_with : platform_lib, dependencies : platf
 # --- ui: Dear ImGui + SDL3 + OpenGL, точка входа клиента ------------------------------
 imgui_dep = dependency('imgui', fallback : ['imgui', 'imgui_dep'])
 
+client_resources = []
+if host_system == 'windows'
+  client_resources = import('windows').compile_resources('pshonhub.rc',
+    include_directories : include_directories('../../assets/icons'))
+endif
+
 client_exe = executable('pshonhub',
+  client_resources,
   '../ui/main.cpp',
   '../ui/app.cpp',
   '../ui/gl.cpp',

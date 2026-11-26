@@ -1,6 +1,6 @@
-# Развёртывание сервера комнат. По умолчанию — только ws:// на порту 8787.
-# Для wss:// с автоматическим сертификатом Let's Encrypt запустите с профилем tls:
-#   PSHONHUB_DOMAIN=watch.example.com docker compose --profile tls up -d
+# Сервер комнат без TLS: ws://<хост>:8787/ws.
+#   docker compose -f deploy/docker-compose.yml up -d
+# Для wss:// с автоматическим сертификатом используйте deploy/docker-compose.tls.yml.
 services:
   server:
     build:
@@ -8,7 +8,8 @@ services:
       dockerfile: Dockerfile.server
     image: pshonhub-server:latest
     restart: unless-stopped
-    command: ["--listen", "0.0.0.0", "--port", "8787", "--data-dir", "/data", "--trust-forwarded-for"]
+    # Порт опубликован напрямую, поэтому X-Forwarded-For не доверяем: заголовок может подделать любой клиент.
+    command: ["--listen", "0.0.0.0", "--port", "8787", "--data-dir", "/data"]
     ports:
       - "${PSHONHUB_PORT:-8787}:8787"
     volumes:
@@ -21,22 +22,5 @@ services:
         limits:
           memory: 256M
 
-  caddy:
-    image: caddy:2
-    profiles: ["tls"]
-    restart: unless-stopped
-    depends_on: [server]
-    environment:
-      PSHONHUB_DOMAIN: ${PSHONHUB_DOMAIN:?set PSHONHUB_DOMAIN}
-    ports:
-      - "80:80"
-      - "443:443"
-    volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy_data:/data
-      - caddy_config:/config
-
 volumes:
   pshonhub_data:
-  caddy_data:
-  caddy_config:

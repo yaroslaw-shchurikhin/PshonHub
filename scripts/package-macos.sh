@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Сборка PshonHub.app: исполняемый файл, ресурсы, все динамические библиотеки
-# (libmpv, FFmpeg, SDL3 и их зависимости) внутри бандла. Требует dylibbundler.
+# Сборка PshonHub.app: исполняемые файлы, ресурсы, иконка, все динамические библиотеки
+# (libmpv, FFmpeg, SDL3 и их зависимости) и инструменты (yt-dlp, deno) внутри бандла.
+# Требует dylibbundler. Инструменты берутся из <результат>/tools (scripts/fetch-tools.sh).
 # Использование: scripts/package-macos.sh <каталог сборки> <каталог результата>
 set -euo pipefail
 
@@ -8,6 +9,7 @@ build_dir=${1:?build dir}
 out_dir=${2:?output dir}
 root=$(cd "$(dirname "$0")/.." && pwd)
 version=$(grep -m1 "version :" "$root/meson.build" | sed -E "s/.*'([^']+)'.*/\1/")
+arch=$(uname -m)
 
 app="$out_dir/PshonHub.app"
 rm -rf "$app"
@@ -15,7 +17,34 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Framewor
 
 cp "$build_dir/src/app/pshonhub" "$app/Contents/MacOS/PshonHub"
 cp "$build_dir/src/app/pshonhub-probe" "$app/Contents/MacOS/"
-cp -R "$root/assets/fonts" "$app/Contents/Resources/"
+cp -R "$root/assets/fonts" "$root/assets/icons" "$app/Contents/Resources/"
+
+# Иконка .icns из PNG.
+iconset=$(mktemp -d)/PshonHub.iconset
+mkdir -p "$iconset"
+for size in 16 32 128 256 512; do
+  sips -z $size $size "$root/assets/icons/pshonhub.png" --out "$iconset/icon_${size}x${size}.png" >/dev/null
+  double=$((size * 2))
+  [ $double -le 512 ] && sips -z $double $double "$root/assets/icons/pshonhub.png" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+done
+cp "$root/assets/icons/pshonhub.png" "$iconset/icon_512x512@2x.png"
+iconutil -c icns "$iconset" -o "$app/Contents/Resources/PshonHub.icns"
+
+# Перенос зависимостей в Frameworks и переписывание install names.
+dylibbundler -od -b -x "$app/Contents/MacOS/PshonHub" -x "$app/Contents/MacOS/pshonhub-probe" \
+  -d "$app/Contents/Frameworks" -p @executable_path/../Frameworks/ >/dev/null
+
+if [ -d "$out_dir/tools" ]; then
+  mkdir -p "$app/Contents/Resources/tools"
+  cp "$out_dir/tools/yt-dlp" "$out_dir/tools/deno" "$app/Contents/Resources/tools/"
+fi
+
+# Минимальная версия macOS — максимум из LC_BUILD_VERSION всех исполняемых файлов и библиотек:
+# бинарные пакеты Homebrew собраны под версию ОС сборочной машины.
+min_os=$(for f in "$app/Contents/MacOS/"* "$app/Contents/Frameworks/"*; do
+  otool -l "$f" 2>/dev/null | awk '/LC_BUILD_VERSION/{b=1} b&&/minos/{print $2; b=0}'
+done | sort -V | tail -1)
+min_os=${min_os:-11.0}
 
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -23,12 +52,15 @@ cat > "$app/Contents/Info.plist" <<EOF
 <plist version="1.0">
 <dict>
   <key>CFBundleName</key><string>PshonHub</string>
+  <key>CFBundleDisplayName</key><string>PshonHub</string>
   <key>CFBundleIdentifier</key><string>app.pshonhub.client</string>
   <key>CFBundleVersion</key><string>${version}</string>
   <key>CFBundleShortVersionString</key><string>${version}</string>
   <key>CFBundleExecutable</key><string>PshonHub</string>
+  <key>CFBundleIconFile</key><string>PshonHub</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>LSMinimumSystemVersion</key><string>12.0</string>
+  <key>LSMinimumSystemVersion</key><string>${min_os}</string>
+  <key>LSArchitecturePriority</key><array><string>${arch}</string></array>
   <key>NSHighResolutionCapable</key><true/>
   <key>CFBundleURLTypes</key>
   <array><dict>
@@ -39,19 +71,15 @@ cat > "$app/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-# Перенос зависимостей в Frameworks и переписывание install names.
-dylibbundler -od -b -x "$app/Contents/MacOS/PshonHub" -x "$app/Contents/MacOS/pshonhub-probe" \
-  -d "$app/Contents/Frameworks" -p @executable_path/../Frameworks/
+# Ad-hoc подпись после всех изменений: сначала вложенные файлы, затем бандл.
+# Подписи Developer ID и нотаризации нет — Gatekeeper потребует подтверждения при первом запуске.
+find "$app/Contents/Frameworks" "$app/Contents/Resources/tools" -type f 2>/dev/null | while read -r f; do
+  codesign --force --sign - "$f"
+done
+codesign --force --sign - "$app/Contents/MacOS/pshonhub-probe"
+codesign --force --sign - "$app"
+codesign --verify --deep --strict "$app"
 
-# yt-dlp (официальная standalone-сборка, Unlicense) и deno (MIT) кладутся в Resources/tools,
-# если заранее скачаны в dist/tools (см. docs/dependencies.md).
-if [ -d "$out_dir/tools" ]; then
-  mkdir -p "$app/Contents/Resources/tools"
-  cp "$out_dir/tools/"* "$app/Contents/Resources/tools/"
-fi
-
-# Ad-hoc подпись (для распространения нужна подпись Developer ID и нотаризация).
-codesign --force --deep --sign - "$app"
-
-(cd "$out_dir" && zip -qry "PshonHub-${version}-macos-$(uname -m).zip" PshonHub.app)
-echo "Готово: $out_dir/PshonHub-${version}-macos-$(uname -m).zip"
+archive="PshonHub-${version}-macos-${arch}.zip"
+(cd "$out_dir" && rm -f "$archive" && ditto -c -k --keepParent PshonHub.app "$archive")
+echo "macOS ${min_os}+ (${arch}): $out_dir/$archive"
