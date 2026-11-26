@@ -48,4 +48,5 @@ Linux `~/.local/share/PshonHub/PshonHub`. Там же `settings.json` и `pshonh
 - Windows: `scripts/package-windows.sh` (MSYS2 UCRT64) копирует exe и все DLL из MSYS2.
 - Linux: пока предполагаются пакеты дистрибутива (libmpv, SDL3, Boost); AppImage — в roadmap.
 
-Скрипты упаковки подготовлены, но на момент 0.1.0 **не проверялись запуском** (см. roadmap).
+Скрипты упаковки macOS и Windows выполняются в CI и собирают архивы; запуск пакетов на чистой системе
+и `fetch-tools.sh` пока не проверялись (см. roadmap).

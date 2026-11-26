@@ -20,8 +20,8 @@ Discord Watch Together и Rave. Каждый участник сам получ�
 ## Состояние
 
 Первая функциональная версия (0.1.0). Проверено на macOS 27 ARM64 (сборка, тесты, реальное воспроизведение
-YouTube/Twitch/HLS через SOCKS5, PiP) и Linux x86_64/ARM64 в Docker (сборка и тесты). Сборка под Windows
-настроена в CI, но локально не проверялась. Актуальный статус — [docs/roadmap.md](docs/roadmap.md).
+YouTube/Twitch/HLS через SOCKS5, PiP). В CI на Linux, macOS и Windows проходят сборка и все тесты;
+графический клиент на Linux и Windows вручную пока не запускался. Актуальный статус — [docs/roadmap.md](docs/roadmap.md).
 
 ## Быстрый старт
 
