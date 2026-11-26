@@ -102,6 +102,12 @@ jobs:
           $app/Contents/Resources/tools/yt-dlp --version
           $app/Contents/Resources/tools/deno --version
           $app/Contents/MacOS/pshonhub-probe "$SMOKE_URL" --seconds 3
+          $app/Contents/MacOS/PshonHub --selftest "$GITHUB_WORKSPACE/shots" --selftest-url "$SMOKE_URL"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: selftest-macos
+          path: shots/*.png
       - uses: actions/upload-artifact@v4
         with:
           name: pshonhub-macos-arm64

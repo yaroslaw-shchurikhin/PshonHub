@@ -29,7 +29,9 @@ chmod +x "$dir/$target_name"
 
 deno_base=https://github.com/denoland/deno/releases/latest/download
 curl -fsSL -o "$dir/deno.zip" "$deno_base/$deno"
-expected=$(curl -fsSL "$deno_base/$deno.sha256sum" | cut -d' ' -f1)
+# Формат файла суммы различается по платформам (sha256sum или таблица PowerShell в верхнем
+# регистре) — берём первую 64-символьную hex-строку.
+expected=$(curl -fsSL "$deno_base/$deno.sha256sum" | tr -d '\r' | grep -oiE '[0-9a-f]{64}' | head -1 | tr 'A-F' 'a-f')
 actual=$( (sha256sum "$dir/deno.zip" 2>/dev/null || shasum -a 256 "$dir/deno.zip") | cut -d' ' -f1)
 [ -n "$expected" ] && [ "$expected" = "$actual" ] || { echo "deno checksum mismatch" >&2; exit 1; }
 (cd "$dir" && unzip -oq deno.zip && rm deno.zip)
