@@ -100,6 +100,7 @@ inline constexpr float button_xl = 220.0f;
 // Раскладка основного окна
 inline constexpr float topbar_h = 52.0f;
 inline constexpr float topbar_actions_w = 390.0f;
+inline constexpr float topbar_reconnect_w = 120.0f; // добавка к правому блоку: «переподключение» и кнопка
 inline constexpr float sidebar_w = 380.0f;
 inline constexpr float sidebar_max_ratio = 0.45f;
 inline constexpr float controls_h = 110.0f;

@@ -18,7 +18,7 @@ graph TD
   client --> sync
   client --> media[media — интерфейс источников]
   client --> player
-  sources[sources/* — youtube, twitch, direct, local] --> media
+  sources[sources/* — youtube, twitch, web, direct, local] --> media
   sources --> tools[tools — процессы, yt-dlp, зависимости]
   tools --> net
   player --> media
@@ -42,7 +42,7 @@ graph TD
 | server | `src/server` | Boost.Beast WebSocket и HTTP API ресурсов, TLS, `/health`, CLI; `asset_store_t` — контентно-адресуемое хранилище изображений |
 | net | `src/net` | SOCKS5, локальный HTTP→SOCKS5 мост для mpv, HTTP(S)-клиент (GET/POST, фильтр адресов против SSRF), WebSocket-клиент, системные корни TLS, SHA-256; общий для клиента и сервера |
 | image | `src/image` | декодирование PNG/JPEG (stb_image) и WebP (libwebp) после проверки заголовков, уменьшение, размытие |
-| tools | `src/tools` | безопасный запуск процессов, обёртка yt-dlp, поиск/проверка/установка зависимостей |
+| tools | `src/tools` | безопасный запуск процессов, обёртка yt-dlp, поиск/проверка/установка зависимостей (сборка-каталог yt-dlp, распаковка zip) |
 | media | `src/media` | интерфейс `source_t`, возможности, `playback_request_t`, реестр |
 | sources | `src/sources/*` | модули источников, каждый — своя библиотека |
 | player | `src/player` | интерфейсы `player_t` и `gl_video_output_t`, бэкенд libmpv |

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 
 namespace ph::client {
 
@@ -31,6 +32,9 @@ playback_controller_t::playback_controller_t(room_client_t& room, player::player
 playback_controller_t::~playback_controller_t() {
     if (m_resolve_cancel) {
         m_resolve_cancel->cancel(); // прерывает запущенный yt-dlp
+    }
+    if (m_prefetch_cancel) {
+        m_prefetch_cancel->cancel();
     }
 }
 
@@ -172,6 +176,28 @@ void playback_controller_t::resolve(const media_item_t& item, double start, bool
     });
 }
 
+void playback_controller_t::prefetch_next() {
+    const auto& items = m_room.room().m_queue.m_items;
+    const auto current = std::ranges::find_if(items, [&](const media_item_t& i) { return i.m_id == m_item_id; });
+    if (current == items.end() || std::next(current) == items.end()) {
+        return;
+    }
+    const media_item_t& next = *std::next(current);
+    if (next.m_id == m_prefetched_id) {
+        return;
+    }
+    m_prefetched_id = next.m_id;
+    if (m_prefetch_cancel) {
+        m_prefetch_cancel->cancel();
+    }
+    media::playback_preferences_t prefs = m_hooks.m_preferences ? m_hooks.m_preferences() : media::playback_preferences_t{};
+    m_prefetch_cancel = m_media.resolve_playback(next, prefs, [id = next.m_id](result_t<media::playback_request_t> r) {
+        if (!r) {
+            log::debug(k_log, "prefetch of {} failed: {}", id, r.error().m_message);
+        }
+    });
+}
+
 void playback_controller_t::load_request(double start) {
     if (!m_request || !m_item) {
         return;
@@ -234,7 +260,16 @@ void playback_controller_t::handle_player_events(int64_t now_us) {
             if (m_item) {
                 m_media.invalidate(*m_item);
             }
-            schedule_retry(now_us, event.m_message.empty() ? "ошибка воспроизведения" : event.m_message);
+            if (event.m_http_forbidden) {
+                // Свежие ссылки тоже отклоняются — дело не в истечении, объясняем возможную причину.
+                std::string reason = "Сервер видео отказал в доступе к потоку (HTTP 403).";
+                if (m_request && !m_request->m_access_hint.empty()) {
+                    reason += " " + m_request->m_access_hint;
+                }
+                schedule_retry(now_us, reason);
+            } else {
+                schedule_retry(now_us, event.m_message.empty() ? "ошибка воспроизведения" : event.m_message);
+            }
             break;
         }
     }
@@ -288,6 +323,9 @@ void playback_controller_t::update(int64_t now_us) {
     const int64_t server_ms = m_room.server_now_ms();
     if (m_phase == local_phase_t::ready || m_phase == local_phase_t::loading) {
         apply_playback(now_us, server_ms);
+    }
+    if (m_phase == local_phase_t::ready) {
+        prefetch_next();
     }
 
     const auto& st = m_player.status();

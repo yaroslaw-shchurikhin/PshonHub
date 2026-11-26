@@ -95,6 +95,9 @@ struct playback_request_t {
     std::string m_selected_audio;
     std::vector<subtitle_option_t> m_subtitles;
     int64_t m_expires_at_ms = 0; // системное время истечения ссылок, 0 — неизвестно
+    // Подсказка источника на случай, когда сервер видео отказывает в доступе (HTTP 403)
+    // даже к только что полученной ссылке.
+    std::string m_access_hint;
 };
 
 struct playback_preferences_t {

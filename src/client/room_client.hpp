@@ -58,6 +58,9 @@ public:
     // Подключение. Фабрика создаёт транспорт заново при каждом переподключении.
     void connect(std::string server_label, transport_factory_t factory, std::string display_name);
     void disconnect();
+    // Переподключиться сразу, не дожидаясь паузы между попытками. Членство в комнате
+    // сохраняется и восстанавливается после подключения.
+    void reconnect_now();
     void tick(int64_t now_us);
 
     void list_rooms();

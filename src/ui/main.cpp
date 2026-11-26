@@ -900,7 +900,10 @@ void application_t::selftest_step(int64_t now_ms) {
     case 13:
         if (elapsed > 300) {
             ImGui::SetCurrentContext(m_main.m_imgui);
-            ImGui::ClosePopupToLevel(0, false);
+            // Окно настроек комнаты могло ещё не открыться — закрывать нечего.
+            if (ImGui::GetCurrentContext()->OpenPopupStack.Size > 0) {
+                ImGui::ClosePopupToLevel(0, false);
+            }
             m_main_state.m_settings_open = true;
             m_main_state.m_settings_tab = ui::settings_tab_t::network;
             next();

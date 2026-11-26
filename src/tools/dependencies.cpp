@@ -5,10 +5,10 @@
 #include "net/http_client.hpp"
 #include "net/sha256.hpp"
 #include "tools/process.hpp"
+#include "tools/zip_extract.hpp"
 
 #include <array>
 #include <format>
-#include <fstream>
 
 namespace ph::tools {
 
@@ -61,6 +61,18 @@ const char* to_string(tool_origin_t origin) {
 
 const char* dependency_manager_t::release_asset_name() {
 #if defined(_WIN32)
+    return "yt-dlp_win.zip";
+#elif defined(__APPLE__)
+    return "yt-dlp_macos.zip";
+#elif defined(__aarch64__)
+    return "yt-dlp_linux_aarch64.zip";
+#else
+    return "yt-dlp_linux.zip";
+#endif
+}
+
+const char* dependency_manager_t::onedir_executable_name() {
+#if defined(_WIN32)
     return "yt-dlp.exe";
 #elif defined(__APPLE__)
     return "yt-dlp_macos";
@@ -92,20 +104,24 @@ void dependency_manager_t::set_allow_remote_components(bool allow) {
     m_cache_valid = false;
 }
 
-fs::path dependency_manager_t::managed_ytdlp_path() const {
-    return m_managed_dir / exe_name("yt-dlp");
+fs::path dependency_manager_t::managed_ytdlp_dir() const {
+    return m_managed_dir / "ytdlp";
 }
 
 std::optional<std::pair<fs::path, tool_origin_t>> dependency_manager_t::locate_ytdlp() const {
     if (!m_custom_ytdlp.empty()) {
         return std::make_pair(m_custom_ytdlp, tool_origin_t::custom);
     }
-    if (is_executable_file(managed_ytdlp_path())) {
-        return std::make_pair(managed_ytdlp_path(), tool_origin_t::managed);
-    }
-    const fs::path bundled = m_bundled_dir / exe_name("yt-dlp");
-    if (is_executable_file(bundled)) {
-        return std::make_pair(bundled, tool_origin_t::bundled);
+    const std::pair<const fs::path*, tool_origin_t> roots[] = {{&m_managed_dir, tool_origin_t::managed},
+                                                               {&m_bundled_dir, tool_origin_t::bundled}};
+    // Сначала быстрые сборки-каталоги, затем однофайловые (например, скачанные прежними версиями).
+    for (const bool onedir : {true, false}) {
+        for (const auto& [root, origin] : roots) {
+            const fs::path candidate = onedir ? *root / "ytdlp" / onedir_executable_name() : *root / exe_name("yt-dlp");
+            if (!root->empty() && is_executable_file(candidate)) {
+                return std::make_pair(candidate, origin);
+            }
+        }
     }
     if (auto system = find_in_path("yt-dlp")) {
         return std::make_pair(*system, tool_origin_t::system);
@@ -243,11 +259,15 @@ result_t<std::string> dependency_manager_t::install_ytdlp(net::http_client_t& ht
     if (expected.size() != 64) {
         return make_error(errc_t::parse, std::format("в SHA2-256SUMS нет записи для {}", asset));
     }
-    // Версия релиза — из финального URL редиректа .../releases/download/<версия>/SHA2-256SUMS.
+    // Версия релиза — из перенаправления .../releases/download/<версия>/SHA2-256SUMS (дальше GitHub
+    // перенаправляет в хранилище файлов, где версии в адресе уже нет).
     std::string release_version;
-    if (const auto pos = sums->m_final_url.find("/download/"); pos != std::string::npos) {
-        const auto rest = std::string_view(sums->m_final_url).substr(pos + 10);
-        release_version = std::string(rest.substr(0, rest.find('/')));
+    for (const std::string& url : sums->m_redirects) {
+        if (const auto pos = url.find("/releases/download/"); pos != std::string::npos) {
+            const auto rest = std::string_view(url).substr(pos + 19);
+            release_version = std::string(rest.substr(0, rest.find('/')));
+            break;
+        }
     }
 
     net::http_request_t binary_request;
@@ -267,26 +287,45 @@ result_t<std::string> dependency_manager_t::install_ytdlp(net::http_client_t& ht
         return make_error(errc_t::permission_denied, "контрольная сумма yt-dlp не совпала — файл отклонён");
     }
 
+    // Распаковка рядом с рабочей копией и замена каталога переименованием: запущенный в этот
+    // момент yt-dlp продолжит работать со старыми файлами, а сбой не оставит полкопии.
     std::error_code ec;
     fs::create_directories(m_managed_dir, ec);
-    const fs::path target = managed_ytdlp_path();
-    const fs::path temp = target.string() + ".download";
-    {
-        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-        out.write(binary->m_body.data(), static_cast<std::streamsize>(binary->m_body.size()));
-        if (!out) {
-            return make_error(errc_t::internal, std::format("не удалось записать {}", temp.string()));
-        }
+    const fs::path target = managed_ytdlp_dir();
+    const fs::path staging = m_managed_dir / "ytdlp.download";
+    const fs::path previous = m_managed_dir / "ytdlp.old";
+    fs::remove_all(staging, ec);
+    fs::remove_all(previous, ec);
+    if (auto extracted = extract_zip(binary->m_body, staging); !extracted) {
+        fs::remove_all(staging, ec);
+        return extracted.error();
+    }
+    const fs::path executable = staging / onedir_executable_name();
+    if (!fs::is_regular_file(executable, ec)) {
+        fs::remove_all(staging, ec);
+        return make_error(errc_t::parse, std::format("в архиве {} нет {}", asset, onedir_executable_name()));
     }
 #if !defined(_WIN32)
-    fs::permissions(temp, fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec |
-                              fs::perms::others_read | fs::perms::others_exec, ec);
+    fs::permissions(executable, fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec |
+                                    fs::perms::others_read | fs::perms::others_exec, ec);
 #endif
-    fs::rename(temp, target, ec);
-    if (ec) {
-        fs::remove(temp, ec);
-        return make_error(errc_t::internal, std::format("не удалось установить yt-dlp: {}", ec.message()));
+    if (fs::exists(target, ec)) {
+        fs::rename(target, previous, ec);
+        if (ec) {
+            fs::remove_all(staging, ec);
+            return make_error(errc_t::internal, std::format("не удалось заменить yt-dlp: {}", ec.message()));
+        }
     }
+    fs::rename(staging, target, ec);
+    if (ec) {
+        const std::string reason = ec.message();
+        fs::rename(previous, target, ec);
+        fs::remove_all(staging, ec);
+        return make_error(errc_t::internal, std::format("не удалось установить yt-dlp: {}", reason));
+    }
+    fs::remove_all(previous, ec);
+    // Однофайловая копия прежних версий больше не нужна.
+    fs::remove(m_managed_dir / exe_name("yt-dlp"), ec);
     {
         std::lock_guard lock(m_mutex);
         m_cache_valid = false;

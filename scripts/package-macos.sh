@@ -47,7 +47,8 @@ done
 
 if [ -d "$out_dir/tools" ]; then
   mkdir -p "$app/Contents/Resources/tools"
-  cp "$out_dir/tools/yt-dlp" "$out_dir/tools/deno" "$app/Contents/Resources/tools/"
+  cp "$out_dir/tools/deno" "$app/Contents/Resources/tools/"
+  cp -R "$out_dir/tools/ytdlp" "$app/Contents/Resources/tools/"
 fi
 
 # Минимальная версия macOS — максимум из LC_BUILD_VERSION всех исполняемых файлов и библиотек:
@@ -84,7 +85,10 @@ EOF
 
 # Ad-hoc подпись после всех изменений: сначала вложенные файлы, затем бандл.
 # Подписи Developer ID и нотаризации нет — Gatekeeper потребует подтверждения при первом запуске.
-find "$app/Contents/Frameworks" "$app/Contents/Resources/tools" -type f 2>/dev/null | while read -r f; do
+# Сборка-каталог yt-dlp уже подписана своими авторами (в ней есть Python.framework, который
+# нельзя переподписать как отдельный файл) — её не трогаем, бандл запечатает её как ресурс.
+find "$app/Contents/Frameworks" "$app/Contents/Resources/tools" -path "$app/Contents/Resources/tools/ytdlp" -prune \
+  -o -type f -print 2>/dev/null | while read -r f; do
   codesign --force --sign - "$f"
 done
 codesign --force --sign - "$app/Contents/MacOS/pshonhub-probe"

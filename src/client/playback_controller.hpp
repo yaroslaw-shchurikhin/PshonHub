@@ -91,6 +91,7 @@ private:
     double expected_position(int64_t server_ms) const;
     bool desired_paused(int64_t server_ms) const;
     void schedule_retry(int64_t now_us, const std::string& reason);
+    void prefetch_next();
 
     room_client_t& m_room;
     player::player_t& m_player;
@@ -102,6 +103,10 @@ private:
     std::optional<media_item_t> m_item;
     std::optional<media::playback_request_t> m_request;
     std::shared_ptr<cancel_source_t> m_resolve_cancel;
+    // Сведения о следующем элементе очереди запрашиваются заранее (yt-dlp — секунды),
+    // чтобы переход к нему начинался сразу. Результат остаётся в кэше источника.
+    std::shared_ptr<cancel_source_t> m_prefetch_cancel;
+    std::string m_prefetched_id;
     uint64_t m_load_generation = 0;
     int64_t m_resolve_started_ms = 0;
     local_phase_t m_phase = local_phase_t::idle;

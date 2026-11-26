@@ -41,6 +41,7 @@ struct http_response_t {
     std::string m_body;
     std::string m_content_type;
     std::string m_final_url;
+    std::vector<std::string> m_redirects; // адреса, через которые прошли перенаправления (по порядку)
 };
 
 // Простой асинхронный HTTP/1.1 GET-клиент (HTTP и HTTPS, редиректы, SOCKS5).

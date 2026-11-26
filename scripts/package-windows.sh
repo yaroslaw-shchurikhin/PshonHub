@@ -45,7 +45,8 @@ done
 
 if [ -d "$out_dir/tools" ]; then
   mkdir -p "$dest/assets/tools"
-  cp "$out_dir/tools/yt-dlp.exe" "$out_dir/tools/deno.exe" "$dest/assets/tools/"
+  cp "$out_dir/tools/deno.exe" "$dest/assets/tools/"
+  cp -R "$out_dir/tools/ytdlp" "$dest/assets/tools/"
 fi
 
 archive="PshonHub-${version}-windows-x86_64.zip"

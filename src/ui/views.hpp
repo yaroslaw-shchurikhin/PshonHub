@@ -59,6 +59,7 @@ struct main_ui_state_t {
     bool m_fullscreen = false;
     bool m_in_pip = false;
     std::string m_drag_item;
+    int64_t m_click_pause_at_ms = 0; // отложенная пауза по одиночному щелчку на видео
 
     // Настройки
     bool m_settings_open = false;

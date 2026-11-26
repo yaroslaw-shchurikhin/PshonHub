@@ -243,6 +243,10 @@ result_t<playback_request_t> youtube_source_t::resolve_playback(const media_item
         return request.error();
     }
     request->m_use_proxy = ctx.m_proxy.has_value();
+    request->m_access_hint =
+        "Ссылка на поток YouTube привязана к IP-адресу, с которого её получили. Если вы смотрите через прокси или "
+        "VPN с правилами по доменам, направьте через него и *.googlevideo.com (не только youtube.com), "
+        "либо включите прокси для всего трафика.";
     return request;
 }
 

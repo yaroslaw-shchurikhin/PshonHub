@@ -143,6 +143,22 @@ void room_client_t::disconnect() {
     changed();
 }
 
+void room_client_t::reconnect_now() {
+    if (!m_want_connected || !m_factory || is_local()) {
+        return;
+    }
+    if (m_transport) {
+        // Уничтожение транспорта гасит его отложенные обратные вызовы (в том числе on_close).
+        m_transport->close();
+        m_transport.reset();
+    }
+    m_reconnect_attempt = 0;
+    m_state = connection_state_t::connecting;
+    log::info(k_log, "reconnecting now by user request");
+    open_transport();
+    changed();
+}
+
 void room_client_t::reset_room() {
     m_in_room = false;
     m_member_id.clear();

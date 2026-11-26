@@ -10,6 +10,13 @@
 namespace ph::platform {
 
 std::filesystem::path data_dir() {
+    // Отдельный каталог данных (самотест, переносимый запуск) — не трогает обычные настройки.
+    if (const char* custom = SDL_getenv("PSHONHUB_DATA_DIR"); custom != nullptr && *custom != '\0') {
+        std::filesystem::path out = utf8_to_path(custom);
+        std::error_code ec;
+        std::filesystem::create_directories(out, ec);
+        return out;
+    }
     char* path = SDL_GetPrefPath("PshonHub", "PshonHub");
     if (!path) {
         return std::filesystem::temp_directory_path() / "PshonHub";

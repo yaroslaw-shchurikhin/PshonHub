@@ -1,6 +1,9 @@
+#include "app/sources_setup.hpp"
+#include "client/media_service.hpp"
 #include "player/mpv_player.hpp"
 #include "sources/direct/direct_source.hpp"
 #include "sources/twitch/twitch_source.hpp"
+#include "sources/web/web_source.hpp"
 #include "sources/youtube/youtube_source.hpp"
 #include "sources/ytdlp_formats.hpp"
 
@@ -228,3 +231,44 @@ TEST_CASE("browser sign-in is passed to yt-dlp only when enabled") {
     fs::remove_all(dir);
 }
 #endif
+
+TEST_CASE("pages of other sites go to yt-dlp, media files go to the direct source") {
+    using web = web_source_t;
+    CHECK(web::page_url("https://x.com/user/status/2126020382868337085/video/1") ==
+          "https://x.com/user/status/2126020382868337085/video/1");
+    CHECK(web::page_url("https://vimeo.com/123#t=5") == "https://vimeo.com/123");
+    CHECK_FALSE(web::page_url("https://cdn.example.com/movie.MP4?token=1"));
+    CHECK_FALSE(web::page_url("https://cdn.example.com/live/index.m3u8"));
+    CHECK_FALSE(web::page_url("ftp://example.com/page"));
+
+    auto tool = std::make_shared<tools::ytdlp_t>([] { return tools::ytdlp_config_t{}; });
+    media::source_registry_t registry;
+    app::register_sources(registry, tool);
+    const auto source_of = [&](std::string_view input) {
+        const auto* source = registry.match(client::normalize_link(input));
+        return source ? source->info().m_id : std::string("none");
+    };
+    CHECK(source_of("https://x.com/user/status/1/video/1") == "web");
+    CHECK(source_of("https://twitter.com/user/status/1") == "web");
+    CHECK(source_of("https://example.com/movie.mp4") == "direct");
+    CHECK(source_of("https://www.youtube.com/watch?v=dQw4w9WgXcQ") == "youtube");
+    CHECK(source_of("https://www.twitch.tv/somechannel") == "twitch");
+    // Ссылки, скопированные из адресной строки без схемы, в кавычках или с пробелами.
+    CHECK(source_of("www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ&start_radio=1") == "youtube");
+    CHECK(source_of("youtube.com/watch?v=dQw4w9WgXcQ") == "youtube");
+    CHECK(source_of("  <https://youtu.be/dQw4w9WgXcQ?si=x>  ") == "youtube");
+    CHECK(source_of("x.com/user/status/1") == "web");
+    CHECK(source_of("dQw4w9WgXcQ") == "youtube");
+}
+
+TEST_CASE("link normalization keeps paths and ids intact") {
+    using client::normalize_link;
+    CHECK(normalize_link("youtube.com/watch?v=dQw4w9WgXcQ") == "https://youtube.com/watch?v=dQw4w9WgXcQ");
+    CHECK(normalize_link("m.vk.ru/video-1_2") == "https://m.vk.ru/video-1_2");
+    CHECK(normalize_link("\"https://a.com/b\"") == "https://a.com/b");
+    CHECK(normalize_link("dQw4w9WgXcQ") == "dQw4w9WgXcQ");
+    CHECK(normalize_link("/Users/me/Movies/film.mkv") == "/Users/me/Movies/film.mkv");
+    CHECK(normalize_link("C:\\Video\\film.mkv") == "C:\\Video\\film.mkv");
+    CHECK(normalize_link("просто текст") == "просто текст");
+    CHECK(normalize_link("192.168.1.10/video") == "192.168.1.10/video");
+}

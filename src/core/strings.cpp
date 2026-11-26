@@ -206,4 +206,29 @@ std::optional<std::string> query_param(std::string_view target, std::string_view
     return std::nullopt;
 }
 
+std::string shorten_urls(std::string_view text) {
+    std::string out;
+    size_t at = 0;
+    while (at < text.size()) {
+        const size_t start = text.find("http", at);
+        if (start == std::string_view::npos) {
+            break;
+        }
+        const size_t scheme_end = text.find("://", start);
+        if (scheme_end == std::string_view::npos || scheme_end - start > 5) {
+            out += text.substr(at, start + 4 - at);
+            at = start + 4;
+            continue;
+        }
+        size_t end = text.find_first_of(" '\"\n", scheme_end);
+        end = end == std::string_view::npos ? text.size() : end;
+        out += text.substr(at, start - at);
+        const auto url = parse_url(text.substr(start, end - start));
+        out += url ? url->m_host : std::string("…");
+        at = end;
+    }
+    out += text.substr(std::min(at, text.size()));
+    return out;
+}
+
 } // namespace ph::str

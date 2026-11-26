@@ -23,7 +23,7 @@ jobs:
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             git ca-certificates curl unzip binutils g++ meson ninja-build pkg-config file \
             libboost-dev libboost-process-dev libboost-filesystem-dev libssl-dev nlohmann-json3-dev \
-            libsdl3-dev libmpv-dev libx11-dev libgl-dev libwebp-dev
+            libsdl3-dev libmpv-dev libx11-dev libgl-dev libwebp-dev zlib1g-dev
       - uses: actions/checkout@v4
       - name: Configure
         run: meson setup build -Dbuildtype=release
@@ -64,7 +64,7 @@ jobs:
           tar -xzf PshonHub-*-linux-x86_64.tar.gz
           cd PshonHub-*-linux-x86_64
           for b in bin/*; do ! LD_LIBRARY_PATH=$PWD/lib ldd "$b" | grep "not found"; done
-          ./share/pshonhub/tools/yt-dlp --version
+          ./share/pshonhub/tools/ytdlp/yt-dlp_linux --version
           ./share/pshonhub/tools/deno --version
           ./pshonhub-probe "$SMOKE_URL" --seconds 3
           HOME=/tmp xvfb-run -a -s "-screen 0 1600x1000x24" ./pshonhub --selftest "$GITHUB_WORKSPACE/shots" --selftest-url "$SMOKE_URL"
@@ -99,7 +99,7 @@ jobs:
           /usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" $app/Contents/Info.plist
           # Пакет не должен ссылаться на библиотеки Homebrew.
           ! otool -L $app/Contents/MacOS/PshonHub $app/Contents/Frameworks/*.dylib | grep -E "/opt/homebrew|/usr/local/opt"
-          $app/Contents/Resources/tools/yt-dlp --version
+          $app/Contents/Resources/tools/ytdlp/yt-dlp_macos --version
           $app/Contents/Resources/tools/deno --version
           $app/Contents/MacOS/pshonhub-probe "$SMOKE_URL" --seconds 3
           $app/Contents/MacOS/PshonHub --selftest "$GITHUB_WORKSPACE/shots" --selftest-url "$SMOKE_URL"
@@ -129,7 +129,7 @@ jobs:
             git zip unzip
             mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-meson mingw-w64-ucrt-x86_64-ninja
             mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-boost mingw-w64-ucrt-x86_64-openssl
-            mingw-w64-ucrt-x86_64-nlohmann-json mingw-w64-ucrt-x86_64-sdl3 mingw-w64-ucrt-x86_64-mpv
+            mingw-w64-ucrt-x86_64-nlohmann-json mingw-w64-ucrt-x86_64-sdl3 mingw-w64-ucrt-x86_64-mpv mingw-w64-ucrt-x86_64-zlib
             mingw-w64-ucrt-x86_64-libwebp
       - name: Configure
         run: meson setup build -Dbuildtype=release
@@ -146,7 +146,7 @@ jobs:
         run: |
           set PATH=C:\Windows\System32;C:\Windows
           cd dist\PshonHub
-          assets\tools\yt-dlp.exe --version || exit /b 1
+          assets\tools\ytdlp\yt-dlp.exe --version || exit /b 1
           assets\tools\deno.exe --version || exit /b 1
           pshonhub-probe.exe "%SMOKE_URL%" --seconds 3 || exit /b 1
           pshonhub-server.exe --help || exit /b 1

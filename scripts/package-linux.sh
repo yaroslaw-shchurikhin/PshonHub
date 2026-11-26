@@ -22,7 +22,8 @@ cp "$build_dir/src/app/pshonhub" "$build_dir/src/app/pshonhub-probe" "$dest/bin/
 cp -r "$root/assets/fonts" "$root/assets/icons" "$dest/share/pshonhub/"
 if [ -d "$out_dir/tools" ]; then
   mkdir -p "$dest/share/pshonhub/tools"
-  cp "$out_dir/tools/yt-dlp" "$out_dir/tools/deno" "$dest/share/pshonhub/tools/"
+  cp "$out_dir/tools/deno" "$dest/share/pshonhub/tools/"
+  cp -R "$out_dir/tools/ytdlp" "$dest/share/pshonhub/tools/"
 fi
 
 # Библиотеки, которые нельзя брать с собой: они должны совпадать с системой пользователя —

@@ -73,12 +73,14 @@ endif
 # ================================ Клиент =========================================
 
 # --- tools: запуск процессов, yt-dlp, управление зависимостями --------------------
+zlib_dep = dependency('zlib')
 tools_lib = static_library('ph_tools',
   'tools/process.cpp',
   'tools/ytdlp.cpp',
   'tools/dependencies.cpp',
-  dependencies : [net_dep, json_dep])
-tools_dep = declare_dependency(link_with : tools_lib, dependencies : [net_dep, json_dep])
+  'tools/zip_extract.cpp',
+  dependencies : [net_dep, json_dep, zlib_dep])
+tools_dep = declare_dependency(link_with : tools_lib, dependencies : [net_dep, json_dep, zlib_dep])
 
 # --- sources: каждый источник — отдельная библиотека -----------------------------
 media_dep = declare_dependency(dependencies : [core_dep], include_directories : src_inc)
@@ -91,12 +93,14 @@ source_youtube_lib = static_library('ph_source_youtube', 'sources/youtube/youtub
   dependencies : [ytdlp_formats_dep, tools_dep])
 source_twitch_lib = static_library('ph_source_twitch', 'sources/twitch/twitch_source.cpp',
   dependencies : [ytdlp_formats_dep, tools_dep])
+source_web_lib = static_library('ph_source_web', 'sources/web/web_source.cpp',
+  dependencies : [ytdlp_formats_dep, tools_dep])
 source_direct_lib = static_library('ph_source_direct', 'sources/direct/direct_source.cpp',
   dependencies : [media_dep])
 source_local_lib = static_library('ph_source_local', 'sources/local/local_source.cpp',
   dependencies : [media_dep])
 sources_dep = declare_dependency(
-  link_with : [source_youtube_lib, source_twitch_lib, source_direct_lib, source_local_lib, ytdlp_formats_lib],
+  link_with : [source_youtube_lib, source_twitch_lib, source_web_lib, source_direct_lib, source_local_lib, ytdlp_formats_lib],
   dependencies : [tools_dep, media_dep, json_dep])
 
 # --- player: интерфейс и бэкенд libmpv --------------------------------------------

@@ -49,3 +49,11 @@ TEST_CASE("duration formatting") {
     CHECK(str::format_duration(65) == "1:05");
     CHECK(str::format_duration(3725) == "1:02:05");
 }
+
+TEST_CASE("stream urls in error messages are shortened to hosts") {
+    CHECK(str::shorten_urls("EDL: Could not open source file 'https://rr2---sn-x.googlevideo.com/videoplayback?expire=1&sig=AB'.") ==
+          "EDL: Could not open source file 'rr2---sn-x.googlevideo.com'.");
+    CHECK(str::shorten_urls("Failed to open http://a.example/x y https://b.example/z") == "Failed to open a.example y b.example");
+    CHECK(str::shorten_urls("no urls, just httpd text") == "no urls, just httpd text");
+    CHECK(str::shorten_urls("") == "");
+}

@@ -15,6 +15,7 @@ namespace ph::player {
 
 namespace {
 
+
 constexpr std::string_view k_log = "mpv";
 
 enum property_id_t : uint64_t {
@@ -450,7 +451,7 @@ void mpv_player_t::process_events() {
                 m_last_error_forbidden = true;
             }
             if (msg->log_level <= MPV_LOG_LEVEL_ERROR) {
-                m_last_error_log = str::truncate_utf8(text, 200);
+                m_last_error_log = str::truncate_utf8(str::shorten_urls(text), 200);
             }
             log::write(msg->log_level <= MPV_LOG_LEVEL_ERROR ? log::level_t::warn : log::level_t::debug,
                        std::format("mpv/{}", msg->prefix), std::move(text));

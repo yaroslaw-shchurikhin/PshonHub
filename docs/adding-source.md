@@ -51,8 +51,9 @@ source_vimeo_lib = static_library('ph_source_vimeo', 'sources/vimeo/vimeo_source
 
 ## 3. Зарегистрируйте
 
-`src/app/sources_setup.hpp` — единственное место со списком модулей. Регистрируйте **до** `direct_source_t`
-(он принимает любые http(s)-ссылки).
+`src/app/sources_setup.hpp` — единственное место со списком модулей. Регистрируйте **до** `web_source_t`
+(«Другие сайты»: любая http(s)-страница через yt-dlp) и `direct_source_t` (ссылки на медиафайлы).
+Если сайту хватает общего разбора yt-dlp, отдельный модуль не нужен — его обработает `web_source_t`.
 
 ## 4. Тесты и проверка
 

@@ -9,23 +9,28 @@ dir=${2:?dir}
 mkdir -p "$dir"
 arch=$(uname -m)
 
+# yt-dlp — сборка-каталог (исполняемый файл + _internal): однофайловая распаковывает себя при
+# каждом запуске, а это секунды на каждое добавление видео.
 case "$os" in
   macos)   ytdlp=yt-dlp_macos;  deno="deno-$( [ "$arch" = arm64 ] && echo aarch64 || echo x86_64 )-apple-darwin.zip" ;;
   linux)   ytdlp=$( [ "$arch" = aarch64 ] && echo yt-dlp_linux_aarch64 || echo yt-dlp_linux ); deno="deno-${arch}-unknown-linux-gnu.zip" ;;
-  windows) ytdlp=yt-dlp.exe;    deno="deno-x86_64-pc-windows-msvc.zip" ;;
+  windows) ytdlp=yt-dlp_win;    deno="deno-x86_64-pc-windows-msvc.zip" ;;
   *) echo "unknown os $os" >&2; exit 2 ;;
 esac
 
 base=https://github.com/yt-dlp/yt-dlp/releases/latest/download
 curl -fsSL -o "$dir/SHA2-256SUMS" "$base/SHA2-256SUMS"
-curl -fsSL -o "$dir/$ytdlp" "$base/$ytdlp"
-expected=$(grep " $ytdlp\$" "$dir/SHA2-256SUMS" | cut -d' ' -f1)
-actual=$( (sha256sum "$dir/$ytdlp" 2>/dev/null || shasum -a 256 "$dir/$ytdlp") | cut -d' ' -f1)
-[ "$expected" = "$actual" ] || { echo "yt-dlp checksum mismatch" >&2; exit 1; }
-rm "$dir/SHA2-256SUMS"
-target_name=$( [ "$os" = windows ] && echo yt-dlp.exe || echo yt-dlp )
-[ "$ytdlp" = "$target_name" ] || mv "$dir/$ytdlp" "$dir/$target_name"
-chmod +x "$dir/$target_name"
+curl -fsSL -o "$dir/$ytdlp.zip" "$base/$ytdlp.zip"
+expected=$(grep " $ytdlp.zip\$" "$dir/SHA2-256SUMS" | cut -d' ' -f1)
+actual=$( (sha256sum "$dir/$ytdlp.zip" 2>/dev/null || shasum -a 256 "$dir/$ytdlp.zip") | cut -d' ' -f1)
+[ -n "$expected" ] && [ "$expected" = "$actual" ] || { echo "yt-dlp checksum mismatch" >&2; exit 1; }
+rm -rf "$dir/ytdlp"
+mkdir -p "$dir/ytdlp"
+(cd "$dir/ytdlp" && unzip -q "../$ytdlp.zip")
+rm "$dir/$ytdlp.zip" "$dir/SHA2-256SUMS"
+exe=$( [ "$os" = windows ] && echo yt-dlp.exe || echo "$ytdlp" )
+[ -f "$dir/ytdlp/$exe" ] || { echo "no $exe in $ytdlp.zip" >&2; exit 1; }
+chmod +x "$dir/ytdlp/$exe"
 
 deno_base=https://github.com/denoland/deno/releases/latest/download
 curl -fsSL -o "$dir/deno.zip" "$deno_base/$deno"

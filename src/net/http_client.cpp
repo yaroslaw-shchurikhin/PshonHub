@@ -85,6 +85,7 @@ http_client_t::~http_client_t() = default;
 
 asio::awaitable<result_t<http_response_t>> http_client_t::get(http_request_t request) {
     std::string current = request.m_url;
+    std::vector<std::string> redirects;
     for (int redirect = 0; redirect <= request.m_max_redirects; ++redirect) {
         const auto url = str::parse_url(current);
         if (!url || (url->m_scheme != "http" && url->m_scheme != "https")) {
@@ -127,6 +128,7 @@ asio::awaitable<result_t<http_response_t>> http_client_t::get(http_request_t req
                 co_return make_error(errc_t::network, "http: redirect without location");
             }
             current = resolve_location(*url, location);
+            redirects.push_back(current);
             continue;
         }
         http_response_t out;
@@ -134,6 +136,7 @@ asio::awaitable<result_t<http_response_t>> http_client_t::get(http_request_t req
         out.m_body = std::move(response->body());
         out.m_content_type = std::string((*response)[http::field::content_type]);
         out.m_final_url = current;
+        out.m_redirects = std::move(redirects);
         co_return out;
     }
     co_return make_error(errc_t::network, "http: too many redirects");

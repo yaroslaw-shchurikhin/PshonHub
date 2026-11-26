@@ -8,6 +8,8 @@
 
 #include <doctest/doctest.h>
 
+#include <mutex>
+
 #include <cmath>
 #include <deque>
 
@@ -128,14 +130,25 @@ public:
     }
     result_t<media::playback_request_t> resolve_playback(const media_item_t& item, const media::playback_preferences_t&,
                                                          const media::source_context_t&) override {
+        {
+            std::lock_guard lock(m_mutex);
+            m_resolved.push_back(item.m_locator);
+        }
         media::playback_request_t request;
         request.m_streams.push_back({"fake://" + item.m_locator, media::stream_kind_t::combined});
         request.m_duration = item.m_duration;
         return request;
     }
 
+    std::vector<std::string> resolved() {
+        std::lock_guard lock(m_mutex);
+        return m_resolved;
+    }
+
 private:
     media::source_info_t m_info;
+    std::mutex m_mutex;
+    std::vector<std::string> m_resolved; // локаторы, для которых запрашивался поток
 };
 
 struct participant_t {
@@ -258,6 +271,15 @@ TEST_CASE("two clients stay in sync through a real server, survive reconnect") {
     CHECK(bob.m_player.playing());
     CHECK(std::abs(alice.m_player.position() - bob.m_player.position()) < 0.15);
 
+    // Кнопка «Переподключиться» при живом соединении: новое соединение, то же членство.
+    bob.m_room.reconnect_now();
+    CHECK(bob.m_room.state() == client::connection_state_t::connecting);
+    REQUIRE(pump_until(main, [&] { return bob.m_room.state() == client::connection_state_t::connected &&
+                                          bob.m_joins >= 3; },
+                       std::chrono::seconds(10), tick_all));
+    CHECK(bob.m_room.member_id() == bob_id);
+    CHECK(bob.m_room.room().m_members.size() == 2);
+
     // Позднее подключение третьего участника к уже идущему видео.
     participant_t carol(main, registry, pool);
     carol.m_room.connect(url, [&](client::transport_t::callbacks_t cb) {
@@ -300,4 +322,34 @@ TEST_CASE("local transport runs a room in-process") {
     solo.m_room.queue_add({item}, "end");
     REQUIRE(pump_until(main, [&] { return solo.m_player.playing(); }, std::chrono::seconds(5), tick));
     CHECK(solo.m_room.is_local());
+}
+
+TEST_CASE("next queue item is resolved in advance while the current one plays") {
+    task_queue_t main;
+    worker_pool_t pool(1);
+    media::source_registry_t registry;
+    auto source = std::make_unique<fake_source_t>();
+    auto* fake = source.get();
+    registry.add(std::move(source));
+    participant_t solo(main, registry, pool);
+    solo.m_room.connect("local", [&](client::transport_t::callbacks_t cb) {
+        return client::make_local_transport(main, std::move(cb));
+    }, "Solo");
+    solo.m_room.create_room({});
+    const auto tick = [&] { solo.tick(); };
+    REQUIRE(pump_until(main, [&] { return solo.m_room.in_room(); }, std::chrono::seconds(3), tick));
+    media_item_t first;
+    first.m_source = "fake";
+    first.m_locator = "fake:first";
+    first.m_duration = 100;
+    media_item_t second = first;
+    second.m_locator = "fake:second";
+    solo.m_room.queue_add({first, second}, "end");
+    REQUIRE(pump_until(main, [&] { return solo.m_player.playing(); }, std::chrono::seconds(5), tick));
+    REQUIRE(pump_until(main, [&] { return fake->resolved().size() >= 2; }, std::chrono::seconds(3), tick));
+    const auto resolved = fake->resolved();
+    CHECK(resolved[0] == "fake:first");
+    CHECK(resolved[1] == "fake:second");
+    pump_until(main, [] { return false; }, std::chrono::milliseconds(300), tick);
+    CHECK(fake->resolved().size() == 2); // повторно не запрашивается
 }

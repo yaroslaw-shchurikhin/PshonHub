@@ -84,4 +84,8 @@ std::optional<url_t> parse_url(std::string_view text);
 // Значение параметра запроса (?a=b&c=d), с percent-декодированием.
 std::optional<std::string> query_param(std::string_view target, std::string_view key);
 
+// Заменяет http(s)-адреса в тексте именами хостов (для сообщений об ошибках: адреса потоков
+// длинные и содержат подписи доступа).
+std::string shorten_urls(std::string_view text);
+
 } // namespace ph::str

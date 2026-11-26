@@ -33,6 +33,9 @@ const char* to_string(tool_origin_t origin);
 // Поиск, проверка и обновление внешних инструментов (yt-dlp и JS-рантайм для него).
 // Порядок поиска: пользовательский путь -> управляемая копия в каталоге данных
 // приложения -> копия, поставляемая вместе с приложением -> PATH.
+// yt-dlp используется в виде сборки-каталога (<каталог>/ytdlp/<исполняемый файл> + _internal):
+// однофайловая сборка распаковывает себя при каждом запуске, что стоит секунды на каждый
+// запрос. Однофайловая копия (<каталог>/yt-dlp) остаётся запасным вариантом.
 class dependency_manager_t {
 public:
     dependency_manager_t(std::filesystem::path managed_dir, std::filesystem::path bundled_dir);
@@ -56,8 +59,11 @@ public:
     // Потокобезопасный снимок текущей конфигурации для запуска yt-dlp.
     ytdlp_config_t ytdlp_config() const;
 
-    std::filesystem::path managed_ytdlp_path() const;
+    // Каталог управляемой сборки yt-dlp и путь к её исполняемому файлу.
+    std::filesystem::path managed_ytdlp_dir() const;
+    // Имя zip-архива сборки-каталога в релизах yt-dlp и имя исполняемого файла в нём.
     static const char* release_asset_name();
+    static const char* onedir_executable_name();
 
 private:
     std::optional<std::pair<std::filesystem::path, tool_origin_t>> locate_ytdlp() const;

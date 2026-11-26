@@ -1,10 +1,41 @@
 #include "client/media_service.hpp"
 
 #include "core/log.hpp"
+#include "core/strings.hpp"
+
+#include <algorithm>
 
 #include <format>
 
 namespace ph::client {
+
+namespace {
+
+bool host_char(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.';
+}
+
+} // namespace
+
+std::string normalize_link(std::string_view input) {
+    std::string_view text = str::trim(input);
+    while (text.size() >= 2 && ((text.front() == '<' && text.back() == '>') || (text.front() == '"' && text.back() == '"') ||
+                                (text.front() == '\'' && text.back() == '\''))) {
+        text = str::trim(text.substr(1, text.size() - 2));
+    }
+    if (text.find("://") != std::string_view::npos || text.find_first_of(" \t") != std::string_view::npos) {
+        return std::string(text);
+    }
+    // Похоже на «домен/путь»: в имени хоста есть точка и зона из букв (youtube.com, x.com, m.vk.ru).
+    const std::string_view host = text.substr(0, text.find_first_of("/?#"));
+    const size_t dot = host.rfind('.');
+    const bool looks_like_host = !host.empty() && host.front() != '.' && std::ranges::all_of(host, host_char) &&
+                                 dot != std::string_view::npos && host.size() - dot - 1 >= 2 &&
+                                 std::ranges::all_of(host.substr(dot + 1), [](char c) {
+                                     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+                                 });
+    return looks_like_host ? "https://" + std::string(text) : std::string(text);
+}
 
 media_service_t::media_service_t(media::source_registry_t& registry, worker_pool_t& pool, task_queue_t& main,
                                  context_factory_t context_factory)
@@ -36,6 +67,7 @@ std::shared_ptr<cancel_source_t> media_service_t::run(std::function<result_type(
 
 std::shared_ptr<cancel_source_t> media_service_t::resolve_input(std::string input, items_callback_t callback) {
     using result_type = result_t<std::vector<media_item_t>>;
+    input = normalize_link(input);
     media::source_t* source = m_registry.match(input);
     if (!source) {
         callback(make_error(errc_t::unsupported, "ссылка не распознана ни одним источником"));

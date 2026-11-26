@@ -157,10 +157,18 @@ void draw_lobby(app_t& app, main_ui_state_t& state) {
                : online                                     ? color(p.m_warning)
                                                             : color(p.m_text_dim));
     ImGui::SameLine();
-    if (conn == client::connection_state_t::reconnecting) {
-        text_dim(std::format("{} (через {} с){}", client::to_string(conn),
-                             app.room().reconnect_in_ms(time::steady_us()) / 1000 + 1,
-                             app.room().last_error().empty() ? "" : " — " + app.room().last_error()));
+    if (conn == client::connection_state_t::reconnecting || conn == client::connection_state_t::connecting) {
+        if (conn == client::connection_state_t::reconnecting) {
+            text_dim(std::format("{} (через {} с){}", client::to_string(conn),
+                                 app.room().reconnect_in_ms(time::steady_us()) / 1000 + 1,
+                                 app.room().last_error().empty() ? "" : " — " + app.room().last_error()));
+        } else {
+            text_dim(client::to_string(conn));
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Переподключиться")) {
+            app.room().reconnect_now();
+        }
     } else {
         text_dim(client::to_string(conn));
     }
@@ -317,7 +325,10 @@ void draw_top_bar(app_t& app, main_ui_state_t& state, window_requests_t& request
     }
 
     // Правая часть
-    const float right_w = scaled(room.in_room() ? tok::topbar_actions_w : tok::button_sm);
+    const bool show_reconnect =
+        room.in_room() && !room.is_local() && room.state() != client::connection_state_t::connected;
+    const float right_w = scaled(room.in_room() ? tok::topbar_actions_w + (show_reconnect ? tok::topbar_reconnect_w : 0.0f)
+                                                : tok::button_sm);
     ImGui::SameLine(ImGui::GetWindowWidth() - right_w);
     ImGui::SetCursorPosY(center_y);
     if (room.in_room()) {
@@ -332,6 +343,13 @@ void draw_top_bar(app_t& app, main_ui_state_t& state, window_requests_t& request
             text_dim(std::format("{} мс", room.clock().rtt_us() / 1000));
         } else {
             text_dim(client::to_string(conn));
+        }
+        if (show_reconnect) {
+            ImGui::SameLine();
+            ImGui::SetCursorPosY(center_y);
+            if (icon_button("##reconnect", icon_t::refresh, {.m_size = tok::icon_xl, .m_tooltip = "Переподключиться сейчас"})) {
+                room.reconnect_now();
+            }
         }
         ImGui::SameLine(0, scaled(tok::space_2xl));
         ImGui::SetCursorPosY(center_y);
@@ -603,11 +621,20 @@ void draw_video_area(app_t& app, main_ui_state_t& state, const video_frame_t& fr
         draw_diagnostics(app, min);
     }
 
-    // Двойной щелчок — полноэкранный режим, одиночный — пауза.
+    // Двойной щелчок — полноэкранный режим, одиночный — пауза. Пауза ждёт, не станет ли щелчок
+    // двойным: иначе двойной щелчок дважды переключал бы паузу у всей комнаты.
     ImGui::SetCursorScreenPos(min);
     ImGui::InvisibleButton("##video_click", ImVec2(size.x, size.y - (state.m_fullscreen ? scaled(tok::field_sm) : 0)));
+    const int64_t click_ms = time::steady_ms();
     if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
         requests.m_toggle_fullscreen = true;
+        state.m_click_pause_at_ms = 0;
+    } else if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
+        state.m_click_pause_at_ms = click_ms + static_cast<int64_t>(ImGui::GetIO().MouseDoubleClickTime * 1000.0f);
+    }
+    if (state.m_click_pause_at_ms != 0 && click_ms >= state.m_click_pause_at_ms) {
+        state.m_click_pause_at_ms = 0;
+        app.playback().toggle_pause();
     }
 
     // В полноэкранном режиме панель управления поверх видео и скрывается сама.
@@ -681,7 +708,7 @@ void draw_queue_tab(app_t& app, main_ui_state_t& state) {
     const bool can_control = room.can_control();
     // Добавление по ссылке.
     ImGui::SetNextItemWidth(-scaled(tok::input_action_w));
-    const bool enter = ImGui::InputTextWithHint("##add_link", "Ссылка: YouTube, Twitch, .mp4, .m3u8…",
+    const bool enter = ImGui::InputTextWithHint("##add_link", "Ссылка: YouTube, Twitch, X, VK, .mp4, .m3u8…",
                                                 state.m_add_link.data(), state.m_add_link.size(),
                                                 ImGuiInputTextFlags_EnterReturnsTrue);
     ImGui::SameLine();
@@ -1251,7 +1278,8 @@ bool main_needs_animation(app_t& app, const main_ui_state_t& state) {
                          (phase == client::local_phase_t::resolving || phase == client::local_phase_t::loading);
     return loading || app.adding() || app.search().m_busy || app.deps().m_installing || app.deps().m_checking ||
            app.background_upload().m_busy || app.backdrop().animating(ImGui::GetTime()) ||
-           (state.m_fullscreen && time::steady_ms() < state.m_controls_until_ms + 50);
+           (state.m_fullscreen && time::steady_ms() < state.m_controls_until_ms + 50) || state.m_click_pause_at_ms != 0 ||
+           app.room().state() == client::connection_state_t::reconnecting;
 }
 
 void draw_main_window(app_t& app, main_ui_state_t& state, const video_frame_t& frame, window_requests_t& requests) {
