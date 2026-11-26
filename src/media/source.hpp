@@ -1,0 +1,190 @@
+#pragma once
+
+#include "core/cancel.hpp"
+#include "core/media_item.hpp"
+#include "core/result.hpp"
+#include "net/proxy.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace ph::media {
+
+// Возможности модуля-источника. Интерфейс включает элементы управления по этим флагам,
+// а не по идентификатору источника.
+enum class capability_t : uint32_t {
+    search = 1u << 0,
+    metadata = 1u << 1,
+    playlists = 1u << 2,
+    live = 1u << 3,
+    seek = 1u << 4,
+    quality = 1u << 5,
+    audio_tracks = 1u << 6,
+    subtitles = 1u << 7,
+    auth = 1u << 8,
+    network = 1u << 9,      // работает через сеть (к нему применим прокси)
+    local_files = 1u << 10, // контент должен быть у каждого участника локально
+};
+
+class capabilities_t {
+public:
+    constexpr capabilities_t() = default;
+    constexpr capabilities_t(std::initializer_list<capability_t> list) {
+        for (const auto c : list) {
+            m_bits |= static_cast<uint32_t>(c);
+        }
+    }
+    constexpr bool has(capability_t c) const { return (m_bits & static_cast<uint32_t>(c)) != 0; }
+
+private:
+    uint32_t m_bits = 0;
+};
+
+struct source_info_t {
+    std::string m_id;           // стабильный идентификатор, передаётся в протоколе
+    std::string m_display_name;
+    capabilities_t m_caps;
+    std::string m_input_hint;   // подсказка для поля ввода ссылки
+};
+
+struct quality_option_t {
+    std::string m_id;    // значение для playback_preferences_t::m_quality
+    std::string m_label; // "1080p60", "720p", "Авто"
+    int m_height = 0;
+};
+
+struct track_option_t {
+    std::string m_id;
+    std::string m_label;
+    std::string m_language;
+};
+
+struct subtitle_option_t {
+    std::string m_id;
+    std::string m_label;
+    std::string m_language;
+    std::string m_url;
+    bool m_automatic = false;
+};
+
+enum class stream_kind_t { combined, video, audio };
+
+struct stream_t {
+    std::string m_url;
+    stream_kind_t m_kind = stream_kind_t::combined;
+};
+
+// Результат работы источника: всё, что нужно плееру для воспроизведения.
+// Содержит временные персонализированные URL — никогда не передаётся на сервер.
+struct playback_request_t {
+    std::vector<stream_t> m_streams;
+    std::vector<std::pair<std::string, std::string>> m_http_headers;
+    std::string m_user_agent;
+    std::string m_title;
+    double m_duration = 0;
+    bool m_is_live = false;
+    bool m_seekable = true;
+    bool m_use_proxy = false;
+    std::vector<quality_option_t> m_qualities;
+    std::string m_selected_quality;
+    std::vector<track_option_t> m_audio_tracks;
+    std::string m_selected_audio;
+    std::vector<subtitle_option_t> m_subtitles;
+    int64_t m_expires_at_ms = 0; // системное время истечения ссылок, 0 — неизвестно
+};
+
+struct playback_preferences_t {
+    int m_max_height = 1080;        // 0 — без ограничения
+    std::string m_quality;          // явный выбор из m_qualities (пусто — авто)
+    std::string m_audio_track;
+    bool m_prefer_av1 = false;      // false: VP9/H.264 (шире аппаратная поддержка)
+    std::string m_subtitle_language;
+};
+
+// Окружение конкретного вызова: прокси (если включён для источника) и отмена.
+struct source_context_t {
+    std::optional<net::socks_proxy_t> m_proxy;
+    cancel_token_t m_cancel;
+};
+
+// Модуль-источник. Методы блокирующие и вызываются из рабочих потоков; реализация
+// обязана уважать отмену. Состояние модуля, если есть, должно быть потокобезопасным.
+class source_t {
+public:
+    virtual ~source_t() = default;
+
+    virtual const source_info_t& info() const = 0;
+
+    // Быстрая проверка без сети: распознаёт ли модуль введённую строку.
+    virtual bool accepts(std::string_view input) const = 0;
+
+    // Строка пользователя -> элементы очереди (одно видео или содержимое плейлиста).
+    virtual result_t<std::vector<media_item_t>> resolve_input(std::string_view input, const source_context_t& ctx) = 0;
+
+    virtual result_t<std::vector<media_item_t>> search(std::string_view query, size_t limit,
+                                                       const source_context_t& ctx) {
+        (void)query;
+        (void)limit;
+        (void)ctx;
+        return make_error(errc_t::unsupported, "поиск не поддерживается источником");
+    }
+
+    // Элемент очереди -> конкретные потоки для плеера.
+    virtual result_t<playback_request_t> resolve_playback(const media_item_t& item,
+                                                          const playback_preferences_t& prefs,
+                                                          const source_context_t& ctx) = 0;
+
+    // Сбросить закэшированные потоки элемента (например, после ошибки HTTP 403).
+    virtual void invalidate(const media_item_t& item) { (void)item; }
+};
+
+class source_registry_t {
+public:
+    void add(std::unique_ptr<source_t> source) { m_sources.push_back(std::move(source)); }
+
+    source_t* find(std::string_view id) const {
+        for (const auto& source : m_sources) {
+            if (source->info().m_id == id) {
+                return source.get();
+            }
+        }
+        return nullptr;
+    }
+
+    // Первый подходящий модуль в порядке регистрации (универсальные — последними).
+    source_t* match(std::string_view input) const {
+        for (const auto& source : m_sources) {
+            if (source->accepts(input)) {
+                return source.get();
+            }
+        }
+        return nullptr;
+    }
+
+    std::vector<source_t*> all() const {
+        std::vector<source_t*> out;
+        for (const auto& source : m_sources) {
+            out.push_back(source.get());
+        }
+        return out;
+    }
+
+    std::vector<source_t*> with(capability_t capability) const {
+        std::vector<source_t*> out;
+        for (const auto& source : m_sources) {
+            if (source->info().m_caps.has(capability)) {
+                out.push_back(source.get());
+            }
+        }
+        return out;
+    }
+
+private:
+    std::vector<std::unique_ptr<source_t>> m_sources;
+};
+
+} // namespace ph::media

@@ -1,0 +1,10 @@
+/build*/
+/subprojects/*
+!/subprojects/*.wrap
+!/subprojects/packagefiles/
+/dist/
+.DS_Store
+*.swp
+.vscode/
+.idea/
+compile_commands.json

@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+jobs:
+  linux:
+    name: Linux x86_64 (Ubuntu 26.04)
+    runs-on: ubuntu-latest
+    # Ubuntu 24.04 не содержит Boost >= 1.88 и SDL3, поэтому сборка идёт в контейнере 26.04.
+    container: ubuntu:26.04
+    steps:
+      - name: Dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            git ca-certificates g++ meson ninja-build pkg-config file \
+            libboost-dev libboost-process-dev libboost-filesystem-dev libssl-dev nlohmann-json3-dev \
+            libsdl3-dev libmpv-dev libx11-dev libgl-dev
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: meson setup build -Dbuildtype=release
+      - name: Build
+        run: ninja -C build
+      - name: Test
+        run: meson test -C build --print-errorlogs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pshonhub-linux-x86_64
+          path: |
+            build/src/app/pshonhub
+            build/src/app/pshonhub-probe
+            build/src/pshonhub-server
+
+  macos:
+    name: macOS ARM64
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: brew install meson ninja mpv sdl3 boost nlohmann-json openssl dylibbundler
+      - name: Configure
+        run: |
+          meson setup build -Dbuildtype=release \
+            -Dpkg_config_path=$(brew --prefix libarchive)/lib/pkgconfig,$(brew --prefix curl)/lib/pkgconfig,$(brew --prefix zlib)/lib/pkgconfig
+      - name: Build
+        run: ninja -C build
+      - name: Test
+        run: meson test -C build --print-errorlogs
+      - name: Package
+        run: scripts/package-macos.sh build dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pshonhub-macos-arm64
+          path: dist/*.zip
+
+  windows:
+    name: Windows x86_64 (MSYS2 UCRT64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git zip
+            mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-meson mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-boost mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-nlohmann-json mingw-w64-ucrt-x86_64-sdl3 mingw-w64-ucrt-x86_64-mpv
+      - name: Configure
+        run: meson setup build -Dbuildtype=release
+      - name: Build
+        run: ninja -C build
+      - name: Test
+        run: meson test -C build --print-errorlogs
+      - name: Package
+        run: scripts/package-windows.sh build dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pshonhub-windows-x86_64
+          path: dist/*.zip
+
+  server-image:
+    name: Server Docker image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image (runs server tests inside)
+        run: docker build -f Dockerfile.server -t pshonhub-server:ci .
+      - name: Smoke test
+        run: |
+          docker run -d --name ph -p 8787:8787 pshonhub-server:ci
+          sleep 2
+          curl -fsS http://127.0.0.1:8787/health
+          docker rm -f ph

@@ -1,0 +1,39 @@
+# Развёртывание сервера комнат. По умолчанию — только ws:// на порту 8787.
+# Для wss:// с автоматическим сертификатом Let's Encrypt запустите с профилем tls:
+#   PSHONHUB_DOMAIN=watch.example.com docker compose --profile tls up -d
+services:
+  server:
+    build:
+      context: ..
+      dockerfile: Dockerfile.server
+    image: pshonhub-server:latest
+    restart: unless-stopped
+    command: ["--listen", "0.0.0.0", "--port", "8787", "--trust-forwarded-for"]
+    ports:
+      - "${PSHONHUB_PORT:-8787}:8787"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+
+  caddy:
+    image: caddy:2
+    profiles: ["tls"]
+    restart: unless-stopped
+    depends_on: [server]
+    environment:
+      PSHONHUB_DOMAIN: ${PSHONHUB_DOMAIN:?set PSHONHUB_DOMAIN}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

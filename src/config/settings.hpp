@@ -1,0 +1,88 @@
+#pragma once
+
+#include "core/result.hpp"
+
+#include <filesystem>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace ph::config {
+
+enum class theme_t { dark, light };
+
+struct window_geometry_t {
+    int m_x = -1; // -1 — центрировать
+    int m_y = -1;
+    int m_width = 0;
+    int m_height = 0;
+    bool m_maximized = false;
+};
+
+struct recent_room_t {
+    std::string m_server;
+    std::string m_room;
+    std::string m_name;
+    std::string m_member_id; // для восстановления членства после перезапуска
+    std::string m_token;
+};
+
+struct settings_t {
+    // Общие
+    std::string m_display_name;
+    theme_t m_theme = theme_t::dark;
+    float m_ui_scale = 0.0f; // 0 — по масштабу дисплея
+    std::string m_server_url = "ws://127.0.0.1:8787/ws";
+    std::vector<recent_room_t> m_recent_rooms;
+
+    // Воспроизведение (локальные предпочтения, не синхронизируются)
+    double m_volume = 80;
+    bool m_muted = false;
+    int m_max_height = 1080;
+    bool m_prefer_av1 = false;
+    std::string m_hwdec = "auto-safe";
+    std::string m_subtitle_language;
+    std::vector<std::string> m_library_folders;
+
+    // Сеть
+    bool m_proxy_enabled = false;
+    std::string m_proxy_url = "socks5h://127.0.0.1:2080";
+    std::map<std::string, bool> m_proxy_for_source; // id источника -> использовать прокси
+    bool m_proxy_for_server = false;
+    bool m_proxy_for_downloads = true;
+
+    // Синхронизация
+    double m_sync_dead_zone = 0.05;
+    double m_sync_seek_threshold = 1.5;
+    double m_sync_max_rate_adjust = 0.05;
+    bool m_show_diagnostics = false;
+
+    // Окна
+    window_geometry_t m_main_window;
+    window_geometry_t m_pip_window;
+    float m_pip_opacity = 1.0f;
+    bool m_pip_always_on_top = true;
+    bool m_pip_hide_main = true;
+    bool m_global_hotkeys = true;
+
+    // Внешние зависимости
+    std::string m_ytdlp_path;
+    std::string m_js_runtime_path;
+    bool m_ytdlp_remote_components = false;
+
+    bool proxy_for(const std::string& source_id) const {
+        if (!m_proxy_enabled) {
+            return false;
+        }
+        const auto it = m_proxy_for_source.find(source_id);
+        return it == m_proxy_for_source.end() || it->second;
+    }
+};
+
+std::string serialize(const settings_t& settings);
+settings_t deserialize(std::string_view text); // некорректные поля заменяются значениями по умолчанию
+
+result_t<settings_t> load(const std::filesystem::path& file);
+status_t save(const std::filesystem::path& file, const settings_t& settings);
+
+} // namespace ph::config

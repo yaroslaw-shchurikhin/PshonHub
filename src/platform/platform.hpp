@@ -1,0 +1,50 @@
+#pragma once
+
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <string>
+
+struct SDL_Window;
+
+namespace ph::platform {
+
+// Каталог пользовательских данных (настройки, управляемые копии инструментов).
+std::filesystem::path data_dir();
+// Каталог ресурсов приложения (шрифты, поставляемые инструменты).
+std::filesystem::path resource_dir();
+
+struct window_caps_t {
+    bool m_always_on_top = true;
+    bool m_positioning = true;   // можно ли программно задавать положение окна
+    bool m_opacity = true;
+    bool m_global_hotkeys = true;
+    std::string m_notes;         // пояснение ограничений для настроек
+};
+
+// Возможности текущей оконной системы (Wayland ограничивает позиционирование и «поверх всех»).
+window_caps_t window_caps();
+std::string platform_name();
+
+// Дополнительная настройка окна PiP сверх SDL: на macOS — показ поверх
+// полноэкранных приложений и на всех рабочих столах.
+void configure_pip_window(SDL_Window* window, bool always_on_top);
+
+enum class hotkey_t { play_pause, toggle_pip, seek_back, seek_forward, next };
+
+// Глобальные горячие клавиши (работают, когда окно не в фокусе).
+// Комбинация: Ctrl+Alt (на macOS Ctrl+Option) + Space / P / ← / → / N.
+class global_hotkeys_t {
+public:
+    using callback_t = std::function<void(hotkey_t)>;
+    virtual ~global_hotkeys_t() = default;
+    virtual bool supported() const = 0;
+    virtual bool enable(callback_t callback) = 0; // false — не удалось зарегистрировать
+    virtual void disable() = 0;
+};
+
+std::unique_ptr<global_hotkeys_t> make_global_hotkeys();
+
+const char* hotkey_label(hotkey_t key);
+
+} // namespace ph::platform

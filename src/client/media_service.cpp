@@ -1,0 +1,96 @@
+#include "client/media_service.hpp"
+
+#include "core/log.hpp"
+
+#include <format>
+
+namespace ph::client {
+
+media_service_t::media_service_t(media::source_registry_t& registry, worker_pool_t& pool, task_queue_t& main,
+                                 context_factory_t context_factory)
+    : m_registry(registry), m_pool(pool), m_main(main), m_context_factory(std::move(context_factory)) {}
+
+media_service_t::~media_service_t() {
+    *m_alive = false;
+}
+
+template <typename result_type>
+std::shared_ptr<cancel_source_t> media_service_t::run(std::function<result_type(const cancel_token_t&)> job,
+                                                      std::function<void(result_type)> callback) {
+    auto cancel = std::make_shared<cancel_source_t>();
+    m_pool.submit([job = std::move(job), callback = std::move(callback), cancel, main = &m_main,
+                   alive = m_alive]() mutable {
+        if (cancel->cancelled()) {
+            return;
+        }
+        auto result = job(cancel->token());
+        main->post([callback = std::move(callback), result = std::move(result), cancel, alive]() mutable {
+            // Отменённые операции не доставляют результат (их инициатор уже не ждёт).
+            if (*alive && !cancel->cancelled()) {
+                callback(std::move(result));
+            }
+        });
+    });
+    return cancel;
+}
+
+std::shared_ptr<cancel_source_t> media_service_t::resolve_input(std::string input, items_callback_t callback) {
+    using result_type = result_t<std::vector<media_item_t>>;
+    media::source_t* source = m_registry.match(input);
+    if (!source) {
+        callback(make_error(errc_t::unsupported, "ссылка не распознана ни одним источником"));
+        return std::make_shared<cancel_source_t>();
+    }
+    auto ctx = m_context_factory(*source);
+    return run<result_type>(
+        [source, input = std::move(input), ctx](const cancel_token_t& token) mutable -> result_type {
+            ctx.m_cancel = token;
+            return source->resolve_input(input, ctx);
+        },
+        std::move(callback));
+}
+
+std::shared_ptr<cancel_source_t> media_service_t::search(std::string source_id, std::string query, size_t limit,
+                                                         items_callback_t callback) {
+    using result_type = result_t<std::vector<media_item_t>>;
+    media::source_t* source = m_registry.find(source_id);
+    if (!source || !source->info().m_caps.has(media::capability_t::search)) {
+        callback(make_error(errc_t::unsupported, "источник не поддерживает поиск"));
+        return std::make_shared<cancel_source_t>();
+    }
+    auto ctx = m_context_factory(*source);
+    return run<result_type>(
+        [source, query = std::move(query), limit, ctx](const cancel_token_t& token) mutable -> result_type {
+            ctx.m_cancel = token;
+            return source->search(query, limit, ctx);
+        },
+        std::move(callback));
+}
+
+std::shared_ptr<cancel_source_t> media_service_t::resolve_playback(media_item_t item,
+                                                                   media::playback_preferences_t prefs,
+                                                                   playback_callback_t callback) {
+    using result_type = result_t<media::playback_request_t>;
+    media::source_t* source = m_registry.find(item.m_source);
+    if (!source) {
+        callback(make_error(errc_t::unsupported,
+                            std::format("источник «{}» не поддерживается этой версией приложения", item.m_source)));
+        return std::make_shared<cancel_source_t>();
+    }
+    auto ctx = m_context_factory(*source);
+    return run<result_type>(
+        [source, item = std::move(item), prefs = std::move(prefs), ctx](const cancel_token_t& token) mutable
+            -> result_type {
+            ctx.m_cancel = token;
+            return source->resolve_playback(item, prefs, ctx);
+        },
+        std::move(callback));
+}
+
+void media_service_t::invalidate(const media_item_t& item) {
+    if (media::source_t* source = m_registry.find(item.m_source)) {
+        source->invalidate(item);
+    }
+}
+
+} // namespace ph::client

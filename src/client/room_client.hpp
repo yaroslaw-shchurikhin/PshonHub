@@ -1,0 +1,148 @@
+#pragma once
+
+#include "client/transport.hpp"
+#include "core/media_item.hpp"
+#include "protocol/codec.hpp"
+#include "protocol/types.hpp"
+#include "sync/clock_sync.hpp"
+
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace ph::client {
+
+enum class connection_state_t { offline, connecting, connected, reconnecting };
+
+const char* to_string(connection_state_t state);
+
+struct create_room_options_t {
+    std::string m_name;
+    protocol::visibility_t m_visibility = protocol::visibility_t::private_room;
+    std::string m_password;
+    protocol::buffering_policy_t m_buffering = protocol::buffering_policy_t::pause_all;
+    bool m_everyone_controls = true;
+};
+
+struct join_target_t {
+    std::string m_server; // пусто — текущий сервер
+    std::string m_room;
+};
+
+// Разбор ссылки-приглашения: pshonhub://join?server=...&room=..., ws(s)://host/ws?room=..., или id.
+std::optional<join_target_t> parse_join_target(std::string_view text);
+std::string make_invite_link(std::string_view server, std::string_view room);
+
+// Клиент протокола комнат. Однопоточный (GUI-поток). Держит зеркало состояния комнаты,
+// оценку часов сервера и автоматически переподключается с восстановлением членства.
+class room_client_t {
+public:
+    struct callbacks_t {
+        std::function<void(std::string code, std::string message)> m_on_error;
+        std::function<void()> m_on_changed;                 // любое изменение состояния
+        std::function<void()> m_on_joined;
+        std::function<void(std::string reason)> m_on_left;
+        std::function<void(std::vector<protocol::room_summary_t>)> m_on_room_list;
+        std::function<void(const std::string& server, const std::string& room, const std::string& member_id,
+                           const std::string& token)>
+            m_on_membership; // для сохранения в недавних комнатах
+    };
+
+    using transport_factory_t = std::function<std::unique_ptr<transport_t>(transport_t::callbacks_t)>;
+
+    explicit room_client_t(callbacks_t callbacks);
+    ~room_client_t();
+
+    // Подключение. Фабрика создаёт транспорт заново при каждом переподключении.
+    void connect(std::string server_label, transport_factory_t factory, std::string display_name);
+    void disconnect();
+    void tick(int64_t now_us);
+
+    void list_rooms();
+    void create_room(const create_room_options_t& options);
+    void join_room(const std::string& room, const std::string& password);
+    void resume_room(const std::string& room, const std::string& member_id, const std::string& token);
+    void leave_room();
+    void set_name(const std::string& name);
+
+    // Команды воспроизведения относятся к текущему элементу (сервер отбросит устаревшие).
+    void play(std::optional<double> position);
+    void pause(double position);
+    void seek(double position);
+    void set_rate(double rate);
+    void item_ended(const std::string& item_id);
+    void send_status(const protocol::member_status_t& status);
+
+    void queue_add(const std::vector<media_item_t>& items, std::string_view mode);
+    void queue_remove(const std::string& item_id);
+    void queue_move(const std::string& item_id, size_t index);
+    void queue_play(const std::string& item_id);
+    void queue_next();
+    void queue_clear();
+
+    void update_settings(const protocol::json_t& changes);
+    void set_permissions(const std::string& member_id, const protocol::permissions_t& perms);
+    void transfer_owner(const std::string& member_id);
+    void kick(const std::string& member_id);
+
+    connection_state_t state() const { return m_state; }
+    bool in_room() const { return m_in_room; }
+    bool is_local() const { return m_transport && m_transport->is_local(); }
+    const std::string& server_label() const { return m_server_label; }
+    const std::string& last_error() const { return m_last_close_reason; }
+    const protocol::room_snapshot_t& room() const { return m_room; }
+    const std::string& member_id() const { return m_member_id; }
+    const protocol::member_t* me() const;
+    const protocol::member_t* member(const std::string& id) const;
+    const protocol::member_status_t* status_of(const std::string& id) const;
+    const media_item_t* current_item() const;
+    bool can_control() const;
+    bool can_edit_queue() const;
+    bool is_owner() const;
+
+    const sync::clock_sync_t& clock() const { return m_clock; }
+    bool clock_synced() const { return m_clock.synced(); }
+    int64_t server_now_ms() const;
+    int64_t reconnect_in_ms(int64_t now_us) const;
+
+    // Обработка входящего сообщения (открыто для тестов).
+    void handle_message(const std::string& text);
+
+private:
+    void open_transport();
+    void on_open();
+    void on_close(const std::string& reason);
+    void send(protocol::json_t message);
+    int64_t next_seq() { return ++m_seq; }
+    void changed();
+    void send_ping(int64_t now_us);
+    void apply_snapshot(const protocol::room_snapshot_t& snapshot);
+    void reset_room();
+
+    callbacks_t m_callbacks;
+    transport_factory_t m_factory;
+    std::unique_ptr<transport_t> m_transport;
+    std::string m_server_label;
+    std::string m_display_name;
+    connection_state_t m_state = connection_state_t::offline;
+    bool m_welcomed = false;
+    bool m_want_connected = false;
+    int m_reconnect_attempt = 0;
+    int64_t m_reconnect_at_us = 0;
+    int64_t m_seq = 0;
+
+    sync::clock_sync_t m_clock;
+    int64_t m_next_ping_us = 0;
+    int m_burst_pings = 0;
+
+    bool m_in_room = false;
+    std::string m_member_id;
+    std::string m_token;
+    protocol::room_snapshot_t m_room;
+    std::optional<protocol::json_t> m_pending_room_request; // выполнить после welcome
+    std::string m_last_close_reason;
+};
+
+} // namespace ph::client

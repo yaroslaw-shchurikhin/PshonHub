@@ -1,0 +1,303 @@
+#include "client/media_service.hpp"
+#include "client/playback_controller.hpp"
+#include "client/room_client.hpp"
+#include "core/log.hpp"
+#include "core/worker_pool.hpp"
+#include "server/ws_server.hpp"
+#include "test_support.hpp"
+
+#include <doctest/doctest.h>
+
+#include <cmath>
+#include <deque>
+
+using namespace ph;
+using namespace ph::test;
+
+namespace {
+
+// Плеер-имитация: позиция идёт по монотонным часам, загрузка и перемотка занимают время.
+class fake_player_t final : public player::player_t {
+public:
+    uint64_t load(const media::playback_request_t& request, const player::load_options_t& options) override {
+        ++m_status.m_load_generation;
+        m_status.m_has_media = false;
+        m_status.m_started = false;
+        m_status.m_eof = false;
+        m_status.m_paused = options.m_paused;
+        m_status.m_duration = request.m_duration;
+        m_base = options.m_start;
+        m_base_us = time::steady_us();
+        m_ready_at_us = m_base_us + 150'000;
+        m_loads++;
+        return m_status.m_load_generation;
+    }
+    void stop() override {
+        ++m_status.m_load_generation;
+        m_status.m_has_media = false;
+        m_ready_at_us = 0;
+    }
+    void set_paused(bool paused) override {
+        if (paused == m_status.m_paused) {
+            return;
+        }
+        rebase();
+        m_status.m_paused = paused;
+    }
+    void seek(double position) override {
+        m_base = position;
+        m_base_us = time::steady_us();
+        m_status.m_seeking = true;
+        m_status.m_started = false;
+        m_seek_done_us = m_base_us + 80'000;
+        m_seeks++;
+    }
+    void set_speed(double speed) override {
+        rebase();
+        m_status.m_speed = speed;
+    }
+    void set_volume(double) override {}
+    void set_muted(bool) override {}
+    void set_audio_track(int64_t) override {}
+    void set_subtitle_track(int64_t) override {}
+    void add_subtitle(const media::subtitle_option_t&) override {}
+
+    void process_events() override {
+        const int64_t now = time::steady_us();
+        if (m_ready_at_us && now >= m_ready_at_us && !m_status.m_has_media) {
+            m_status.m_has_media = true;
+            m_status.m_started = true;
+            m_base_us = now;
+            m_events.push_back({player::player_event_kind_t::loaded, m_status.m_load_generation, {}, false});
+            m_events.push_back({player::player_event_kind_t::restarted, m_status.m_load_generation, {}, false});
+        }
+        if (m_seek_done_us && now >= m_seek_done_us) {
+            m_seek_done_us = 0;
+            m_status.m_seeking = false;
+            m_status.m_started = true;
+            m_base_us = now;
+            m_events.push_back({player::player_event_kind_t::restarted, m_status.m_load_generation, {}, false});
+        }
+        m_status.m_position = position();
+        m_status.m_position_time_us = now;
+    }
+    const player::player_status_t& status() const override { return m_status; }
+    std::vector<player::player_event_t> take_events() override { return std::exchange(m_events, {}); }
+
+    double position() const {
+        if (!m_status.m_has_media || m_status.m_paused || m_status.m_seeking) {
+            return m_base;
+        }
+        return m_base + static_cast<double>(time::steady_us() - m_base_us) / 1e6 * m_status.m_speed;
+    }
+    bool playing() const { return m_status.m_has_media && !m_status.m_paused && !m_status.m_seeking; }
+
+    int m_loads = 0;
+    int m_seeks = 0;
+
+private:
+    void rebase() {
+        m_base = position();
+        m_base_us = time::steady_us();
+    }
+
+    player::player_status_t m_status;
+    std::vector<player::player_event_t> m_events;
+    double m_base = 0;
+    int64_t m_base_us = 0;
+    int64_t m_ready_at_us = 0;
+    int64_t m_seek_done_us = 0;
+};
+
+class fake_source_t final : public media::source_t {
+public:
+    fake_source_t() {
+        m_info.m_id = "fake";
+        m_info.m_display_name = "Fake";
+        m_info.m_caps = {media::capability_t::seek};
+    }
+    const media::source_info_t& info() const override { return m_info; }
+    bool accepts(std::string_view input) const override { return input.starts_with("fake:"); }
+    result_t<std::vector<media_item_t>> resolve_input(std::string_view input, const media::source_context_t&) override {
+        media_item_t item;
+        item.m_source = "fake";
+        item.m_locator = std::string(input);
+        item.m_title = "Fake video";
+        item.m_duration = 600;
+        return std::vector<media_item_t>{item};
+    }
+    result_t<media::playback_request_t> resolve_playback(const media_item_t& item, const media::playback_preferences_t&,
+                                                         const media::source_context_t&) override {
+        media::playback_request_t request;
+        request.m_streams.push_back({"fake://" + item.m_locator, media::stream_kind_t::combined});
+        request.m_duration = item.m_duration;
+        return request;
+    }
+
+private:
+    media::source_info_t m_info;
+};
+
+struct participant_t {
+    task_queue_t& m_main;
+    client::room_client_t m_room;
+    fake_player_t m_player;
+    client::media_service_t m_media;
+    client::playback_controller_t m_controller;
+    int m_joins = 0;
+
+    participant_t(task_queue_t& main, media::source_registry_t& registry, worker_pool_t& pool)
+        : m_main(main), m_room(make_callbacks()),
+          m_media(registry, pool, main, [](const media::source_t&) { return media::source_context_t{}; }),
+          m_controller(m_room, m_player, m_media, {}) {}
+
+    client::room_client_t::callbacks_t make_callbacks() {
+        client::room_client_t::callbacks_t cb;
+        cb.m_on_joined = [this] { ++m_joins; };
+        return cb;
+    }
+
+    void tick() {
+        const int64_t now = time::steady_us();
+        m_room.tick(now);
+        m_controller.update(now);
+    }
+};
+
+} // namespace
+
+TEST_CASE("two clients stay in sync through a real server, survive reconnect") {
+    io_thread_t server_io;
+    io_thread_t client_io;
+    server::server_config_t config;
+    config.m_listen_address = "127.0.0.1";
+    config.m_port = 0;
+    config.m_service.m_resume_grace_ms = 30'000;
+    std::unique_ptr<server::ws_server_t> server;
+    uint16_t port = 0;
+    server_io.run_sync([&] {
+        server = std::make_unique<server::ws_server_t>(server_io.io(), config);
+        port = server->start();
+    });
+    REQUIRE(port != 0);
+    const std::string url = "ws://127.0.0.1:" + std::to_string(port) + "/ws";
+
+    fake_socks_server_t socks(client_io.io());
+
+    task_queue_t main;
+    worker_pool_t pool(2);
+    media::source_registry_t registry;
+    registry.add(std::make_unique<fake_source_t>());
+
+    participant_t alice(main, registry, pool);
+    participant_t bob(main, registry, pool);
+    const auto tick_all = [&] {
+        alice.tick();
+        bob.tick();
+    };
+
+    alice.m_room.connect(url, [&](client::transport_t::callbacks_t cb) {
+        return client::make_ws_transport(client_io.io(), main, url, std::nullopt, std::move(cb));
+    }, "Alice");
+    // Боб ходит через SOCKS5 — так мы сможем оборвать его соединение.
+    const net::socks_proxy_t proxy{"127.0.0.1", socks.port(), {}, {}};
+    bob.m_room.connect(url, [&](client::transport_t::callbacks_t cb) {
+        return client::make_ws_transport(client_io.io(), main, url, proxy, std::move(cb));
+    }, "Bob");
+
+    client::create_room_options_t options;
+    options.m_name = "Тест";
+    alice.m_room.create_room(options);
+    REQUIRE(pump_until(main, [&] { return alice.m_room.in_room(); }, std::chrono::seconds(5), tick_all));
+    bob.m_room.join_room(alice.m_room.room().m_room_id, {});
+    REQUIRE(pump_until(main, [&] { return bob.m_room.in_room() && bob.m_room.clock_synced(); },
+                       std::chrono::seconds(5), tick_all));
+    CHECK(bob.m_room.room().m_members.size() == 2);
+
+    // Добавление элемента: синхронный старт после загрузки у обоих.
+    media_item_t item;
+    item.m_source = "fake";
+    item.m_locator = "fake:movie";
+    item.m_title = "Movie";
+    item.m_duration = 600;
+    alice.m_room.queue_add({item}, "end");
+    REQUIRE(pump_until(main, [&] { return alice.m_player.playing() && bob.m_player.playing(); },
+                       std::chrono::seconds(8), tick_all));
+    pump_until(main, [] { return false; }, std::chrono::milliseconds(600), tick_all);
+    CHECK(std::abs(alice.m_player.position() - bob.m_player.position()) < 0.08);
+
+    // Пауза одного — пауза у всех на той же позиции.
+    alice.m_controller.toggle_pause();
+    REQUIRE(pump_until(main, [&] { return !alice.m_player.playing() && !bob.m_player.playing(); },
+                       std::chrono::seconds(5), tick_all));
+    pump_until(main, [] { return false; }, std::chrono::milliseconds(400), tick_all);
+    CHECK(std::abs(alice.m_player.position() - bob.m_player.position()) < 0.3);
+
+    // Перемотка вторым участником, затем воспроизведение.
+    bob.m_controller.seek(120.0);
+    pump_until(main, [] { return false; }, std::chrono::milliseconds(500), tick_all);
+    CHECK(alice.m_player.position() == doctest::Approx(120.0).epsilon(0.01));
+    bob.m_controller.toggle_pause();
+    REQUIRE(pump_until(main, [&] { return alice.m_player.playing() && bob.m_player.playing(); },
+                       std::chrono::seconds(5), tick_all));
+    pump_until(main, [] { return false; }, std::chrono::milliseconds(800), tick_all);
+    CHECK(alice.m_player.position() > 120.0);
+    CHECK(std::abs(alice.m_player.position() - bob.m_player.position()) < 0.08);
+
+    // Обрыв соединения Боба: переподключение и восстановление того же членства.
+    const std::string bob_id = bob.m_room.member_id();
+    socks.drop_all();
+    REQUIRE(pump_until(main, [&] { return bob.m_room.state() == client::connection_state_t::reconnecting; },
+                       std::chrono::seconds(5), tick_all));
+    REQUIRE(pump_until(main, [&] { return bob.m_room.state() == client::connection_state_t::connected &&
+                                          bob.m_joins >= 2; },
+                       std::chrono::seconds(10), tick_all));
+    CHECK(bob.m_room.member_id() == bob_id);
+    CHECK(bob.m_room.room().m_members.size() == 2);
+    pump_until(main, [] { return false; }, std::chrono::milliseconds(1500), tick_all);
+    CHECK(bob.m_player.playing());
+    CHECK(std::abs(alice.m_player.position() - bob.m_player.position()) < 0.15);
+
+    // Позднее подключение третьего участника к уже идущему видео.
+    participant_t carol(main, registry, pool);
+    carol.m_room.connect(url, [&](client::transport_t::callbacks_t cb) {
+        return client::make_ws_transport(client_io.io(), main, url, std::nullopt, std::move(cb));
+    }, "Carol");
+    carol.m_room.join_room(alice.m_room.room().m_room_id, {});
+    const auto tick3 = [&] {
+        tick_all();
+        carol.tick();
+    };
+    REQUIRE(pump_until(main, [&] { return carol.m_player.playing(); }, std::chrono::seconds(8), tick3));
+    pump_until(main, [] { return false; }, std::chrono::milliseconds(4500), tick3);
+    CHECK(std::abs(alice.m_player.position() - carol.m_player.position()) < 0.15);
+
+    alice.m_room.disconnect();
+    bob.m_room.disconnect();
+    carol.m_room.disconnect();
+    main.drain();
+    server_io.run_sync([&] { server->stop(); });
+    pump_until(main, [] { return false; }, std::chrono::milliseconds(100));
+    server_io.run_sync([&] { server.reset(); });
+}
+
+TEST_CASE("local transport runs a room in-process") {
+    task_queue_t main;
+    worker_pool_t pool(1);
+    media::source_registry_t registry;
+    registry.add(std::make_unique<fake_source_t>());
+    participant_t solo(main, registry, pool);
+    solo.m_room.connect("local", [&](client::transport_t::callbacks_t cb) {
+        return client::make_local_transport(main, std::move(cb));
+    }, "Solo");
+    solo.m_room.create_room({});
+    const auto tick = [&] { solo.tick(); };
+    REQUIRE(pump_until(main, [&] { return solo.m_room.in_room(); }, std::chrono::seconds(3), tick));
+    media_item_t item;
+    item.m_source = "fake";
+    item.m_locator = "fake:x";
+    item.m_duration = 100;
+    solo.m_room.queue_add({item}, "end");
+    REQUIRE(pump_until(main, [&] { return solo.m_player.playing(); }, std::chrono::seconds(5), tick));
+    CHECK(solo.m_room.is_local());
+}

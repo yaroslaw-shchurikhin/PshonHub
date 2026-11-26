@@ -1,0 +1,450 @@
+#include "protocol/codec.hpp"
+#include "room/service.hpp"
+
+#include <doctest/doctest.h>
+
+#include <format>
+#include <map>
+
+using namespace ph;
+using namespace ph::protocol;
+using namespace ph::room;
+
+namespace {
+
+crypto_t fake_crypto() {
+    crypto_t c;
+    auto counter = std::make_shared<int>(0);
+    c.m_random_hex = [counter](size_t bytes) { return std::format("{:0{}x}", ++*counter, bytes * 2); };
+    c.m_hash_password = [](std::string_view p) { return "h:" + std::string(p); };
+    c.m_verify_password = [](std::string_view p, std::string_view h) { return h == "h:" + std::string(p); };
+    c.m_constant_time_equal = [](std::string_view a, std::string_view b) { return a == b; };
+    return c;
+}
+
+// Тестовый стенд: сервисная логика + «клиенты» с журналом полученных сообщений.
+struct harness_t {
+    service_t m_service;
+    int64_t m_now_us = 1'000'000'000;
+    std::map<session_id_t, std::vector<json_t>> m_inbox;
+    std::vector<session_id_t> m_closed;
+
+    explicit harness_t(service_config_t config = {}) : m_service(config, fake_crypto()) {}
+
+    void pump() {
+        for (auto& out : m_service.take_outbound()) {
+            m_inbox[out.m_session].push_back(json_t::parse(out.m_text));
+        }
+        for (auto id : m_service.take_closures()) {
+            m_closed.push_back(id);
+        }
+    }
+
+    void advance_ms(int64_t ms) {
+        m_now_us += ms * 1000;
+        m_service.tick(m_now_us);
+        pump();
+    }
+
+    int64_t now_ms() const { return m_now_us / 1000; }
+
+    session_id_t connect(session_id_t id, std::string name = "user", std::string ip = "10.0.0.1") {
+        REQUIRE(m_service.connect(id, ip, m_now_us));
+        send(id, {{"type", "hello"}, {"protocol", 1}, {"name", name}});
+        REQUIRE(last(id, "welcome"));
+        return id;
+    }
+
+    void send(session_id_t id, const json_t& message) {
+        m_service.message(id, serialize(message), m_now_us);
+        pump();
+    }
+
+    const json_t* last(session_id_t id, std::string_view type) const {
+        const auto it = m_inbox.find(id);
+        if (it == m_inbox.end()) {
+            return nullptr;
+        }
+        for (auto m = it->second.rbegin(); m != it->second.rend(); ++m) {
+            if ((*m)["type"] == type) {
+                return &*m;
+            }
+        }
+        return nullptr;
+    }
+
+    size_t count(session_id_t id, std::string_view type) const {
+        const auto it = m_inbox.find(id);
+        if (it == m_inbox.end()) {
+            return 0;
+        }
+        return static_cast<size_t>(std::ranges::count_if(it->second, [&](const json_t& m) { return m["type"] == type; }));
+    }
+
+    playback_t playback(session_id_t id) const {
+        const json_t* m = last(id, "playback");
+        REQUIRE(m);
+        auto pb = parse_playback((*m)["playback"]);
+        REQUIRE(pb);
+        return *pb;
+    }
+
+    queue_t queue(session_id_t id) const {
+        const json_t* m = last(id, "queue");
+        REQUIRE(m);
+        auto q = parse_queue((*m)["queue"]);
+        REQUIRE(q);
+        return *q;
+    }
+
+    std::string create_room(session_id_t id, json_t extra = json_t::object()) {
+        json_t m = {{"type", "create_room"}, {"name", "Комната"}};
+        m.update(extra);
+        send(id, m);
+        const json_t* joined = last(id, "joined");
+        REQUIRE(joined);
+        return (*joined)["snapshot"]["room"].get<std::string>();
+    }
+
+    void join(session_id_t id, const std::string& room, std::string password = {}) {
+        send(id, {{"type", "join_room"}, {"room", room}, {"password", password}});
+        REQUIRE(last(id, "joined"));
+    }
+
+    void report(session_id_t id, std::string_view state, const playback_t& pb, double pos = 0) {
+        send(id, {{"type", "status"},
+                  {"status",
+                   {{"state", state}, {"item", pb.m_timeline.m_item_id}, {"pos", pos}, {"rev", pb.m_revision}}}});
+    }
+
+    static json_t item(std::string locator, double duration = 100) {
+        return {{"source", "direct"}, {"locator", locator}, {"title", locator}, {"duration", duration}};
+    }
+};
+
+} // namespace
+
+TEST_CASE("hello is required and protocol version is checked") {
+    harness_t h;
+    REQUIRE(h.m_service.connect(1, "1.1.1.1", h.m_now_us));
+    h.send(1, {{"type", "list_rooms"}});
+    CHECK(h.last(1, "error"));
+    CHECK(h.m_closed == std::vector<session_id_t>{1});
+
+    REQUIRE(h.m_service.connect(2, "1.1.1.1", h.m_now_us));
+    h.send(2, {{"type", "hello"}, {"protocol", 0}});
+    REQUIRE(h.last(2, "error"));
+    CHECK((*h.last(2, "error"))["code"] == "unsupported_protocol");
+}
+
+TEST_CASE("malformed messages are rejected without crashing") {
+    harness_t h;
+    h.connect(1);
+    h.m_service.message(1, "{not json", h.m_now_us);
+    h.m_service.message(1, R"({"type":"play"})", h.m_now_us);
+    h.m_service.message(1, R"({"type":"queue_add","items":"x"})", h.m_now_us);
+    h.pump();
+    CHECK(h.count(1, "error") == 3);
+}
+
+TEST_CASE("create, join, private listing and passwords") {
+    harness_t h;
+    h.connect(1, "Аня");
+    h.connect(2, "Боря");
+    const auto room = h.create_room(1, {{"visibility", "private"}, {"password", "secret"}});
+
+    h.send(2, {{"type", "list_rooms"}});
+    REQUIRE(h.last(2, "room_list"));
+    CHECK((*h.last(2, "room_list"))["rooms"].empty());
+
+    h.send(2, {{"type", "join_room"}, {"room", room}, {"password", "wrong"}});
+    CHECK((*h.last(2, "error"))["code"] == "wrong_password");
+    h.join(2, room, "secret");
+    const json_t* members = h.last(1, "members");
+    REQUIRE(members);
+    CHECK((*members)["members"].size() == 2);
+    CHECK((*members)["members"][0]["role"] == "owner");
+    CHECK((*members)["members"][1]["name"] == "Боря");
+}
+
+TEST_CASE("public rooms are listed") {
+    harness_t h;
+    h.connect(1);
+    h.create_room(1, {{"visibility", "public"}});
+    h.connect(2);
+    h.send(2, {{"type", "list_rooms"}});
+    CHECK((*h.last(2, "room_list"))["rooms"].size() == 1);
+}
+
+TEST_CASE("synchronized start waits for everyone to load") {
+    harness_t h;
+    h.connect(1);
+    h.connect(2);
+    const auto room = h.create_room(1);
+    h.join(2, room);
+
+    h.send(1, {{"type", "queue_add"}, {"items", json_t::array({harness_t::item("a"), harness_t::item("b")})}});
+    auto pb = h.playback(2);
+    CHECK(pb.m_hold == hold_t::loading);
+    CHECK(pb.m_timeline.m_paused);
+    CHECK(pb.m_timeline.m_item_id == "i1");
+
+    h.report(1, "ready", pb);
+    CHECK(h.playback(2).m_hold == hold_t::loading); // ждём второго
+    h.report(2, "ready", pb);
+    pb = h.playback(2);
+    CHECK(pb.m_hold == hold_t::none);
+    CHECK_FALSE(pb.m_timeline.m_paused);
+    // Старт запланирован с упреждением, одинаковым для всех.
+    CHECK(pb.m_timeline.m_reference_time > h.now_ms());
+}
+
+TEST_CASE("loading hold times out for a stuck member") {
+    service_config_t config;
+    config.m_loading_hold_timeout_ms = 5000;
+    harness_t h(config);
+    h.connect(1);
+    h.connect(2);
+    const auto room = h.create_room(1);
+    h.join(2, room);
+    h.send(1, {{"type", "queue_add"}, {"items", json_t::array({harness_t::item("a")})}});
+    auto pb = h.playback(1);
+    h.report(1, "ready", pb);
+    h.advance_ms(6000);
+    CHECK(h.playback(1).m_hold == hold_t::none);
+    CHECK_FALSE(h.playback(1).m_timeline.m_paused);
+}
+
+TEST_CASE("buffering member pauses everyone under pause_all") {
+    harness_t h;
+    h.connect(1);
+    h.connect(2);
+    const auto room = h.create_room(1, {{"buffering", "pause_all"}});
+    h.join(2, room);
+    h.send(1, {{"type", "queue_add"}, {"items", json_t::array({harness_t::item("a")})}});
+    auto pb = h.playback(1);
+    h.report(1, "ready", pb);
+    h.report(2, "ready", pb);
+    pb = h.playback(1);
+    REQUIRE(pb.m_hold == hold_t::none);
+
+    h.advance_ms(10'000);
+    h.report(2, "buffering", pb, 9.5);
+    auto held = h.playback(1);
+    CHECK(held.m_hold == hold_t::buffering);
+    CHECK(held.m_timeline.m_paused);
+    CHECK(held.m_timeline.m_position == doctest::Approx(9.6).epsilon(0.01));
+
+    h.report(1, "paused", held, held.m_timeline.m_position);
+    CHECK(h.playback(1).m_hold == hold_t::buffering);
+    h.report(2, "ready", held, held.m_timeline.m_position);
+    auto resumed = h.playback(1);
+    CHECK(resumed.m_hold == hold_t::none);
+    CHECK_FALSE(resumed.m_timeline.m_paused);
+    CHECK(resumed.m_timeline.m_position == doctest::Approx(held.m_timeline.m_position));
+}
+
+TEST_CASE("continue policy ignores buffering members") {
+    harness_t h;
+    h.connect(1);
+    h.connect(2);
+    const auto room = h.create_room(1, {{"buffering", "continue"}});
+    h.join(2, room);
+    h.send(1, {{"type", "queue_add"}, {"items", json_t::array({harness_t::item("a")})}});
+    auto pb = h.playback(1);
+    h.report(1, "ready", pb);
+    h.report(2, "ready", pb);
+    pb = h.playback(1);
+    const auto revision = pb.m_revision;
+    h.report(2, "buffering", pb, 1);
+    CHECK(h.playback(1).m_revision == revision);
+}
+
+TEST_CASE("pause, play and seek commands with stale detection") {
+    harness_t h;
+    h.connect(1);
+    const auto room = h.create_room(1, {{"buffering", "continue"}});
+    h.send(1, {{"type", "queue_add"}, {"items", json_t::array({harness_t::item("a"), harness_t::item("b")})}});
+    auto pb = h.playback(1);
+    h.report(1, "ready", pb);
+    h.advance_ms(3000);
+
+    h.send(1, {{"type", "pause"}, {"item", "i1"}, {"pos", 2.5}});
+    pb = h.playback(1);
+    CHECK(pb.m_timeline.m_paused);
+    CHECK(pb.m_timeline.m_position == doctest::Approx(2.5));
+
+    h.send(1, {{"type", "seek"}, {"item", "i1"}, {"pos", 50.0}});
+    pb = h.playback(1);
+    CHECK(pb.m_timeline.m_position == doctest::Approx(50));
+    CHECK(pb.m_timeline.m_paused);
+
+    h.send(1, {{"type", "play"}, {"item", "i1"}});
+    pb = h.playback(1);
+    CHECK_FALSE(pb.m_timeline.m_paused);
+
+    // Команда для другого элемента — устаревшая.
+    h.send(1, {{"type", "pause"}, {"item", "i2"}, {"pos", 1.0}});
+    CHECK((*h.last(1, "error"))["code"] == "stale");
+
+    // Позиция ограничивается длительностью.
+    h.send(1, {{"type", "seek"}, {"item", "i1"}, {"pos", 1000.0}});
+    CHECK(h.playback(1).m_timeline.m_position == doctest::Approx(100));
+}
+
+TEST_CASE("concurrent next requests skip only one item") {
+    harness_t h;
+    h.connect(1);
+    h.connect(2);
+    const auto room = h.create_room(1);
+    h.join(2, room);
+    h.send(1, {{"type", "queue_add"},
+               {"items", json_t::array({harness_t::item("a"), harness_t::item("b"), harness_t::item("c")})}});
+    h.send(1, {{"type", "queue_next"}, {"from", "i1"}});
+    h.send(2, {{"type", "queue_next"}, {"from", "i1"}});
+    CHECK(h.playback(1).m_timeline.m_item_id == "i2");
+    CHECK((*h.last(2, "error"))["code"] == "stale");
+}
+
+TEST_CASE("item_ended advances only near the end") {
+    harness_t h;
+    h.connect(1);
+    h.create_room(1, {{"buffering", "continue"}});
+    h.send(1, {{"type", "queue_add"}, {"items", json_t::array({harness_t::item("a", 30), harness_t::item("b")})}});
+    auto pb = h.playback(1);
+    h.report(1, "ready", pb);
+    h.advance_ms(1000);
+    h.send(1, {{"type", "item_ended"}, {"item", "i1"}});
+    CHECK(h.playback(1).m_timeline.m_item_id == "i1"); // ещё далеко от конца
+    h.advance_ms(29'000);
+    h.send(1, {{"type", "item_ended"}, {"item", "i1"}});
+    CHECK(h.playback(1).m_timeline.m_item_id == "i2");
+}
+
+TEST_CASE("queue editing: move, remove current, clear") {
+    harness_t h;
+    h.connect(1);
+    h.create_room(1);
+    h.send(1, {{"type", "queue_add"},
+               {"items", json_t::array({harness_t::item("a"), harness_t::item("b"), harness_t::item("c")})}});
+    h.send(1, {{"type", "queue_move"}, {"item", "i3"}, {"index", 0}});
+    auto q = h.queue(1);
+    REQUIRE(q.m_items.size() == 3);
+    CHECK(q.m_items[0].m_id == "i3");
+
+    h.send(1, {{"type", "queue_remove"}, {"item", "i1"}});
+    CHECK(h.playback(1).m_timeline.m_item_id == "i2");
+
+    h.send(1, {{"type", "queue_add"}, {"mode", "next"}, {"items", json_t::array({harness_t::item("d")})}});
+    q = h.queue(1);
+    CHECK(q.m_items[2].m_locator == "d");
+
+    h.send(1, {{"type", "queue_clear"}});
+    CHECK(h.queue(1).m_items.empty());
+    CHECK(h.playback(1).m_timeline.m_item_id.empty());
+}
+
+TEST_CASE("permissions are enforced and owner can grant them") {
+    harness_t h;
+    h.connect(1);
+    h.connect(2);
+    const auto room = h.create_room(1, {{"everyone_controls", false}});
+    h.join(2, room);
+    h.send(2, {{"type", "queue_add"}, {"items", json_t::array({harness_t::item("a")})}});
+    CHECK((*h.last(2, "error"))["code"] == "permission_denied");
+
+    h.send(2, {{"type", "kick"}, {"member", "m1"}});
+    CHECK((*h.last(2, "error"))["code"] == "permission_denied");
+
+    h.send(1, {{"type", "set_permissions"}, {"member", "m2"}, {"perms", {{"control", true}, {"queue", true}}}});
+    h.send(2, {{"type", "queue_add"}, {"items", json_t::array({harness_t::item("a")})}});
+    CHECK(h.queue(1).m_items.size() == 1);
+}
+
+TEST_CASE("reconnect restores membership and state") {
+    service_config_t config;
+    config.m_resume_grace_ms = 30'000;
+    harness_t h(config);
+    h.connect(1, "Аня");
+    h.connect(2, "Боря");
+    const auto room = h.create_room(1);
+    h.join(2, room);
+    const json_t joined = *h.last(2, "joined");
+    h.send(1, {{"type", "queue_add"}, {"items", json_t::array({harness_t::item("a")})}});
+
+    h.m_service.disconnect(2, h.m_now_us);
+    h.pump();
+    CHECK((*h.last(1, "members"))["members"][1]["connected"] == false);
+
+    h.advance_ms(10'000);
+    h.connect(3, "Боря");
+    h.send(3, {{"type", "resume"}, {"room", room}, {"member_id", joined["member_id"]}, {"token", "bad"}});
+    CHECK((*h.last(3, "error"))["code"] == "resume_failed");
+    h.send(3, {{"type", "resume"}, {"room", room}, {"member_id", joined["member_id"]}, {"token", joined["token"]}});
+    const json_t* resumed = h.last(3, "joined");
+    REQUIRE(resumed);
+    CHECK((*resumed)["member_id"] == joined["member_id"]);
+    CHECK((*resumed)["snapshot"]["queue"]["items"].size() == 1);
+    CHECK((*h.last(1, "members"))["members"][1]["connected"] == true);
+}
+
+TEST_CASE("grace expiry removes member and transfers ownership") {
+    service_config_t config;
+    config.m_resume_grace_ms = 5000;
+    harness_t h(config);
+    h.connect(1);
+    h.connect(2);
+    const auto room = h.create_room(1);
+    h.join(2, room);
+    h.m_service.disconnect(1, h.m_now_us);
+    h.pump();
+    h.advance_ms(6000);
+    const json_t* members = h.last(2, "members");
+    REQUIRE(members);
+    REQUIRE((*members)["members"].size() == 1);
+    CHECK((*members)["members"][0]["id"] == "m2");
+    CHECK((*members)["members"][0]["role"] == "owner");
+}
+
+TEST_CASE("empty rooms expire") {
+    service_config_t config;
+    config.m_empty_room_ttl_ms = 1000;
+    config.m_resume_grace_ms = 500;
+    harness_t h(config);
+    h.connect(1);
+    h.create_room(1);
+    CHECK(h.m_service.room_count() == 1);
+    h.m_service.disconnect(1, h.m_now_us);
+    h.advance_ms(600);
+    h.advance_ms(1500);
+    CHECK(h.m_service.room_count() == 0);
+}
+
+TEST_CASE("rate limiting and connection limits") {
+    service_config_t config;
+    config.m_message_burst = 5;
+    config.m_message_rate = 1;
+    config.m_max_violations = 3;
+    config.m_max_sessions_per_ip = 2;
+    harness_t h(config);
+    h.connect(1);
+    for (int i = 0; i < 12; ++i) {
+        h.send(1, {{"type", "ping"}, {"t0", i}});
+    }
+    CHECK(h.last(1, "error"));
+    CHECK(std::ranges::find(h.m_closed, session_id_t{1}) != h.m_closed.end());
+
+    CHECK(h.m_service.connect(10, "9.9.9.9", h.m_now_us));
+    CHECK(h.m_service.connect(11, "9.9.9.9", h.m_now_us));
+    CHECK_FALSE(h.m_service.connect(12, "9.9.9.9", h.m_now_us));
+}
+
+TEST_CASE("ping returns server time") {
+    harness_t h;
+    h.connect(1);
+    h.send(1, {{"type", "ping"}, {"t0", 42}});
+    const json_t* pong = h.last(1, "pong");
+    REQUIRE(pong);
+    CHECK((*pong)["t0"] == 42);
+    CHECK((*pong)["server_us"] == h.m_now_us);
+}

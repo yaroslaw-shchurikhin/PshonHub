@@ -1,0 +1,5 @@
+# Caddy получает сертификат автоматически и проксирует WebSocket на сервер комнат.
+{$PSHONHUB_DOMAIN} {
+	reverse_proxy /ws server:8787
+	reverse_proxy /health server:8787
+}

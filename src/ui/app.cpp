@@ -1,0 +1,464 @@
+#include "ui/app.hpp"
+
+#include "app/sources_setup.hpp"
+#include "core/log.hpp"
+#include "core/paths.hpp"
+#include "core/time.hpp"
+#include "sources/local/local_source.hpp"
+
+#include <format>
+#include <random>
+
+namespace ph::ui {
+
+namespace {
+
+constexpr std::string_view k_log = "app";
+constexpr size_t k_max_recent = 8;
+constexpr int64_t k_toast_ms = 4500;
+
+std::string random_token() {
+    std::random_device rd;
+    std::string out;
+    for (int i = 0; i < 4; ++i) {
+        out += std::format("{:08x}", rd());
+    }
+    return out;
+}
+
+std::string error_text(const std::string& code, const std::string& message) {
+    using namespace protocol::error_code;
+    if (code == k_room_not_found) {
+        return "Комната не найдена — возможно, она закрыта.";
+    }
+    if (code == k_wrong_password) {
+        return "Неверный пароль комнаты.";
+    }
+    if (code == k_room_full) {
+        return "Комната заполнена.";
+    }
+    if (code == k_permission_denied) {
+        return "Недостаточно прав для этого действия.";
+    }
+    if (code == k_rate_limited) {
+        return "Слишком много запросов, подождите немного.";
+    }
+    if (code == k_unsupported_protocol) {
+        return "Версия сервера несовместима с этим клиентом.";
+    }
+    if (code == k_server_full) {
+        return "Сервер перегружен: достигнут лимит комнат.";
+    }
+    if (code == k_limit) {
+        return "Достигнут лимит очереди.";
+    }
+    return message.empty() ? code : message;
+}
+
+} // namespace
+
+app_t::app_t(paths_t paths, std::function<void()> wakeup) : m_paths(std::move(paths)), m_wakeup(std::move(wakeup)) {
+    m_queue.set_wakeup(m_wakeup);
+    if (auto loaded = config::load(m_paths.m_settings_file)) {
+        m_settings = std::move(*loaded);
+    }
+    if (m_settings.m_display_name.empty()) {
+        m_settings.m_display_name = std::format("Зритель {}", std::random_device{}() % 1000);
+    }
+    build_services();
+}
+
+app_t::~app_t() {
+    *m_alive = false;
+    if (m_search.m_cancel) {
+        m_search.m_cancel->cancel();
+    }
+    save_settings();
+    m_room->disconnect();
+    m_playback.reset();
+    m_room.reset();
+    if (m_bridge) {
+        m_bridge->stop();
+    }
+}
+
+void app_t::build_services() {
+    m_deps = std::make_unique<tools::dependency_manager_t>(m_paths.m_data / "tools", m_paths.m_resources / "tools");
+    apply_dependency_settings();
+    m_ytdlp = std::make_shared<tools::ytdlp_t>([this] { return m_deps->ytdlp_config(); });
+    app::register_sources(m_registry, m_ytdlp);
+    if (auto* local = dynamic_cast<sources::local_source_t*>(m_registry.find("local"))) {
+        std::vector<std::filesystem::path> folders;
+        for (const auto& f : m_settings.m_library_folders) {
+            folders.push_back(utf8_to_path(f));
+        }
+        local->set_library_folders(std::move(folders));
+    }
+
+    player::mpv_config_t mpv_config;
+    mpv_config.m_hwdec = m_settings.m_hwdec;
+    m_player = std::make_unique<player::mpv_player_t>(mpv_config, m_wakeup);
+    m_player->set_volume(m_settings.m_volume);
+    m_player->set_muted(m_settings.m_muted);
+
+    m_media = std::make_unique<client::media_service_t>(
+        m_registry, m_pool, m_queue, [this](const media::source_t& source) { return source_context(source); });
+
+    client::room_client_t::callbacks_t cb;
+    cb.m_on_error = [this](std::string code, std::string message) { on_room_error(code, message); };
+    cb.m_on_joined = [this] {
+        m_pending_join.reset();
+        notify(std::format("Вы в комнате «{}»", m_room->room().m_settings.m_name), toast_level_t::success);
+    };
+    cb.m_on_left = [this](std::string reason) {
+        if (reason == "kicked") {
+            notify("Вас удалили из комнаты", toast_level_t::warning);
+        } else if (reason == "membership expired") {
+            notify("Комната больше недоступна", toast_level_t::warning);
+        }
+    };
+    cb.m_on_room_list = [this](std::vector<protocol::room_summary_t> rooms) { m_public_rooms = std::move(rooms); };
+    cb.m_on_membership = [this](const std::string& server, const std::string& room, const std::string& member,
+                                const std::string& token) { remember_room(server, room, member, token); };
+    m_room = std::make_unique<client::room_client_t>(std::move(cb));
+
+    client::controller_hooks_t hooks;
+    hooks.m_preferences = [this] { return preferences(); };
+    hooks.m_http_proxy_for = [this](const media_item_t& item) { return http_proxy_for(item); };
+    hooks.m_on_error = [this](const std::string& message) { notify(message, toast_level_t::error); };
+    m_playback = std::make_unique<client::playback_controller_t>(*m_room, *m_player, *m_media, std::move(hooks));
+    sync::drift_config_t drift;
+    drift.m_dead_zone = m_settings.m_sync_dead_zone;
+    drift.m_seek_threshold = m_settings.m_sync_seek_threshold;
+    drift.m_max_rate_adjust = m_settings.m_sync_max_rate_adjust;
+    m_playback->set_sync_config(drift);
+
+    m_thumbnails = std::make_unique<thumbnail_cache_t>(m_http, m_pool, m_queue, [this] {
+        return m_settings.m_proxy_for_downloads ? proxy() : std::nullopt;
+    });
+    apply_network_settings();
+}
+
+void app_t::save_settings() {
+    if (auto status = config::save(m_paths.m_settings_file, m_settings); !status) {
+        log::warn(k_log, "cannot save settings: {}", status.error().m_message);
+    }
+}
+
+void app_t::tick(int64_t now_us) {
+    m_room->tick(now_us);
+    m_playback->update(now_us);
+    const int64_t now_ms = now_us / 1000;
+    while (!m_toasts.empty() && m_toasts.front().m_until_ms < now_ms) {
+        m_toasts.pop_front();
+    }
+}
+
+int64_t app_t::next_wakeup_ms(int64_t now_us) const {
+    int64_t wake = m_playback->next_wakeup_ms(now_us);
+    if (m_room->state() != client::connection_state_t::offline) {
+        wake = std::min<int64_t>(wake, 500); // пинги и переподключение
+    }
+    if (!m_toasts.empty()) {
+        wake = std::min<int64_t>(wake, std::max<int64_t>(1, m_toasts.front().m_until_ms - now_us / 1000));
+    }
+    return wake;
+}
+
+void app_t::notify(std::string text, toast_level_t level) {
+    log::info(k_log, "{}", text);
+    m_toasts.push_back({std::move(text), level, time::steady_ms() + k_toast_ms});
+    while (m_toasts.size() > 4) {
+        m_toasts.pop_front();
+    }
+}
+
+void app_t::on_room_error(const std::string& code, const std::string& message) {
+    if (code == protocol::error_code::k_stale) {
+        log::debug(k_log, "stale command ignored by server");
+        return;
+    }
+    if (code == protocol::error_code::k_resume_failed) {
+        // Восстановить членство не удалось — пробуем войти заново по идентификатору.
+        if (m_pending_join) {
+            m_room->join_room(m_pending_join->m_room, m_pending_join->m_password);
+            m_pending_join.reset();
+        }
+        return;
+    }
+    notify(error_text(code, message), toast_level_t::error);
+}
+
+// ---- подключение ----------------------------------------------------------------
+
+void app_t::connect_server(const std::string& url) {
+    m_settings.m_server_url = url;
+    const auto server_proxy = m_settings.m_proxy_for_server ? proxy() : std::nullopt;
+    m_room->connect(url,
+                    [this, url, server_proxy](client::transport_t::callbacks_t cb) {
+                        return client::make_ws_transport(m_net.io(), m_queue, url, server_proxy, std::move(cb));
+                    },
+                    m_settings.m_display_name);
+    m_room->list_rooms();
+}
+
+void app_t::connect_local() {
+    m_room->connect("local",
+                    [this](client::transport_t::callbacks_t cb) {
+                        return client::make_local_transport(m_queue, std::move(cb));
+                    },
+                    m_settings.m_display_name);
+    client::create_room_options_t options;
+    options.m_name = "Локальный просмотр";
+    m_room->create_room(options);
+}
+
+void app_t::disconnect() {
+    m_room->disconnect();
+    m_public_rooms.clear();
+}
+
+void app_t::create_room(const client::create_room_options_t& options) {
+    if (m_room->state() == client::connection_state_t::offline) {
+        connect_server(m_settings.m_server_url);
+    }
+    m_room->create_room(options);
+}
+
+void app_t::join(const std::string& target_text, const std::string& password) {
+    const auto target = client::parse_join_target(target_text);
+    if (!target) {
+        notify("Не удалось распознать ссылку или идентификатор комнаты", toast_level_t::warning);
+        return;
+    }
+    const bool other_server = !target->m_server.empty() && target->m_server != m_room->server_label();
+    if (other_server || m_room->state() == client::connection_state_t::offline || m_room->is_local()) {
+        connect_server(target->m_server.empty() ? m_settings.m_server_url : target->m_server);
+    }
+    m_room->join_room(target->m_room, password);
+}
+
+void app_t::resume_recent(const config::recent_room_t& recent) {
+    if (recent.m_server != m_room->server_label() || m_room->state() == client::connection_state_t::offline) {
+        connect_server(recent.m_server);
+    }
+    if (!recent.m_token.empty()) {
+        m_pending_join = pending_join_t{recent.m_room, {}};
+        m_room->resume_room(recent.m_room, recent.m_member_id, recent.m_token);
+    } else {
+        m_room->join_room(recent.m_room, {});
+    }
+}
+
+void app_t::remember_room(const std::string& server, const std::string& room, const std::string& member_id,
+                          const std::string& token) {
+    auto& list = m_settings.m_recent_rooms;
+    std::erase_if(list, [&](const auto& r) { return r.m_server == server && r.m_room == room; });
+    list.insert(list.begin(), config::recent_room_t{server, room, m_room->room().m_settings.m_name, member_id, token});
+    if (list.size() > k_max_recent) {
+        list.resize(k_max_recent);
+    }
+    save_settings();
+}
+
+std::string app_t::invite_link() const {
+    if (!m_room->in_room() || m_room->is_local()) {
+        return {};
+    }
+    return client::make_invite_link(m_room->server_label(), m_room->room().m_room_id);
+}
+
+// ---- очередь и поиск ------------------------------------------------------------------
+
+void app_t::add_input(const std::string& text, std::string_view mode) {
+    const std::string input(str::trim(text));
+    if (input.empty()) {
+        return;
+    }
+    if (!m_room->in_room()) {
+        notify("Сначала войдите в комнату", toast_level_t::warning);
+        return;
+    }
+    ++m_adding;
+    const std::string mode_copy(mode);
+    m_media->resolve_input(input, [this, mode_copy, alive = m_alive](result_t<std::vector<media_item_t>> items) {
+        if (!*alive) {
+            return;
+        }
+        --m_adding;
+        if (!items) {
+            notify(items.error().m_message, toast_level_t::error);
+            return;
+        }
+        add_items(*items, mode_copy);
+        if (items->size() > 1) {
+            notify(std::format("Добавлено элементов: {}", items->size()), toast_level_t::success);
+        }
+    });
+}
+
+void app_t::add_items(const std::vector<media_item_t>& items, std::string_view mode) {
+    if (!m_room->can_edit_queue()) {
+        notify("Нет прав на изменение очереди", toast_level_t::warning);
+        return;
+    }
+    m_room->queue_add(items, mode);
+}
+
+void app_t::run_search() {
+    auto& s = m_search;
+    const std::string query(str::trim(s.m_query));
+    if (query.empty()) {
+        return;
+    }
+    if (s.m_cancel) {
+        s.m_cancel->cancel();
+    }
+    s.m_busy = true;
+    s.m_error.clear();
+    s.m_last_query = query;
+    s.m_cancel = m_media->search(s.m_source, query, 20, [this](result_t<std::vector<media_item_t>> results) {
+        m_search.m_busy = false;
+        if (!results) {
+            m_search.m_error = results.error().m_message;
+            m_search.m_results.clear();
+            return;
+        }
+        m_search.m_results = std::move(*results);
+    });
+}
+
+// ---- воспроизведение --------------------------------------------------------------
+
+void app_t::set_volume(double volume) {
+    m_settings.m_volume = std::clamp(volume, 0.0, 130.0);
+    m_player->set_volume(m_settings.m_volume);
+    if (m_settings.m_muted && volume > 0) {
+        m_settings.m_muted = false;
+        m_player->set_muted(false);
+    }
+}
+
+void app_t::toggle_mute() {
+    m_settings.m_muted = !m_settings.m_muted;
+    m_player->set_muted(m_settings.m_muted);
+}
+
+media::playback_preferences_t app_t::preferences() const {
+    media::playback_preferences_t prefs;
+    prefs.m_max_height = m_settings.m_max_height;
+    prefs.m_prefer_av1 = m_settings.m_prefer_av1;
+    prefs.m_subtitle_language = m_settings.m_subtitle_language;
+    return prefs;
+}
+
+// ---- сеть ------------------------------------------------------------------------
+
+std::optional<net::socks_proxy_t> app_t::proxy() const {
+    if (!m_settings.m_proxy_enabled) {
+        return std::nullopt;
+    }
+    return net::socks_proxy_t::parse(m_settings.m_proxy_url);
+}
+
+void app_t::apply_network_settings() {
+    if (m_bridge) {
+        m_bridge->stop();
+        m_bridge.reset();
+    }
+    const auto p = proxy();
+    if (m_settings.m_proxy_enabled && !p) {
+        notify("Некорректный адрес SOCKS5-прокси", toast_level_t::warning);
+        return;
+    }
+    if (p) {
+        m_bridge = std::make_unique<net::http_socks_bridge_t>(m_net.io(), *p, random_token());
+        if (m_bridge->start() == 0) {
+            notify("Не удалось запустить локальный мост прокси", toast_level_t::error);
+            m_bridge.reset();
+        } else {
+            log::info(k_log, "proxy {} active, bridge on 127.0.0.1:{}", p->url(), m_bridge->port());
+        }
+    }
+}
+
+media::source_context_t app_t::source_context(const media::source_t& source) const {
+    media::source_context_t ctx;
+    if (source.info().m_caps.has(media::capability_t::network) && m_settings.proxy_for(source.info().m_id)) {
+        ctx.m_proxy = proxy();
+    }
+    return ctx;
+}
+
+std::string app_t::http_proxy_for(const media_item_t& item) const {
+    if (!m_bridge || !m_settings.proxy_for(item.m_source)) {
+        return {};
+    }
+    return m_bridge->proxy_url();
+}
+
+// ---- зависимости --------------------------------------------------------------------
+
+void app_t::apply_dependency_settings() {
+    m_deps->set_custom_ytdlp(utf8_to_path(m_settings.m_ytdlp_path));
+    m_deps->set_custom_js_runtime(utf8_to_path(m_settings.m_js_runtime_path));
+    m_deps->set_allow_remote_components(m_settings.m_ytdlp_remote_components);
+}
+
+void app_t::check_dependencies() {
+    if (m_deps_state.m_checking) {
+        return;
+    }
+    m_deps_state.m_checking = true;
+    auto* deps = m_deps.get();
+    m_pool.submit([this, deps, alive = m_alive] {
+        auto ytdlp = deps->check_ytdlp({});
+        auto js = deps->check_js_runtime({});
+        m_queue.post([this, alive, ytdlp = std::move(ytdlp), js = std::move(js)]() mutable {
+            if (!*alive) {
+                return;
+            }
+            m_deps_state.m_ytdlp = std::move(ytdlp);
+            m_deps_state.m_js = std::move(js);
+            m_deps_state.m_checking = false;
+            m_deps_state.m_checked = true;
+            if (!m_deps_state.m_ytdlp.m_working) {
+                notify("yt-dlp не найден — YouTube и Twitch недоступны. Установите его в настройках.",
+                       toast_level_t::warning);
+            }
+        });
+    });
+}
+
+void app_t::install_ytdlp() {
+    if (m_deps_state.m_installing) {
+        return;
+    }
+    m_deps_state.m_installing = true;
+    m_deps_state.m_message = "Загрузка официальной сборки yt-dlp…";
+    const auto download_proxy = m_settings.m_proxy_for_downloads ? proxy() : std::nullopt;
+    auto* deps = m_deps.get();
+    m_pool.submit([this, deps, download_proxy, alive = m_alive] {
+        auto result = deps->install_ytdlp(m_http, download_proxy, {});
+        m_queue.post([this, alive, result = std::move(result)]() mutable {
+            if (!*alive) {
+                return;
+            }
+            m_deps_state.m_installing = false;
+            if (result) {
+                m_deps_state.m_message = std::format("Установлен yt-dlp {}", *result);
+                notify(m_deps_state.m_message, toast_level_t::success);
+            } else {
+                m_deps_state.m_message = result.error().m_message;
+                notify("Не удалось установить yt-dlp: " + result.error().m_message, toast_level_t::error);
+            }
+            check_dependencies();
+        });
+    });
+}
+
+std::string app_t::mpv_version() const {
+    return m_player->version();
+}
+
+} // namespace ph::ui

@@ -1,0 +1,64 @@
+# Как добавить источник контента
+
+Источник — независимый модуль: своя библиотека, свои зависимости, своя обработка ошибок.
+Ядро, протокол, сервер и плеер при этом не меняются.
+
+## 1. Реализуйте `media::source_t`
+
+```cpp
+// src/sources/vimeo/vimeo_source.hpp
+class vimeo_source_t final : public media::source_t {
+public:
+    explicit vimeo_source_t(std::shared_ptr<tools::ytdlp_t> ytdlp);
+    const media::source_info_t& info() const override;
+    bool accepts(std::string_view input) const override;      // быстро, без сети
+    result_t<std::vector<media_item_t>> resolve_input(std::string_view input,
+                                                      const media::source_context_t& ctx) override;
+    result_t<media::playback_request_t> resolve_playback(const media_item_t& item,
+                                                         const media::playback_preferences_t& prefs,
+                                                         const media::source_context_t& ctx) override;
+    // необязательно: search(), invalidate()
+};
+```
+
+Правила:
+
+- `info().m_id` — стабильная строка, она уходит в протокол как `media_item_t::m_source`. Не меняйте её.
+- `m_caps` честно перечисляет возможности (`search`, `playlists`, `live`, `seek`, `quality`,
+  `audio_tracks`, `subtitles`, `network`, `local_files`). Интерфейс показывает элементы управления по ним.
+- Локатор (`m_locator`) — **канонический публичный** адрес (по нему любой участник получит поток сам).
+  Никаких временных URL, cookies, токенов: они уходят на сервер и другим участникам.
+- Временные потоки, заголовки и прочее живут только в `playback_request_t` (никогда не покидает клиент).
+- Методы блокирующие, вызываются в пуле потоков. Уважайте `ctx.m_cancel`, передавайте `ctx.m_proxy`
+  во все сетевые операции. Внутренний кэш защищайте мьютексом.
+- Ошибки возвращайте как `make_error(errc_t::..., "понятное пользователю сообщение")`.
+- Если потоки могут протухать (HTTP 403), реализуйте `invalidate()` — контроллер вызовет его перед повтором.
+
+Если сайт поддерживается yt-dlp, используйте `tools::ytdlp_t` и общий помощник
+`sources::build_playback_request()` (выбор потоков, качества, аудиодорожек, субтитров) — как в
+`src/sources/twitch`. Специфику сайта (разбор ссылок, особенности эфиров) держите внутри модуля.
+
+## 2. Подключите сборку
+
+В `src/meson.build`:
+
+```meson
+source_vimeo_lib = static_library('ph_source_vimeo', 'sources/vimeo/vimeo_source.cpp',
+  dependencies : [ytdlp_formats_dep, tools_dep])
+```
+
+и добавьте библиотеку в `link_with` у `sources_dep`.
+
+## 3. Зарегистрируйте
+
+`src/app/sources_setup.hpp` — единственное место со списком модулей. Регистрируйте **до** `direct_source_t`
+(он принимает любые http(s)-ссылки).
+
+## 4. Тесты и проверка
+
+- Юнит-тесты разбора ссылок и ответов — в `tests/client/test_sources.cpp` (без сети, на фикстурах JSON).
+- Живая проверка: `build/src/app/pshonhub-probe <url> [--proxy host:port]`.
+- Настройка прокси для нового источника появится в UI автоматически, если указана возможность `network`.
+
+Старые клиенты, не знающие нового `m_source`, увидят элемент в очереди, но покажут ошибку
+«источник не поддерживается этой версией» — протокол от этого не ломается.

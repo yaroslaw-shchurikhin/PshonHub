@@ -1,0 +1,137 @@
+#pragma once
+
+#include "client/media_service.hpp"
+#include "client/room_client.hpp"
+#include "player/player.hpp"
+#include "sync/drift_controller.hpp"
+
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+
+namespace ph::client {
+
+enum class local_phase_t { idle, resolving, loading, ready, error };
+
+struct sync_diagnostics_t {
+    local_phase_t m_phase = local_phase_t::idle;
+    protocol::member_state_t m_reported = protocol::member_state_t::idle;
+    double m_expected = 0;
+    double m_local = 0;
+    double m_drift = 0;
+    double m_rate = 1.0;
+    bool m_correcting = false;
+    int m_correction_seeks = 0;
+    double m_seek_compensation = 0;
+    double m_rtt_ms = 0;
+    double m_jitter_ms = 0;
+    double m_clock_offset_ms = 0;
+    bool m_clock_synced = false;
+    bool m_live = false;
+    double m_cache_seconds = 0;
+    int m_retries = 0;
+};
+
+struct controller_hooks_t {
+    std::function<media::playback_preferences_t()> m_preferences;
+    std::function<std::string(const media_item_t&)> m_http_proxy_for; // URL HTTP-моста или пусто
+    std::function<void(const std::string& message)> m_on_error;
+};
+
+// Клиентская сторона синхронизации. Связывает зеркало состояния комнаты, модуль-источник
+// и плеер: загружает текущий элемент, выравнивает позицию по шкале комнаты, корректирует
+// рассинхронизацию и сообщает своё состояние серверу. Вызывается в GUI-потоке.
+class playback_controller_t {
+public:
+    playback_controller_t(room_client_t& room, player::player_t& player, media_service_t& media,
+                          controller_hooks_t hooks);
+
+    void update(int64_t now_us);
+    // Через сколько мс контроллеру нужно снова получить update (запланированный старт и т.п.).
+    int64_t next_wakeup_ms(int64_t now_us) const;
+
+    // Действия пользователя.
+    void toggle_pause();
+    void seek(double position);
+    void seek_relative(double delta);
+    void set_rate(double rate);
+    void next();
+    void retry();
+    void return_to_live();
+
+    // Локальные предпочтения (не синхронизируются).
+    void select_quality(const std::string& quality_id);
+    void select_audio(const std::string& audio_id);
+    void select_subtitle(const std::string& subtitle_id); // пусто — выключить
+    void set_sync_config(const sync::drift_config_t& config) { m_drift.set_config(config); }
+
+    local_phase_t phase() const { return m_phase; }
+    const std::string& error() const { return m_error; }
+    const media::playback_request_t* request() const { return m_request ? &*m_request : nullptr; }
+    const std::string& current_subtitle() const { return m_subtitle_id; }
+    const sync_diagnostics_t& diagnostics() const { return m_diag; }
+    bool is_live() const;
+    bool can_seek() const;
+    double display_position(int64_t now_us) const;
+    double duration() const;
+    bool room_playing() const;
+
+private:
+    void start_item(const media_item_t& item, int64_t now_us);
+    void resolve(const media_item_t& item, double start, bool keep_phase);
+    void load_request(double start);
+    void handle_player_events(int64_t now_us);
+    void apply_playback(int64_t now_us, int64_t server_ms);
+    void report_status(int64_t now_us, bool force);
+    protocol::member_state_t compute_state(int64_t now_us) const;
+    double expected_position(int64_t server_ms) const;
+    bool desired_paused(int64_t server_ms) const;
+    void schedule_retry(int64_t now_us, const std::string& reason);
+
+    room_client_t& m_room;
+    player::player_t& m_player;
+    media_service_t& m_media;
+    controller_hooks_t m_hooks;
+    sync::drift_controller_t m_drift;
+
+    std::string m_item_id;
+    std::optional<media_item_t> m_item;
+    std::optional<media::playback_request_t> m_request;
+    std::shared_ptr<cancel_source_t> m_resolve_cancel;
+    uint64_t m_load_generation = 0;
+    local_phase_t m_phase = local_phase_t::idle;
+    std::string m_error;
+    std::string m_quality_override;
+    std::string m_audio_override;
+    std::string m_subtitle_id;
+    bool m_restart_pending = false; // ждём первого кадра после загрузки
+
+    // Оптимистичное локальное состояние до подтверждения сервером.
+    struct optimistic_t {
+        int64_t m_base_revision = 0;
+        int64_t m_created_us = 0;
+        int64_t m_until_us = 0;
+        std::optional<bool> m_paused;    // nullopt — состояние паузы берётся из шкалы комнаты
+        std::optional<double> m_position;
+        bool m_advancing = false;        // позиция идёт (перемотка во время воспроизведения)
+    };
+    std::optional<optimistic_t> m_optimistic;
+
+    int64_t m_last_align_seek_us = 0;
+    int64_t m_buffering_since_us = 0;
+    int64_t m_paused_since_us = 0;
+    bool m_ended_reported = false;
+    int m_retries = 0;
+    int64_t m_retry_at_us = 0;
+    double m_retry_position = 0;
+
+    protocol::member_state_t m_last_reported = protocol::member_state_t::idle;
+    int64_t m_last_report_revision = -1;
+    std::string m_last_report_item;
+    int64_t m_last_report_us = 0;
+
+    sync_diagnostics_t m_diag;
+};
+
+} // namespace ph::client

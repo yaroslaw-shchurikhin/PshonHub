@@ -1,0 +1,1111 @@
+#include "core/strings.hpp"
+#include "core/time.hpp"
+#include "ui/style.hpp"
+#include "ui/views.hpp"
+
+#include <imgui_internal.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <format>
+
+namespace ph::ui {
+
+using namespace protocol;
+
+void draw_settings(app_t& app, main_ui_state_t& state, window_requests_t& requests);
+
+namespace {
+
+constexpr float k_topbar_h = 52.0f;
+constexpr float k_sidebar_w = 380.0f;
+constexpr float k_controls_h = 64.0f;
+constexpr float k_statusbar_h = 28.0f;
+constexpr int64_t k_controls_hide_ms = 2500;
+
+template <size_t n>
+void copy_to(std::array<char, n>& buffer, std::string_view text) {
+    const size_t len = std::min(text.size(), n - 1);
+    std::memcpy(buffer.data(), text.data(), len);
+    buffer[len] = '\0';
+}
+
+ImU32 state_color(member_state_t state) {
+    const palette_t& p = palette();
+    switch (state) {
+    case member_state_t::playing: return color(p.m_success);
+    case member_state_t::ready:
+    case member_state_t::paused: return color(p.m_accent);
+    case member_state_t::loading:
+    case member_state_t::buffering: return color(p.m_warning);
+    case member_state_t::error: return color(p.m_danger);
+    default: return color(p.m_text_dim);
+    }
+}
+
+const char* state_label(member_state_t state) {
+    switch (state) {
+    case member_state_t::idle: return "ожидание";
+    case member_state_t::loading: return "загрузка";
+    case member_state_t::ready: return "готов";
+    case member_state_t::playing: return "смотрит";
+    case member_state_t::paused: return "пауза";
+    case member_state_t::buffering: return "буферизация";
+    case member_state_t::ended: return "досмотрел";
+    case member_state_t::error: return "ошибка";
+    }
+    return "";
+}
+
+void begin_panel(const char* id, ImVec2 size, float padding = 12.0f) {
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(scaled(padding), scaled(padding)));
+    // Нулевая высота — панель подстраивается под содержимое.
+    const ImGuiChildFlags flags =
+        ImGuiChildFlags_AlwaysUseWindowPadding | (size.y == 0 ? ImGuiChildFlags_AutoResizeY : ImGuiChildFlags_None);
+    ImGui::BeginChild(id, size, flags, ImGuiWindowFlags_None);
+    ImGui::PopStyleVar();
+}
+
+void thumbnail_image(app_t& app, const std::string& url, ImVec2 size, bool live) {
+    const ImVec2 pos = ImGui::GetCursorScreenPos();
+    ImGui::Dummy(size);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float rounding = scaled(6);
+    if (const thumbnail_t* thumb = app.thumbnails().get(url)) {
+        // Обрезка под 16:9 без искажения пропорций.
+        const float src_ar = static_cast<float>(thumb->m_width) / static_cast<float>(std::max(1, thumb->m_height));
+        const float dst_ar = size.x / size.y;
+        ImVec2 uv0(0, 0);
+        ImVec2 uv1(1, 1);
+        if (src_ar > dst_ar) {
+            const float cut = (1.0f - dst_ar / src_ar) * 0.5f;
+            uv0.x = cut;
+            uv1.x = 1.0f - cut;
+        } else {
+            const float cut = (1.0f - src_ar / dst_ar) * 0.5f;
+            uv0.y = cut;
+            uv1.y = 1.0f - cut;
+        }
+        dl->AddImageRounded(ImTextureRef(thumb->m_texture), pos, ImVec2(pos.x + size.x, pos.y + size.y), uv0, uv1,
+                            IM_COL32_WHITE, rounding);
+    } else {
+        dl->AddRectFilled(pos, ImVec2(pos.x + size.x, pos.y + size.y), color(palette().m_elevated), rounding);
+        draw_icon(dl, icon_t::play, ImVec2(pos.x + size.x * 0.5f - size.y * 0.2f, pos.y + size.y * 0.3f), size.y * 0.4f,
+                  color(palette().m_text_dim, 0.5f));
+    }
+    if (live) {
+        const char* label = "LIVE";
+        const ImVec2 ts = ImGui::CalcTextSize(label);
+        const ImVec2 a(pos.x + scaled(4), pos.y + scaled(4));
+        dl->AddRectFilled(a, ImVec2(a.x + ts.x * 0.8f + scaled(8), a.y + ts.y * 0.8f + scaled(2)),
+                          color(palette().m_danger), scaled(4));
+        dl->AddText(ImGui::GetFont(), ImGui::GetFontSize() * 0.8f, ImVec2(a.x + scaled(4), a.y + scaled(1)),
+                    IM_COL32_WHITE, label);
+    }
+}
+
+// ---- лобби ------------------------------------------------------------------------
+
+void draw_lobby(app_t& app, main_ui_state_t& state) {
+    auto& settings = app.settings();
+    if (!state.m_lobby_initialized) {
+        copy_to(state.m_name, settings.m_display_name);
+        copy_to(state.m_server, settings.m_server_url);
+        state.m_lobby_initialized = true;
+    }
+    const palette_t& p = palette();
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    const float card_w = std::min(avail.x - scaled(40), scaled(880));
+    ImGui::SetCursorPosX((avail.x - card_w) * 0.5f);
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + scaled(24));
+    ImGui::BeginGroup();
+
+    ImGui::PushFont(fonts().m_semibold, size::k_hero);
+    ImGui::TextUnformatted("Смотрите вместе");
+    ImGui::PopFont();
+    text_dim("Синхронный просмотр YouTube, Twitch и любых видео по ссылке. Без регистрации.");
+    ImGui::Dummy(ImVec2(0, scaled(8)));
+
+    // Профиль и сервер
+    begin_panel("##profile", ImVec2(card_w, scaled(150)));
+    ImGui::BeginTable("##profile_table", 2, ImGuiTableFlags_SizingStretchSame);
+    ImGui::TableNextColumn();
+    text_dim("Ваше имя");
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::InputText("##name", state.m_name.data(), state.m_name.size())) {
+        settings.m_display_name = state.m_name.data();
+    }
+    if (ImGui::IsItemDeactivatedAfterEdit() && app.room().state() != client::connection_state_t::offline) {
+        app.room().set_name(settings.m_display_name);
+        app.save_settings();
+    }
+    ImGui::TableNextColumn();
+    text_dim("Сервер комнат");
+    const auto conn = app.room().state();
+    const bool online = conn != client::connection_state_t::offline;
+    ImGui::SetNextItemWidth(-scaled(130));
+    ImGui::InputTextWithHint("##server", "ws://host:8787/ws", state.m_server.data(), state.m_server.size(),
+                             online ? ImGuiInputTextFlags_ReadOnly : 0);
+    ImGui::SameLine();
+    if (!online) {
+        if (accent_button("Подключиться", ImVec2(-1, 0))) {
+            app.connect_server(state.m_server.data());
+            app.save_settings();
+        }
+    } else if (ImGui::Button("Отключиться", ImVec2(-1, 0))) {
+        app.disconnect();
+    }
+    ImGui::EndTable();
+    status_dot(conn == client::connection_state_t::connected ? color(p.m_success)
+               : online                                     ? color(p.m_warning)
+                                                            : color(p.m_text_dim));
+    ImGui::SameLine();
+    if (conn == client::connection_state_t::reconnecting) {
+        text_dim(std::format("{} (через {} с){}", client::to_string(conn),
+                             app.room().reconnect_in_ms(time::steady_us()) / 1000 + 1,
+                             app.room().last_error().empty() ? "" : " — " + app.room().last_error()));
+    } else {
+        text_dim(client::to_string(conn));
+    }
+    ImGui::SameLine(ImGui::GetContentRegionAvail().x - scaled(220) + ImGui::GetCursorPosX());
+    if (ImGui::Button("Смотреть без сервера", ImVec2(scaled(220), 0))) {
+        app.connect_local();
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Локальная комната внутри приложения: очередь, поиск и PiP без сети.");
+    }
+    ImGui::EndChild();
+    ImGui::Dummy(ImVec2(0, scaled(4)));
+
+    // Создание и вход
+    const float col_w = (card_w - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+    begin_panel("##create", ImVec2(col_w, scaled(300)));
+    section_title("Новая комната");
+    text_dim("Название");
+    ImGui::SetNextItemWidth(-1);
+    ImGui::InputTextWithHint("##room_name", "Вечер кино", state.m_room_name.data(), state.m_room_name.size());
+    text_dim("Пароль (необязательно)");
+    ImGui::SetNextItemWidth(-1);
+    ImGui::InputText("##room_password", state.m_room_password.data(), state.m_room_password.size(),
+                     ImGuiInputTextFlags_Password);
+    toggle("##public", &state.m_create_public);
+    ImGui::SameLine();
+    ImGui::TextUnformatted(state.m_create_public ? "Публичная (видна в списке)" : "Приватная (по ссылке)");
+    toggle("##pause_all", &state.m_create_pause_all);
+    ImGui::SameLine();
+    ImGui::TextUnformatted(state.m_create_pause_all ? "Ждать отстающих при буферизации" : "Не ждать отстающих");
+    toggle("##everyone", &state.m_create_everyone_controls);
+    ImGui::SameLine();
+    ImGui::TextUnformatted(state.m_create_everyone_controls ? "Управлять могут все" : "Управляет только владелец");
+    ImGui::SetCursorPosY(ImGui::GetWindowHeight() - ImGui::GetFrameHeight() - scaled(12));
+    if (accent_button("Создать комнату", ImVec2(-1, 0))) {
+        client::create_room_options_t options;
+        options.m_name = state.m_room_name.data();
+        options.m_password = state.m_room_password.data();
+        options.m_visibility = state.m_create_public ? visibility_t::public_room : visibility_t::private_room;
+        options.m_buffering =
+            state.m_create_pause_all ? buffering_policy_t::pause_all : buffering_policy_t::continue_playback;
+        options.m_everyone_controls = state.m_create_everyone_controls;
+        if (!online) {
+            app.connect_server(state.m_server.data());
+        }
+        app.create_room(options);
+    }
+    ImGui::EndChild();
+    ImGui::SameLine();
+    begin_panel("##join", ImVec2(col_w, scaled(300)));
+    section_title("Войти по ссылке");
+    text_dim("Ссылка-приглашение или идентификатор");
+    ImGui::SetNextItemWidth(-1);
+    ImGui::InputTextWithHint("##join_target", "pshonhub://join?… или a1b2c3d4e5f6", state.m_join_target.data(),
+                             state.m_join_target.size());
+    text_dim("Пароль, если установлен");
+    ImGui::SetNextItemWidth(-1);
+    const bool enter = ImGui::InputText("##join_password", state.m_join_password.data(), state.m_join_password.size(),
+                                        ImGuiInputTextFlags_Password | ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::Dummy(ImVec2(0, scaled(4)));
+    const auto& recent = app.settings().m_recent_rooms;
+    if (!recent.empty()) {
+        text_dim("Недавние");
+        for (size_t i = 0; i < std::min<size_t>(recent.size(), 3); ++i) {
+            ImGui::PushID(static_cast<int>(i));
+            const auto& r = recent[i];
+            if (ImGui::Selectable(std::format("{}  ·  {}", r.m_name.empty() ? r.m_room : r.m_name, r.m_room).c_str())) {
+                app.resume_recent(r);
+            }
+            ImGui::PopID();
+        }
+    }
+    ImGui::SetCursorPosY(ImGui::GetWindowHeight() - ImGui::GetFrameHeight() - scaled(12));
+    if (accent_button("Войти", ImVec2(-1, 0)) || enter) {
+        app.join(state.m_join_target.data(), state.m_join_password.data());
+    }
+    ImGui::EndChild();
+
+    // Публичные комнаты
+    if (online && !app.room().is_local()) {
+        ImGui::Dummy(ImVec2(0, scaled(4)));
+        begin_panel("##public_rooms", ImVec2(card_w, scaled(200)));
+        section_title("Публичные комнаты");
+        ImGui::SameLine(ImGui::GetContentRegionAvail().x - scaled(24) + ImGui::GetCursorPosX());
+        if (icon_button("##refresh_rooms", icon_t::refresh, {.m_size = 28, .m_tooltip = "Обновить"})) {
+            app.room().list_rooms();
+        }
+        if (app.public_rooms().empty()) {
+            text_dim("Пока никого. Создайте свою комнату!");
+        }
+        for (const auto& room : app.public_rooms()) {
+            ImGui::PushID(room.m_id.c_str());
+            const std::string label = std::format("{}{}", room.m_has_password ? "[пароль] " : "", room.m_name);
+            if (ImGui::Selectable(label.c_str(), false, ImGuiSelectableFlags_AllowDoubleClick)) {
+                copy_to(state.m_join_target, room.m_id);
+                if (!room.m_has_password) {
+                    app.join(room.m_id, {});
+                }
+            }
+            ImGui::SameLine(card_w * 0.55f);
+            text_dim(std::format("{} чел.  {}", room.m_members, room.m_now_playing));
+            ImGui::PopID();
+        }
+        ImGui::EndChild();
+    }
+    ImGui::EndGroup();
+}
+
+// ---- верхняя панель ----------------------------------------------------------------
+
+void draw_top_bar(app_t& app, main_ui_state_t& state, window_requests_t& requests) {
+    const palette_t& p = palette();
+    auto& room = app.room();
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(scaled(14), scaled(10)));
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, p.m_panel);
+    ImGui::BeginChild("##topbar", ImVec2(0, scaled(k_topbar_h)), ImGuiChildFlags_AlwaysUseWindowPadding,
+                      ImGuiWindowFlags_NoScrollbar);
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar();
+    const float center_y = (scaled(k_topbar_h) - ImGui::GetFrameHeight()) * 0.5f;
+    ImGui::SetCursorPosY(center_y);
+    ImGui::AlignTextToFramePadding();
+    ImGui::PushFont(fonts().m_semibold, size::k_title);
+    ImGui::TextColored(p.m_accent, "PshonHub");
+    ImGui::PopFont();
+
+    if (room.in_room()) {
+        ImGui::SameLine(0, scaled(24));
+        ImGui::AlignTextToFramePadding();
+        ImGui::PushFont(fonts().m_semibold, 0);
+        ImGui::TextUnformatted(room.room().m_settings.m_name.c_str());
+        ImGui::PopFont();
+        if (room.room().m_settings.m_has_password) {
+            ImGui::SameLine();
+            const ImVec2 pos = ImGui::GetCursorScreenPos();
+            ImGui::Dummy(ImVec2(scaled(16), ImGui::GetFrameHeight()));
+            draw_icon(ImGui::GetWindowDrawList(), icon_t::lock, ImVec2(pos.x, pos.y + scaled(5)), scaled(16),
+                      color(p.m_text_dim));
+        }
+        if (!room.is_local()) {
+            ImGui::SameLine();
+            ImGui::AlignTextToFramePadding();
+            text_dim(room.room().m_room_id);
+            ImGui::SameLine();
+            ImGui::SetCursorPosY(center_y);
+            if (icon_button("##copy_invite", icon_t::copy, {.m_size = 30, .m_tooltip = "Скопировать приглашение"})) {
+                ImGui::SetClipboardText(app.invite_link().c_str());
+                app.notify("Ссылка-приглашение скопирована", toast_level_t::success);
+            }
+        } else {
+            ImGui::SameLine();
+            ImGui::AlignTextToFramePadding();
+            text_dim("локальный режим");
+        }
+    }
+
+    // Правая часть
+    const float right_w = scaled(room.in_room() ? 300 : 120);
+    ImGui::SameLine(ImGui::GetWindowWidth() - right_w);
+    ImGui::SetCursorPosY(center_y);
+    if (room.in_room()) {
+        const auto conn = room.state();
+        ImGui::AlignTextToFramePadding();
+        status_dot(conn == client::connection_state_t::connected ? color(p.m_success) : color(p.m_warning), 4.5f);
+        ImGui::SameLine();
+        ImGui::AlignTextToFramePadding();
+        if (room.is_local()) {
+            text_dim("локально");
+        } else if (conn == client::connection_state_t::connected) {
+            text_dim(std::format("{} мс", room.clock().rtt_us() / 1000));
+        } else {
+            text_dim(client::to_string(conn));
+        }
+        ImGui::SameLine(0, scaled(14));
+        ImGui::SetCursorPosY(center_y);
+        if (icon_button("##pip", icon_t::pip, {.m_size = 34, .m_tooltip = "Картинка в картинке (P)", .m_active = state.m_in_pip})) {
+            requests.m_toggle_pip = true;
+        }
+        ImGui::SameLine();
+        ImGui::SetCursorPosY(center_y);
+        if (ImGui::Button("Выйти")) {
+            room.leave_room();
+            if (room.is_local()) {
+                app.disconnect();
+            }
+        }
+        ImGui::SameLine();
+        ImGui::SetCursorPosY(center_y);
+    }
+    if (icon_button("##settings", icon_t::settings, {.m_size = 34, .m_tooltip = "Настройки"})) {
+        state.m_settings_open = true;
+    }
+    ImGui::EndChild();
+}
+
+// ---- видео и управление ------------------------------------------------------------
+
+void draw_placeholder(app_t& app, main_ui_state_t& state, ImVec2 min, ImVec2 max) {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const palette_t& p = palette();
+    const ImVec2 center((min.x + max.x) * 0.5f, (min.y + max.y) * 0.5f);
+    auto& pb = app.playback();
+    std::string text;
+    if (state.m_in_pip) {
+        text = "Видео воспроизводится в окне «картинка в картинке»";
+    } else if (!app.room().current_item()) {
+        text = "Очередь пуста — добавьте видео по ссылке или найдите его";
+    } else if (pb.phase() == client::local_phase_t::error) {
+        text = pb.error();
+    } else if (pb.phase() == client::local_phase_t::resolving) {
+        text = "Получение потока…";
+    } else {
+        text = "Загрузка…";
+    }
+    const bool loading = !state.m_in_pip && app.room().current_item() &&
+                         (pb.phase() == client::local_phase_t::resolving || pb.phase() == client::local_phase_t::loading);
+    if (loading) {
+        const float r = scaled(18);
+        const float t = static_cast<float>(ImGui::GetTime()) * 6.0f;
+        dl->PathArcTo(ImVec2(center.x, center.y - scaled(26)), r, t, t + 4.4f, 32);
+        dl->PathStroke(color(p.m_accent), scaled(3));
+    }
+    const float wrap = std::min(max.x - min.x - scaled(40), scaled(520));
+    const ImVec2 ts = ImGui::CalcTextSize(text.c_str(), nullptr, false, wrap);
+    ImGui::SetCursorScreenPos(ImVec2(center.x - ts.x * 0.5f, center.y + (loading ? scaled(4) : -ts.y * 0.5f)));
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrap);
+    ImGui::PushStyleColor(ImGuiCol_Text, pb.phase() == client::local_phase_t::error ? p.m_danger : ImVec4(0.75f, 0.77f, 0.82f, 1));
+    ImGui::TextWrapped("%s", text.c_str());
+    ImGui::PopStyleColor();
+    ImGui::PopTextWrapPos();
+    if (pb.phase() == client::local_phase_t::error && !state.m_in_pip) {
+        ImGui::SetCursorScreenPos(ImVec2(center.x - scaled(60), center.y + ts.y + scaled(10)));
+        if (ImGui::Button("Повторить", ImVec2(scaled(120), 0))) {
+            pb.retry();
+        }
+    }
+}
+
+void draw_controls(app_t& app, main_ui_state_t& state, window_requests_t& requests, bool overlay) {
+    auto& pb = app.playback();
+    auto& room = app.room();
+    const auto& st = app.player().status();
+    const palette_t& p = palette();
+    const bool control = room.can_control();
+    const bool has_item = room.current_item() != nullptr;
+    const int64_t now_us = time::steady_us();
+    const double position = pb.display_position(now_us);
+    const double duration = pb.duration();
+    const bool live = pb.is_live();
+
+    // Перемотка
+    if (!live) {
+        const double buffered = st.m_has_media ? st.m_position + st.m_cache_seconds : 0.0;
+        if (auto target = seek_bar("##seek", state.m_seek, position, duration, buffered,
+                                   control && pb.can_seek() && has_item, 16)) {
+            pb.seek(*target);
+        }
+    } else {
+        ImGui::Dummy(ImVec2(0, scaled(4)));
+    }
+
+    const icon_button_options_t base{.m_size = 36, .m_on_overlay = overlay};
+    const auto opts = [&](const char* tip, bool disabled = false, bool active = false) {
+        icon_button_options_t o = base;
+        o.m_tooltip = tip;
+        o.m_disabled = disabled;
+        o.m_active = active;
+        return o;
+    };
+    const bool playing = pb.room_playing();
+    icon_button_options_t main_btn = opts(control ? (playing ? "Пауза (пробел)" : "Воспроизвести (пробел)")
+                                                  : "Управляет владелец комнаты",
+                                          !control || !has_item);
+    main_btn.m_filled = true;
+    main_btn.m_size = 40;
+    if (icon_button("##playpause", playing ? icon_t::pause : icon_t::play, main_btn)) {
+        pb.toggle_pause();
+    }
+    ImGui::SameLine();
+    if (icon_button("##back10", icon_t::back10, opts("Назад 10 с (←)", !control || live || !has_item))) {
+        pb.seek_relative(-10);
+    }
+    ImGui::SameLine();
+    if (icon_button("##fwd10", icon_t::forward10, opts("Вперёд 10 с (→)", !control || live || !has_item))) {
+        pb.seek_relative(10);
+    }
+    ImGui::SameLine();
+    if (icon_button("##next", icon_t::next, opts("Следующее (N)", !control || !has_item))) {
+        pb.next();
+    }
+    ImGui::SameLine();
+    const float text_y = ImGui::GetCursorPosY() + (scaled(36) - ImGui::GetTextLineHeight()) * 0.5f;
+    ImGui::SetCursorPosY(text_y);
+    if (live) {
+        status_dot(color(p.m_danger), 4.5f);
+        ImGui::SameLine();
+        ImGui::TextUnformatted("ПРЯМОЙ ЭФИР");
+        ImGui::SameLine();
+        if (ImGui::SmallButton("К эфиру")) {
+            pb.return_to_live();
+        }
+    } else {
+        ImGui::TextUnformatted(std::format("{} / {}", str::format_duration(position),
+                                           duration > 0 ? str::format_duration(duration) : std::string("--:--"))
+                                   .c_str());
+    }
+
+    // Правый блок
+    const float right_w = scaled(36) * 6 + ImGui::GetStyle().ItemSpacing.x * 6 + scaled(90);
+    ImGui::SameLine(ImGui::GetWindowWidth() - right_w - ImGui::GetStyle().WindowPadding.x);
+    auto& settings = app.settings();
+    if (icon_button("##mute", settings.m_muted || settings.m_volume <= 0 ? icon_t::mute : icon_t::volume,
+                    opts("Звук (M)"))) {
+        app.toggle_mute();
+    }
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(scaled(100));
+    float volume = static_cast<float>(settings.m_volume);
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (scaled(36) - ImGui::GetFrameHeight()) * 0.5f);
+    if (ImGui::SliderFloat("##volume", &volume, 0.0f, 130.0f, "%.0f")) {
+        app.set_volume(volume);
+    }
+    ImGui::SameLine();
+
+    // Настройки потока: скорость, качество, аудио, субтитры.
+    if (icon_button("##stream_menu", icon_t::chevron_down, opts("Качество, скорость, субтитры", !has_item))) {
+        ImGui::OpenPopup("##stream_popup");
+    }
+    if (ImGui::BeginPopup("##stream_popup")) {
+        const auto* request = pb.request();
+        if (!live) {
+            text_dim("Скорость (для всех)");
+            static constexpr float k_rates[] = {0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f};
+            const double room_rate = room.room().m_playback.m_timeline.m_rate;
+            for (const float r : k_rates) {
+                ImGui::SameLine();
+                const bool selected = std::abs(room_rate - r) < 0.01;
+                ImGui::BeginDisabled(!control);
+                if (ImGui::Selectable(std::format("{:g}×", r).c_str(), selected, 0, ImGui::CalcTextSize("0.75×"))) {
+                    pb.set_rate(r);
+                }
+                ImGui::EndDisabled();
+            }
+        }
+        if (request && !request->m_qualities.empty()) {
+            ImGui::SeparatorText("Качество (только у вас)");
+            for (const auto& q : request->m_qualities) {
+                if (ImGui::Selectable(q.m_label.c_str(), q.m_id == request->m_selected_quality)) {
+                    pb.select_quality(q.m_id);
+                }
+            }
+        }
+        if (request && !request->m_audio_tracks.empty()) {
+            ImGui::SeparatorText("Аудиодорожка");
+            for (const auto& a : request->m_audio_tracks) {
+                if (ImGui::Selectable(a.m_label.c_str(), a.m_id == request->m_selected_audio)) {
+                    pb.select_audio(a.m_id);
+                }
+            }
+        }
+        if (request && !request->m_subtitles.empty()) {
+            ImGui::SeparatorText("Субтитры");
+            if (ImGui::Selectable("Выключены", pb.current_subtitle().empty())) {
+                pb.select_subtitle({});
+            }
+            for (const auto& s : request->m_subtitles) {
+                if (ImGui::Selectable(s.m_label.c_str(), s.m_id == pb.current_subtitle())) {
+                    pb.select_subtitle(s.m_id);
+                }
+            }
+        }
+        if (!request) {
+            text_dim("Поток ещё не загружен");
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::SameLine();
+    if (icon_button("##pip_ctrl", icon_t::pip, opts("Картинка в картинке (P)", false, state.m_in_pip))) {
+        requests.m_toggle_pip = true;
+    }
+    ImGui::SameLine();
+    if (icon_button("##fullscreen", state.m_fullscreen ? icon_t::exit_fullscreen : icon_t::fullscreen,
+                    opts("Во весь экран (F)"))) {
+        requests.m_toggle_fullscreen = true;
+    }
+}
+
+void draw_diagnostics(app_t& app, ImVec2 min) {
+    const auto& d = app.playback().diagnostics();
+    const auto& st = app.player().status();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const std::string text = std::format(
+        "RTT {:.0f} мс (джиттер {:.0f}) · смещение часов {:+.0f} мс{}\n"
+        "ожидается {:.2f} · локально {:.2f} · Δ {:+.0f} мс\n"
+        "скорость {:.3f}{} · перемоток {} · упреждение {:.0f} мс\n"
+        "кэш {:.1f} с · декодер {} · {}×{} {:.0f} к/с · пропущено {}\n"
+        "состояние: {}{}",
+        d.m_rtt_ms, d.m_jitter_ms, d.m_clock_offset_ms, d.m_clock_synced ? "" : " (нет синхронизации)", d.m_expected,
+        d.m_local, d.m_drift * 1000.0, d.m_rate, d.m_correcting ? " (коррекция)" : "", d.m_correction_seeks,
+        d.m_seek_compensation * 1000.0, d.m_cache_seconds, st.m_hwdec.empty() ? "—" : st.m_hwdec, st.m_width,
+        st.m_height, st.m_fps, st.m_dropped_frames, to_string(d.m_reported), d.m_live ? " · эфир" : "");
+    const ImVec2 ts = ImGui::CalcTextSize(text.c_str());
+    const ImVec2 a(min.x + scaled(10), min.y + scaled(10));
+    dl->AddRectFilled(a, ImVec2(a.x + ts.x + scaled(16), a.y + ts.y + scaled(12)), color(palette().m_overlay), scaled(8));
+    dl->AddText(ImVec2(a.x + scaled(8), a.y + scaled(6)), IM_COL32(230, 232, 238, 255), text.c_str());
+}
+
+void draw_video_area(app_t& app, main_ui_state_t& state, const video_frame_t& frame, window_requests_t& requests,
+                     ImVec2 size) {
+    const palette_t& p = palette();
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, p.m_video_bg);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, state.m_fullscreen ? 0.0f : scaled(10));
+    ImGui::BeginChild("##video", size, ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor();
+    const ImVec2 min = ImGui::GetWindowPos();
+    const ImVec2 max(min.x + size.x, min.y + size.y);
+    const float fb_scale = ImGui::GetIO().DisplayFramebufferScale.x;
+    requests.m_video_size_px = ImVec2(std::round(size.x * fb_scale), std::round(size.y * fb_scale));
+
+    const bool showing_video = frame.m_valid && !state.m_in_pip && app.player().status().m_has_media &&
+                               app.playback().phase() == client::local_phase_t::ready;
+    if (showing_video) {
+        // mpv рендерит в FBO с FLIP_Y=0, что уже совпадает с порядком строк ImGui.
+        ImGui::GetWindowDrawList()->AddImageRounded(ImTextureRef(frame.m_texture), min, max, ImVec2(0, 0),
+                                                    ImVec2(1, 1), IM_COL32_WHITE,
+                                                    state.m_fullscreen ? 0.0f : scaled(10));
+    } else {
+        draw_placeholder(app, state, min, max);
+    }
+    if (app.settings().m_show_diagnostics && app.room().current_item()) {
+        draw_diagnostics(app, min);
+    }
+
+    // Двойной щелчок — полноэкранный режим, одиночный — пауза.
+    ImGui::SetCursorScreenPos(min);
+    ImGui::InvisibleButton("##video_click", ImVec2(size.x, size.y - (state.m_fullscreen ? scaled(110) : 0)));
+    if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+        requests.m_toggle_fullscreen = true;
+    }
+
+    // В полноэкранном режиме панель управления поверх видео и скрывается сама.
+    const int64_t now_ms = time::steady_ms();
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+    if (mouse.x != state.m_last_mouse.x || mouse.y != state.m_last_mouse.y) {
+        state.m_last_mouse = mouse;
+        state.m_controls_until_ms = now_ms + k_controls_hide_ms;
+    }
+    if (state.m_fullscreen && now_ms < state.m_controls_until_ms) {
+        const float h = scaled(104);
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilledMultiColor(ImVec2(min.x, max.y - h * 1.6f), max, IM_COL32(0, 0, 0, 0), IM_COL32(0, 0, 0, 0),
+                                    IM_COL32(0, 0, 0, 200), IM_COL32(0, 0, 0, 200));
+        ImGui::SetCursorScreenPos(ImVec2(min.x + scaled(20), max.y - h));
+        ImGui::BeginChild("##overlay_controls", ImVec2(size.x - scaled(40), h - scaled(10)), ImGuiChildFlags_None,
+                          ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar);
+        if (const auto* item = app.room().current_item()) {
+            ImGui::PushFont(fonts().m_semibold, 0);
+            ImGui::TextUnformatted(item->m_title.c_str());
+            ImGui::PopFont();
+        }
+        draw_controls(app, state, requests, true);
+        ImGui::EndChild();
+    } else if (state.m_fullscreen) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_None);
+    }
+    ImGui::EndChild();
+}
+
+// ---- боковая панель ------------------------------------------------------------------
+
+void draw_media_row(app_t& app, const media_item_t& item, bool current, float width, const char* id) {
+    const palette_t& p = palette();
+    const float thumb_h = scaled(54);
+    const float thumb_w = thumb_h * 16.0f / 9.0f;
+    const ImVec2 start = ImGui::GetCursorScreenPos();
+    if (current) {
+        ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(start.x - scaled(6), start.y - scaled(4)),
+                                                  ImVec2(start.x + width, start.y + thumb_h + scaled(4)),
+                                                  color(p.m_accent, 0.14f), scaled(8));
+        ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(start.x - scaled(6), start.y - scaled(4)),
+                                                  ImVec2(start.x - scaled(3), start.y + thumb_h + scaled(4)),
+                                                  color(p.m_accent), scaled(2));
+    }
+    ImGui::PushID(id);
+    thumbnail_image(app, item.m_thumbnail, ImVec2(thumb_w, thumb_h), item.m_is_live);
+    ImGui::SameLine();
+    ImGui::BeginGroup();
+    const float text_w = width - thumb_w - scaled(80);
+    ImGui::PushFont(current ? fonts().m_semibold : nullptr, 0);
+    text_ellipsis(item.m_title.empty() ? item.m_locator : item.m_title, text_w);
+    ImGui::PopFont();
+    std::string meta = item.m_author;
+    if (item.m_duration > 0) {
+        meta += (meta.empty() ? "" : " · ") + str::format_duration(item.m_duration);
+    }
+    if (const auto* m = app.room().member(item.m_added_by)) {
+        meta += (meta.empty() ? "" : " · ") + m->m_name;
+    }
+    ImGui::PushStyleColor(ImGuiCol_Text, p.m_text_dim);
+    text_ellipsis(meta, text_w);
+    ImGui::PopStyleColor();
+    ImGui::EndGroup();
+    ImGui::PopID();
+}
+
+void draw_queue_tab(app_t& app, main_ui_state_t& state) {
+    auto& room = app.room();
+    const bool can_edit = room.can_edit_queue();
+    const bool can_control = room.can_control();
+    // Добавление по ссылке.
+    ImGui::SetNextItemWidth(-scaled(44));
+    const bool enter = ImGui::InputTextWithHint("##add_link", "Ссылка: YouTube, Twitch, .mp4, .m3u8…",
+                                                state.m_add_link.data(), state.m_add_link.size(),
+                                                ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::SameLine();
+    if (app.adding()) {
+        spinner("##adding", 12, color(palette().m_accent));
+    } else if (icon_button("##add", icon_t::plus, {.m_size = 32, .m_tooltip = "Добавить в очередь", .m_disabled = !can_edit}) ||
+               (enter && can_edit)) {
+        app.add_input(state.m_add_link.data(), "end");
+        state.m_add_link[0] = '\0';
+    }
+    const auto& items = room.room().m_queue.m_items;
+    const std::string& current = room.room().m_playback.m_timeline.m_item_id;
+    text_dim(items.empty() ? std::string("Очередь пуста") : std::format("В очереди: {}", items.size()));
+    if (!items.empty() && can_edit) {
+        ImGui::SameLine(ImGui::GetContentRegionAvail().x - scaled(70) + ImGui::GetCursorPosX());
+        if (ImGui::SmallButton("Очистить")) {
+            room.queue_clear();
+        }
+    }
+    ImGui::BeginChild("##queue_list", ImVec2(0, 0), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
+    const float width = ImGui::GetContentRegionAvail().x;
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto& item = items[i];
+        ImGui::PushID(item.m_id.c_str());
+        const ImVec2 row_start = ImGui::GetCursorScreenPos();
+        draw_media_row(app, item, item.m_id == current, width, "row");
+        const ImVec2 row_end(row_start.x + width, ImGui::GetItemRectMax().y);
+        // Вся строка — область для перетаскивания и двойного щелчка.
+        ImGui::SetCursorScreenPos(row_start);
+        ImGui::InvisibleButton("##row_hit", ImVec2(width - scaled(76), row_end.y - row_start.y));
+        const bool hovered = ImGui::IsItemHovered();
+        if (hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && can_control) {
+            room.queue_play(item.m_id);
+        }
+        if (can_edit && ImGui::BeginDragDropSource()) {
+            ImGui::SetDragDropPayload("PH_QUEUE_ITEM", item.m_id.c_str(), item.m_id.size() + 1);
+            ImGui::TextUnformatted(item.m_title.c_str());
+            ImGui::EndDragDropSource();
+        }
+        if (can_edit && ImGui::BeginDragDropTarget()) {
+            if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("PH_QUEUE_ITEM")) {
+                room.queue_move(static_cast<const char*>(payload->Data), i);
+            }
+            ImGui::EndDragDropTarget();
+        }
+        // Кнопки справа.
+        ImGui::SetCursorScreenPos(ImVec2(row_start.x + width - scaled(70), row_start.y + scaled(12)));
+        if (icon_button("##play_now", icon_t::play, {.m_size = 30, .m_tooltip = "Смотреть сейчас",
+                                                      .m_disabled = !can_control || item.m_id == current})) {
+            room.queue_play(item.m_id);
+        }
+        ImGui::SameLine(0, scaled(4));
+        if (icon_button("##remove", icon_t::trash, {.m_size = 30, .m_tooltip = "Удалить", .m_disabled = !can_edit})) {
+            room.queue_remove(item.m_id);
+        }
+        ImGui::SetCursorScreenPos(ImVec2(row_start.x, row_end.y + scaled(10)));
+        ImGui::Dummy(ImVec2(0, 0));
+        (void)hovered;
+        ImGui::PopID();
+    }
+    ImGui::EndChild();
+}
+
+void draw_search_tab(app_t& app, main_ui_state_t& state) {
+    auto& search = app.search();
+    const auto searchable = app.media().registry().with(media::capability_t::search);
+    if (searchable.empty()) {
+        text_dim("Ни один источник не поддерживает поиск.");
+        return;
+    }
+    if (searchable.size() > 1) {
+        ImGui::SetNextItemWidth(scaled(110));
+        if (ImGui::BeginCombo("##search_source", search.m_source.c_str())) {
+            for (auto* source : searchable) {
+                if (ImGui::Selectable(source->info().m_display_name.c_str(), source->info().m_id == search.m_source)) {
+                    search.m_source = source->info().m_id;
+                }
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SameLine();
+    } else {
+        search.m_source = searchable.front()->info().m_id;
+    }
+    ImGui::SetNextItemWidth(-scaled(44));
+    const bool enter = ImGui::InputTextWithHint("##search", "Поиск на YouTube", state.m_search.data(),
+                                                state.m_search.size(), ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::SameLine();
+    if (search.m_busy) {
+        spinner("##searching", 12, color(palette().m_accent));
+    } else if (icon_button("##do_search", icon_t::search, {.m_size = 32, .m_tooltip = "Искать"}) || enter) {
+        search.m_query = state.m_search.data();
+        app.run_search();
+    }
+    if (!search.m_error.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, palette().m_danger);
+        ImGui::TextWrapped("%s", search.m_error.c_str());
+        ImGui::PopStyleColor();
+    } else if (!search.m_busy && search.m_results.empty() && !search.m_last_query.empty()) {
+        text_dim("Ничего не найдено");
+    }
+    const bool can_edit = app.room().can_edit_queue();
+    ImGui::BeginChild("##search_list", ImVec2(0, 0), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
+    const float width = ImGui::GetContentRegionAvail().x;
+    for (size_t i = 0; i < search.m_results.size(); ++i) {
+        const auto& item = search.m_results[i];
+        ImGui::PushID(static_cast<int>(i));
+        const ImVec2 row_start = ImGui::GetCursorScreenPos();
+        draw_media_row(app, item, false, width, "result");
+        const float row_bottom = ImGui::GetItemRectMax().y;
+        ImGui::SetCursorScreenPos(ImVec2(row_start.x + width - scaled(70), row_start.y + scaled(12)));
+        if (icon_button("##add_result", icon_t::plus, {.m_size = 30, .m_tooltip = "В конец очереди", .m_disabled = !can_edit})) {
+            app.add_items({item}, "end");
+            app.notify("Добавлено в очередь", toast_level_t::success);
+        }
+        ImGui::SameLine(0, scaled(4));
+        if (icon_button("##next_result", icon_t::play_next, {.m_size = 30, .m_tooltip = "Следующим", .m_disabled = !can_edit})) {
+            app.add_items({item}, "next");
+            app.notify("Будет следующим", toast_level_t::success);
+        }
+        ImGui::SetCursorScreenPos(ImVec2(row_start.x, row_bottom + scaled(10)));
+        ImGui::Dummy(ImVec2(0, 0));
+        ImGui::PopID();
+    }
+    ImGui::EndChild();
+}
+
+void draw_members_tab(app_t& app, main_ui_state_t& state) {
+    auto& room = app.room();
+    const palette_t& p = palette();
+    const bool owner = room.is_owner();
+    if (owner && !room.is_local()) {
+        if (ImGui::Button("Настройки комнаты", ImVec2(-1, 0))) {
+            state.m_room_settings_open = true;
+        }
+    }
+    const auto& settings = room.room().m_settings;
+    text_dim(std::format("{} · {} · {}", settings.m_visibility == visibility_t::public_room ? "публичная" : "приватная",
+                         settings.m_buffering_policy == buffering_policy_t::pause_all ? "ждать отстающих" : "не ждать",
+                         settings.m_default_perms.m_control ? "управляют все" : "управляет владелец"));
+    ImGui::Separator();
+    for (const auto& member : room.room().m_members) {
+        ImGui::PushID(member.m_id.c_str());
+        const auto* status = room.status_of(member.m_id);
+        const member_state_t ms = status ? status->m_state : member_state_t::idle;
+        ImGui::AlignTextToFramePadding();
+        status_dot(member.m_connected ? state_color(ms) : color(p.m_text_dim), 5.0f);
+        ImGui::SameLine();
+        if (member.m_role == role_t::owner) {
+            const ImVec2 pos = ImGui::GetCursorScreenPos();
+            ImGui::Dummy(ImVec2(scaled(16), ImGui::GetFrameHeight()));
+            draw_icon(ImGui::GetWindowDrawList(), icon_t::crown, ImVec2(pos.x, pos.y + scaled(5)), scaled(16),
+                      color(p.m_warning));
+            ImGui::SameLine();
+        }
+        ImGui::AlignTextToFramePadding();
+        ImGui::PushFont(member.m_id == room.member_id() ? fonts().m_semibold : nullptr, 0);
+        ImGui::TextUnformatted(member.m_id == room.member_id() ? (member.m_name + " (вы)").c_str() : member.m_name.c_str());
+        ImGui::PopFont();
+        ImGui::SameLine();
+        std::string meta = member.m_connected ? state_label(ms) : "нет связи";
+        if (status && member.m_connected && status->m_rtt_ms > 0) {
+            meta += std::format(" · {} мс", status->m_rtt_ms);
+        }
+        if (status && member.m_connected && ms == member_state_t::playing && std::abs(status->m_drift) > 0.0005) {
+            meta += std::format(" · Δ{:+.0f} мс", status->m_drift * 1000);
+        }
+        text_dim(meta);
+        if (owner && member.m_id != room.member_id()) {
+            ImGui::SameLine(ImGui::GetContentRegionAvail().x - scaled(28) + ImGui::GetCursorPosX());
+            if (icon_button("##member_menu", icon_t::chevron_down, {.m_size = 26})) {
+                ImGui::OpenPopup("##member_popup");
+            }
+            if (ImGui::BeginPopup("##member_popup")) {
+                permissions_t perms = member.m_perms;
+                if (ImGui::Checkbox("Управление воспроизведением", &perms.m_control) ||
+                    ImGui::Checkbox("Изменение очереди", &perms.m_queue)) {
+                    room.set_permissions(member.m_id, perms);
+                }
+                ImGui::Separator();
+                if (ImGui::MenuItem("Сделать владельцем")) {
+                    room.transfer_owner(member.m_id);
+                }
+                ImGui::PushStyleColor(ImGuiCol_Text, p.m_danger);
+                if (ImGui::MenuItem("Удалить из комнаты")) {
+                    room.kick(member.m_id);
+                }
+                ImGui::PopStyleColor();
+                ImGui::EndPopup();
+            }
+        }
+        ImGui::PopID();
+    }
+}
+
+void draw_room_settings(app_t& app, main_ui_state_t& state) {
+    if (state.m_room_settings_open) {
+        ImGui::OpenPopup("Настройки комнаты");
+        copy_to(state.m_room_settings_name, app.room().room().m_settings.m_name);
+        state.m_room_settings_password[0] = '\0';
+        state.m_room_settings_open = false;
+    }
+    ImGui::SetNextWindowSize(ImVec2(scaled(420), 0));
+    if (!ImGui::BeginPopupModal("Настройки комнаты", nullptr, ImGuiWindowFlags_NoResize)) {
+        return;
+    }
+    auto& room = app.room();
+    const auto& s = room.room().m_settings;
+    text_dim("Название");
+    ImGui::SetNextItemWidth(-1);
+    ImGui::InputText("##rs_name", state.m_room_settings_name.data(), state.m_room_settings_name.size());
+    bool is_public = s.m_visibility == visibility_t::public_room;
+    if (toggle("##rs_public", &is_public)) {
+        room.update_settings({{"visibility", is_public ? "public" : "private"}});
+    }
+    ImGui::SameLine();
+    ImGui::TextUnformatted("Публичная комната");
+    bool pause_all = s.m_buffering_policy == buffering_policy_t::pause_all;
+    if (toggle("##rs_pause_all", &pause_all)) {
+        room.update_settings({{"buffering", pause_all ? "pause_all" : "continue"}});
+    }
+    ImGui::SameLine();
+    ImGui::TextUnformatted("Ставить всех на паузу при буферизации участника");
+    bool auto_advance = s.m_auto_advance;
+    if (toggle("##rs_auto", &auto_advance)) {
+        room.update_settings({{"auto_advance", auto_advance}});
+    }
+    ImGui::SameLine();
+    ImGui::TextUnformatted("Автоматически включать следующее");
+    bool everyone = s.m_default_perms.m_control;
+    if (toggle("##rs_everyone", &everyone)) {
+        room.update_settings({{"default_perms", {{"control", everyone}, {"queue", everyone}}}});
+    }
+    ImGui::SameLine();
+    ImGui::TextUnformatted("Новые участники могут управлять");
+    text_dim(s.m_has_password ? "Новый пароль (пусто — снять пароль)" : "Пароль (пусто — без пароля)");
+    ImGui::SetNextItemWidth(-1);
+    ImGui::InputText("##rs_password", state.m_room_settings_password.data(), state.m_room_settings_password.size(),
+                     ImGuiInputTextFlags_Password);
+    ImGui::Dummy(ImVec2(0, scaled(6)));
+    if (accent_button("Сохранить", ImVec2(scaled(130), 0))) {
+        room.update_settings({{"name", std::string(state.m_room_settings_name.data())},
+                              {"password", std::string(state.m_room_settings_password.data())}});
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Закрыть", ImVec2(scaled(130), 0))) {
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
+void draw_sidebar(app_t& app, main_ui_state_t& state, ImVec2 size) {
+    begin_panel("##sidebar", size, 12);
+    const auto tab_button = [&](const char* label, icon_t icon, sidebar_tab_t tab, const char* tip) {
+        if (icon_button(label, icon, {.m_size = 34, .m_tooltip = tip, .m_active = state.m_tab == tab})) {
+            state.m_tab = tab;
+        }
+        ImGui::SameLine();
+    };
+    tab_button("##tab_queue", icon_t::queue, sidebar_tab_t::queue, "Очередь");
+    tab_button("##tab_search", icon_t::search, sidebar_tab_t::search, "Поиск");
+    tab_button("##tab_members", icon_t::users, sidebar_tab_t::members, "Участники");
+    ImGui::AlignTextToFramePadding();
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + scaled(4));
+    ImGui::PushFont(fonts().m_semibold, 0);
+    switch (state.m_tab) {
+    case sidebar_tab_t::queue: ImGui::TextUnformatted("Очередь"); break;
+    case sidebar_tab_t::search: ImGui::TextUnformatted("Поиск"); break;
+    case sidebar_tab_t::members:
+        ImGui::TextUnformatted(std::format("Участники · {}", app.room().room().m_members.size()).c_str());
+        break;
+    }
+    ImGui::PopFont();
+    ImGui::Separator();
+    switch (state.m_tab) {
+    case sidebar_tab_t::queue: draw_queue_tab(app, state); break;
+    case sidebar_tab_t::search: draw_search_tab(app, state); break;
+    case sidebar_tab_t::members: draw_members_tab(app, state); break;
+    }
+    ImGui::EndChild();
+}
+
+void draw_status_bar(app_t& app) {
+    const auto& st = app.player().status();
+    const auto& d = app.playback().diagnostics();
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + scaled(14));
+    ImGui::AlignTextToFramePadding();
+    std::string text;
+    if (app.room().current_item() && st.m_has_media) {
+        text = std::format("Синхронизация Δ {:+.0f} мс{} · кэш {:.0f} с · декодер {}", d.m_drift * 1000.0,
+                           d.m_correcting ? std::format(" (скорость {:.3f})", d.m_rate) : std::string(),
+                           st.m_cache_seconds, st.m_hwdec.empty() || st.m_hwdec == "no" ? "программный" : st.m_hwdec);
+    } else {
+        text = "Готово";
+    }
+    if (app.bridge_running()) {
+        text += " · прокси SOCKS5";
+    }
+    text_dim(text);
+}
+
+void draw_toasts(app_t& app) {
+    const palette_t& p = palette();
+    const ImVec2 display = ImGui::GetIO().DisplaySize;
+    float y = display.y - scaled(48);
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    for (auto it = app.toasts().rbegin(); it != app.toasts().rend(); ++it) {
+        const float wrap = scaled(360);
+        const ImVec2 ts = ImGui::CalcTextSize(it->m_text.c_str(), nullptr, false, wrap);
+        const ImVec2 size(ts.x + scaled(36), ts.y + scaled(18));
+        const ImVec2 a(display.x - size.x - scaled(16), y - size.y);
+        const ImVec4 accent = it->m_level == toast_level_t::error     ? p.m_danger
+                            : it->m_level == toast_level_t::warning   ? p.m_warning
+                            : it->m_level == toast_level_t::success   ? p.m_success
+                                                                       : p.m_accent;
+        dl->AddRectFilled(ImVec2(a.x + scaled(2), a.y + scaled(3)), ImVec2(a.x + size.x + scaled(2), a.y + size.y + scaled(3)),
+                          IM_COL32(0, 0, 0, 60), scaled(10));
+        dl->AddRectFilled(a, ImVec2(a.x + size.x, a.y + size.y), color(p.m_elevated), scaled(10));
+        dl->AddRectFilled(a, ImVec2(a.x + scaled(4), a.y + size.y), color(accent), scaled(10), ImDrawFlags_RoundLeft);
+        dl->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(a.x + scaled(18), a.y + scaled(9)), color(p.m_text),
+                    it->m_text.c_str(), nullptr, wrap);
+        y = a.y - scaled(8);
+    }
+}
+
+void handle_shortcuts(app_t& app, main_ui_state_t& state, window_requests_t& requests) {
+    const ImGuiIO& io = ImGui::GetIO();
+    if (io.WantTextInput || ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
+        return;
+    }
+    auto& pb = app.playback();
+    if (ImGui::IsKeyPressed(ImGuiKey_Space, false)) {
+        pb.toggle_pause();
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow)) {
+        pb.seek_relative(-5);
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_RightArrow)) {
+        pb.seek_relative(5);
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_UpArrow)) {
+        app.set_volume(app.settings().m_volume + 5);
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_DownArrow)) {
+        app.set_volume(app.settings().m_volume - 5);
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_F, false)) {
+        requests.m_toggle_fullscreen = true;
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_P, false)) {
+        requests.m_toggle_pip = true;
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_M, false)) {
+        app.toggle_mute();
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_N, false)) {
+        pb.next();
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) && state.m_fullscreen) {
+        requests.m_toggle_fullscreen = true;
+    }
+}
+
+} // namespace
+
+bool main_needs_animation(app_t& app, const main_ui_state_t& state) {
+    const auto phase = app.playback().phase();
+    const bool loading = app.room().current_item() &&
+                         (phase == client::local_phase_t::resolving || phase == client::local_phase_t::loading);
+    return loading || app.adding() || app.search().m_busy || app.deps().m_installing || app.deps().m_checking ||
+           (state.m_fullscreen && time::steady_ms() < state.m_controls_until_ms + 50);
+}
+
+void draw_main_window(app_t& app, main_ui_state_t& state, const video_frame_t& frame, window_requests_t& requests) {
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(viewport->Pos);
+    ImGui::SetNextWindowSize(viewport->Size);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+    ImGui::Begin("##main", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                     ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::PopStyleVar(2);
+
+    if (!app.room().in_room()) {
+        draw_top_bar(app, state, requests);
+        ImGui::BeginChild("##lobby_scroll", ImVec2(0, 0), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
+        draw_lobby(app, state);
+        ImGui::EndChild();
+    } else if (state.m_fullscreen) {
+        draw_video_area(app, state, frame, requests, ImGui::GetContentRegionAvail());
+    } else {
+        draw_top_bar(app, state, requests);
+        const float gap = scaled(10);
+        ImGui::SetCursorPos(ImVec2(gap, ImGui::GetCursorPosY() + gap));
+        const ImVec2 avail = ImGui::GetContentRegionAvail();
+        const float sidebar_w = std::min(scaled(k_sidebar_w), avail.x * 0.45f);
+        const float left_w = avail.x - sidebar_w - gap * 2;
+        const float body_h = avail.y - scaled(k_statusbar_h) - gap;
+        ImGui::BeginGroup();
+        const float controls_h = scaled(k_controls_h + 46);
+        draw_video_area(app, state, frame, requests, ImVec2(left_w, std::max(scaled(120), body_h - controls_h)));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(scaled(4), scaled(4)));
+        ImGui::BeginChild("##controls", ImVec2(left_w, controls_h - ImGui::GetStyle().ItemSpacing.y),
+                          ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar);
+        ImGui::PopStyleVar();
+        draw_controls(app, state, requests, false);
+        if (const auto* item = app.room().current_item()) {
+            ImGui::PushFont(fonts().m_semibold, 0);
+            text_ellipsis(item->m_title, left_w * 0.7f);
+            ImGui::PopFont();
+            if (!item->m_author.empty()) {
+                ImGui::SameLine();
+                text_dim(item->m_author);
+            }
+        }
+        ImGui::EndChild();
+        ImGui::EndGroup();
+        ImGui::SameLine(0, gap);
+        draw_sidebar(app, state, ImVec2(sidebar_w, body_h));
+        draw_status_bar(app);
+    }
+    handle_shortcuts(app, state, requests);
+    draw_room_settings(app, state);
+    draw_settings(app, state, requests);
+    draw_toasts(app);
+    ImGui::End();
+}
+
+} // namespace ph::ui

@@ -1,0 +1,125 @@
+#include "tools/ytdlp.hpp"
+
+#include "core/log.hpp"
+#include "core/strings.hpp"
+#include "tools/process.hpp"
+
+#include <format>
+
+namespace ph::tools {
+
+namespace {
+
+constexpr std::string_view k_log = "yt-dlp";
+
+std::string last_error_line(std::string_view text) {
+    std::string_view found;
+    for (const auto line : str::split(text, '\n')) {
+        if (line.starts_with("ERROR:")) {
+            found = line;
+        }
+    }
+    if (found.empty()) {
+        // Последняя непустая строка.
+        for (const auto line : str::split(text, '\n')) {
+            if (!str::trim(line).empty()) {
+                found = line;
+            }
+        }
+    }
+    return str::truncate_utf8(str::trim(found), 400);
+}
+
+} // namespace
+
+std::string explain_ytdlp_error(std::string_view text) {
+    const std::string lower = str::to_lower(text);
+    const auto has = [&](std::string_view needle) { return lower.find(needle) != std::string::npos; };
+    const std::string detail = last_error_line(text);
+    if (has("sign in to confirm") || has("not a bot")) {
+        return "YouTube требует подтверждения, что вы не бот. Попробуйте включить прокси, сменить его адрес "
+               "или обновить yt-dlp. (" + detail + ")";
+    }
+    if (has("no supported javascript runtime") || has("js runtime") || has("javascript runtime")) {
+        return "yt-dlp нужен JavaScript-рантайм (deno) для YouTube. Установите deno или укажите путь в "
+               "настройках зависимостей. (" + detail + ")";
+    }
+    if (has("ejs") && (has("challenge") || has("solver"))) {
+        return "yt-dlp не смог решить JS-задачу YouTube: обновите yt-dlp или разрешите загрузку компонентов EJS. (" +
+               detail + ")";
+    }
+    if (has("signature extraction failed") || has("nsig extraction failed") || has("unable to extract")) {
+        return "yt-dlp устарел для текущей версии сайта — обновите его в настройках зависимостей. (" + detail + ")";
+    }
+    if (has("private video")) {
+        return "Видео приватное.";
+    }
+    if (has("video unavailable") || has("this video is not available")) {
+        return "Видео недоступно (удалено или ограничено в вашем регионе).";
+    }
+    if (has("live event will begin") || has("premieres in")) {
+        return "Трансляция ещё не началась.";
+    }
+    if (has("is not currently live") || has("is offline")) {
+        return "Канал сейчас не в эфире.";
+    }
+    if (has("age") && has("confirm your age")) {
+        return "Видео с возрастным ограничением: требуется авторизация.";
+    }
+    if (has("requested format is not available")) {
+        return "Выбранное качество недоступно для этого видео.";
+    }
+    if (has("unable to download") || has("timed out") || has("connection") || has("proxy")) {
+        return "Сетевая ошибка yt-dlp — проверьте подключение и настройки прокси. (" + detail + ")";
+    }
+    return detail.empty() ? std::string("yt-dlp завершился с ошибкой") : detail;
+}
+
+result_t<nlohmann::json> ytdlp_t::dump_json(const std::string& url, const std::vector<std::string>& extra_args,
+                                            const std::optional<net::socks_proxy_t>& proxy,
+                                            const cancel_token_t& cancel) const {
+    const ytdlp_config_t config = m_config();
+    if (config.m_executable.empty()) {
+        return make_error(errc_t::not_found, "yt-dlp не найден. Установите его в настройках зависимостей.");
+    }
+    std::vector<std::string> args = {
+        "--dump-single-json", "--no-warnings", "--no-progress", "--ignore-config", "--no-cache-dir",
+        "--encoding", "utf-8", "--socket-timeout", "20",
+    };
+    if (!config.m_js_runtime.empty()) {
+        args.push_back("--js-runtimes");
+        args.push_back(std::format("{}:{}", config.m_js_runtime_name, config.m_js_runtime.string()));
+    }
+    if (config.m_allow_remote_components) {
+        args.push_back("--remote-components");
+        args.push_back("ejs:github");
+    }
+    if (proxy) {
+        args.push_back("--proxy");
+        args.push_back(proxy->url());
+    }
+    args.insert(args.end(), extra_args.begin(), extra_args.end());
+    // "--" отделяет URL от опций: строка из сети не может быть интерпретирована как флаг.
+    args.push_back("--");
+    args.push_back(url);
+
+    process_options_t options;
+    options.m_timeout = config.m_timeout;
+    options.m_cancel = cancel;
+    log::debug(k_log, "resolving {}", url);
+    auto result = run_process(config.m_executable, args, options);
+    if (!result) {
+        return result.error();
+    }
+    if (result->m_exit_code != 0) {
+        log::warn(k_log, "exit {}: {}", result->m_exit_code, last_error_line(result->m_stderr));
+        return make_error(errc_t::external_tool, explain_ytdlp_error(result->m_stderr));
+    }
+    auto json = nlohmann::json::parse(result->m_stdout, nullptr, false);
+    if (json.is_discarded() || !json.is_object()) {
+        return make_error(errc_t::parse, "yt-dlp вернул некорректный JSON");
+    }
+    return json;
+}
+
+} // namespace ph::tools

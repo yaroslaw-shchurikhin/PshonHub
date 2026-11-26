@@ -1,0 +1,682 @@
+#include "protocol/codec.hpp"
+
+#include "core/strings.hpp"
+
+#include <cmath>
+#include <format>
+#include <limits>
+
+namespace ph::protocol {
+
+namespace {
+
+constexpr int k_max_depth = 16;
+
+// Предварительная проверка вложенности до разбора, чтобы ограничить работу парсера
+// на враждебных входных данных.
+bool depth_within_limit(std::string_view text) {
+    int depth = 0;
+    bool in_string = false;
+    bool escape = false;
+    for (const char c : text) {
+        if (in_string) {
+            if (escape) {
+                escape = false;
+            } else if (c == '\\') {
+                escape = true;
+            } else if (c == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        if (c == '"') {
+            in_string = true;
+        } else if (c == '{' || c == '[') {
+            if (++depth > k_max_depth) {
+                return false;
+            }
+        } else if (c == '}' || c == ']') {
+            --depth;
+        }
+    }
+    return true;
+}
+
+template <typename T>
+error_t parse_error(std::string_view what, const std::string& detail) {
+    return make_error(errc_t::parse, std::format("{}: {}", what, detail));
+}
+
+} // namespace
+
+result_t<json_t> parse_message(std::string_view text) {
+    if (text.size() > limits::k_max_message_bytes) {
+        return make_error(errc_t::limit_exceeded, "message too large");
+    }
+    if (!depth_within_limit(text)) {
+        return make_error(errc_t::limit_exceeded, "message nested too deeply");
+    }
+    json_t value = json_t::parse(text, nullptr, false);
+    if (value.is_discarded() || !value.is_object()) {
+        return make_error(errc_t::parse, "malformed json");
+    }
+    const auto it = value.find("type");
+    if (it == value.end() || !it->is_string()) {
+        return make_error(errc_t::parse, "missing type");
+    }
+    return value;
+}
+
+std::string serialize(const json_t& message) {
+    // replace: некорректный UTF-8 не должен ронять сериализацию.
+    return message.dump(-1, ' ', false, json_t::error_handler_t::replace);
+}
+
+// ---- field_reader_t ----------------------------------------------------------
+
+void field_reader_t::fail(std::string message) {
+    if (m_error.empty()) {
+        m_error = std::move(message);
+    }
+}
+
+const json_t* field_reader_t::find(std::string_view key, bool required) {
+    if (!m_error.empty()) {
+        return nullptr;
+    }
+    if (!m_object.is_object()) {
+        fail("expected object");
+        return nullptr;
+    }
+    const auto it = m_object.find(key);
+    if (it == m_object.end() || it->is_null()) {
+        if (required) {
+            fail(std::format("missing field '{}'", key));
+        }
+        return nullptr;
+    }
+    return &*it;
+}
+
+std::string field_reader_t::string(std::string_view key, size_t max_bytes, bool required, std::string fallback) {
+    auto value = optional_string(key, max_bytes);
+    if (!value) {
+        if (required) {
+            fail(std::format("missing field '{}'", key));
+        }
+        return fallback;
+    }
+    return std::move(*value);
+}
+
+std::optional<std::string> field_reader_t::optional_string(std::string_view key, size_t max_bytes) {
+    const json_t* value = find(key, false);
+    if (!value) {
+        return std::nullopt;
+    }
+    if (!value->is_string()) {
+        fail(std::format("field '{}' must be a string", key));
+        return std::nullopt;
+    }
+    const auto& text = value->get_ref<const std::string&>();
+    if (text.size() > max_bytes) {
+        fail(std::format("field '{}' is too long", key));
+        return std::nullopt;
+    }
+    if (!str::is_valid_utf8(text)) {
+        fail(std::format("field '{}' is not valid utf-8", key));
+        return std::nullopt;
+    }
+    return text;
+}
+
+double field_reader_t::number(std::string_view key, double min, double max, bool required, double fallback) {
+    auto value = optional_number(key, min, max);
+    if (!value) {
+        if (required) {
+            fail(std::format("missing field '{}'", key));
+        }
+        return fallback;
+    }
+    return *value;
+}
+
+std::optional<double> field_reader_t::optional_number(std::string_view key, double min, double max) {
+    const json_t* value = find(key, false);
+    if (!value) {
+        return std::nullopt;
+    }
+    if (!value->is_number()) {
+        fail(std::format("field '{}' must be a number", key));
+        return std::nullopt;
+    }
+    const double number = value->get<double>();
+    if (!std::isfinite(number) || number < min || number > max) {
+        fail(std::format("field '{}' is out of range", key));
+        return std::nullopt;
+    }
+    return number;
+}
+
+int64_t field_reader_t::integer(std::string_view key, int64_t min, int64_t max, bool required, int64_t fallback) {
+    auto value = optional_integer(key, min, max);
+    if (!value) {
+        if (required) {
+            fail(std::format("missing field '{}'", key));
+        }
+        return fallback;
+    }
+    return *value;
+}
+
+std::optional<int64_t> field_reader_t::optional_integer(std::string_view key, int64_t min, int64_t max) {
+    const json_t* value = find(key, false);
+    if (!value) {
+        return std::nullopt;
+    }
+    if (!value->is_number_integer()) {
+        fail(std::format("field '{}' must be an integer", key));
+        return std::nullopt;
+    }
+    int64_t number = 0;
+    if (value->is_number_unsigned()) {
+        const auto u = value->get<uint64_t>();
+        if (u > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+            fail(std::format("field '{}' is out of range", key));
+            return std::nullopt;
+        }
+        number = static_cast<int64_t>(u);
+    } else {
+        number = value->get<int64_t>();
+    }
+    if (number < min || number > max) {
+        fail(std::format("field '{}' is out of range", key));
+        return std::nullopt;
+    }
+    return number;
+}
+
+bool field_reader_t::boolean(std::string_view key, bool required, bool fallback) {
+    auto value = optional_boolean(key);
+    if (!value) {
+        if (required) {
+            fail(std::format("missing field '{}'", key));
+        }
+        return fallback;
+    }
+    return *value;
+}
+
+std::optional<bool> field_reader_t::optional_boolean(std::string_view key) {
+    const json_t* value = find(key, false);
+    if (!value) {
+        return std::nullopt;
+    }
+    if (!value->is_boolean()) {
+        fail(std::format("field '{}' must be a boolean", key));
+        return std::nullopt;
+    }
+    return value->get<bool>();
+}
+
+const json_t* field_reader_t::array(std::string_view key, size_t max_items, bool required) {
+    const json_t* value = find(key, required);
+    if (!value) {
+        return nullptr;
+    }
+    if (!value->is_array()) {
+        fail(std::format("field '{}' must be an array", key));
+        return nullptr;
+    }
+    if (value->size() > max_items) {
+        fail(std::format("field '{}' has too many items", key));
+        return nullptr;
+    }
+    return value;
+}
+
+const json_t* field_reader_t::object(std::string_view key, bool required) {
+    const json_t* value = find(key, required);
+    if (!value) {
+        return nullptr;
+    }
+    if (!value->is_object()) {
+        fail(std::format("field '{}' must be an object", key));
+        return nullptr;
+    }
+    return value;
+}
+
+// ---- сериализация --------------------------------------------------------------
+
+json_t to_json(const media_item_t& item) {
+    json_t j = {
+        {"id", item.m_id},
+        {"source", item.m_source},
+        {"locator", item.m_locator},
+        {"title", item.m_title},
+        {"duration", item.m_duration},
+        {"live", item.m_is_live},
+    };
+    if (!item.m_author.empty()) {
+        j["author"] = item.m_author;
+    }
+    if (!item.m_thumbnail.empty()) {
+        j["thumbnail"] = item.m_thumbnail;
+    }
+    if (!item.m_added_by.empty()) {
+        j["added_by"] = item.m_added_by;
+    }
+    return j;
+}
+
+json_t to_json(const permissions_t& perms) {
+    return {{"control", perms.m_control}, {"queue", perms.m_queue}};
+}
+
+json_t to_json(const member_t& member) {
+    return {
+        {"id", member.m_id},
+        {"name", member.m_name},
+        {"role", to_string(member.m_role)},
+        {"perms", to_json(member.m_perms)},
+        {"connected", member.m_connected},
+    };
+}
+
+json_t to_json(const member_status_t& status) {
+    return {
+        {"member", status.m_member_id},
+        {"state", to_string(status.m_state)},
+        {"item", status.m_item_id},
+        {"pos", status.m_position},
+        {"rev", status.m_revision},
+        {"rtt", status.m_rtt_ms},
+        {"drift", status.m_drift},
+    };
+}
+
+json_t to_json(const room_settings_t& settings) {
+    return {
+        {"name", settings.m_name},
+        {"visibility", to_string(settings.m_visibility)},
+        {"has_password", settings.m_has_password},
+        {"buffering", to_string(settings.m_buffering_policy)},
+        {"default_perms", to_json(settings.m_default_perms)},
+        {"auto_advance", settings.m_auto_advance},
+    };
+}
+
+json_t to_json(const timeline_t& timeline) {
+    return {
+        {"item", timeline.m_item_id},
+        {"paused", timeline.m_paused},
+        {"pos", timeline.m_position},
+        {"ref", timeline.m_reference_time},
+        {"rate", timeline.m_rate},
+    };
+}
+
+json_t to_json(const playback_t& playback) {
+    return {
+        {"timeline", to_json(playback.m_timeline)},
+        {"hold", to_string(playback.m_hold)},
+        {"rev", playback.m_revision},
+        {"live", playback.m_is_live},
+    };
+}
+
+json_t to_json(const queue_t& queue) {
+    json_t items = json_t::array();
+    for (const auto& item : queue.m_items) {
+        items.push_back(to_json(item));
+    }
+    return {{"items", std::move(items)}, {"rev", queue.m_revision}};
+}
+
+json_t to_json(const room_summary_t& summary) {
+    return {
+        {"id", summary.m_id},
+        {"name", summary.m_name},
+        {"members", summary.m_members},
+        {"has_password", summary.m_has_password},
+        {"now_playing", summary.m_now_playing},
+    };
+}
+
+json_t to_json(const room_snapshot_t& snapshot) {
+    json_t members = json_t::array();
+    for (const auto& member : snapshot.m_members) {
+        members.push_back(to_json(member));
+    }
+    json_t statuses = json_t::array();
+    for (const auto& status : snapshot.m_statuses) {
+        statuses.push_back(to_json(status));
+    }
+    return {
+        {"room", snapshot.m_room_id},
+        {"settings", to_json(snapshot.m_settings)},
+        {"members", std::move(members)},
+        {"statuses", std::move(statuses)},
+        {"queue", to_json(snapshot.m_queue)},
+        {"playback", to_json(snapshot.m_playback)},
+    };
+}
+
+// ---- разбор -------------------------------------------------------------------
+
+namespace {
+
+template <typename T>
+result_t<T> finish(field_reader_t& reader, T value, std::string_view what) {
+    if (!reader.ok()) {
+        return make_error(errc_t::parse, std::format("{}: {}", what, reader.error()));
+    }
+    return value;
+}
+
+} // namespace
+
+result_t<media_item_t> parse_media_item(const json_t& value) {
+    field_reader_t r(value);
+    media_item_t item;
+    item.m_id = r.string("id", limits::k_max_id, false);
+    item.m_source = r.string("source", limits::k_max_source);
+    item.m_locator = r.string("locator", limits::k_max_locator);
+    item.m_title = r.string("title", limits::k_max_title, false);
+    item.m_author = r.string("author", limits::k_max_name * 2, false);
+    item.m_thumbnail = r.string("thumbnail", limits::k_max_thumbnail, false);
+    item.m_duration = r.number("duration", 0, limits::k_max_duration, false, 0);
+    item.m_is_live = r.boolean("live", false, false);
+    item.m_added_by = r.string("added_by", limits::k_max_id, false);
+    if (r.ok() && (item.m_source.empty() || item.m_locator.empty())) {
+        r.fail("empty source or locator");
+    }
+    if (r.ok() && !item.m_thumbnail.empty() && !str::istarts_with(item.m_thumbnail, "https://") &&
+        !str::istarts_with(item.m_thumbnail, "http://")) {
+        r.fail("thumbnail must be http(s) url");
+    }
+    return finish(r, std::move(item), "media item");
+}
+
+result_t<permissions_t> parse_permissions(const json_t& value) {
+    field_reader_t r(value);
+    permissions_t perms;
+    perms.m_control = r.boolean("control");
+    perms.m_queue = r.boolean("queue");
+    return finish(r, perms, "permissions");
+}
+
+result_t<member_t> parse_member(const json_t& value) {
+    field_reader_t r(value);
+    member_t member;
+    member.m_id = r.string("id", limits::k_max_id);
+    member.m_name = r.string("name", limits::k_max_name * 4);
+    const auto role = parse_role(r.string("role", 16));
+    member.m_connected = r.boolean("connected", false, true);
+    if (const json_t* perms = r.object("perms")) {
+        auto parsed = parse_permissions(*perms);
+        if (!parsed) {
+            r.fail(parsed.error().m_message);
+        } else {
+            member.m_perms = *parsed;
+        }
+    }
+    if (r.ok() && !role) {
+        r.fail("unknown role");
+    }
+    member.m_role = role.value_or(role_t::member);
+    return finish(r, std::move(member), "member");
+}
+
+result_t<member_status_t> parse_member_status(const json_t& value) {
+    field_reader_t r(value);
+    member_status_t status;
+    status.m_member_id = r.string("member", limits::k_max_id, false);
+    const auto state = parse_member_state(r.string("state", 16));
+    status.m_item_id = r.string("item", limits::k_max_id, false);
+    status.m_position = r.number("pos", 0, limits::k_max_duration, false, 0);
+    status.m_revision = r.integer("rev", 0, std::numeric_limits<int64_t>::max(), false, 0);
+    status.m_rtt_ms = static_cast<int32_t>(r.integer("rtt", 0, 600'000, false, 0));
+    status.m_drift = r.number("drift", -limits::k_max_duration, limits::k_max_duration, false, 0);
+    if (r.ok() && !state) {
+        r.fail("unknown state");
+    }
+    status.m_state = state.value_or(member_state_t::idle);
+    return finish(r, std::move(status), "member status");
+}
+
+result_t<room_settings_t> parse_room_settings(const json_t& value) {
+    field_reader_t r(value);
+    room_settings_t settings;
+    settings.m_name = r.string("name", limits::k_max_room_name * 4);
+    const auto visibility = parse_visibility(r.string("visibility", 16));
+    settings.m_has_password = r.boolean("has_password", false, false);
+    const auto policy = parse_buffering_policy(r.string("buffering", 24));
+    if (const json_t* perms = r.object("default_perms")) {
+        auto parsed = parse_permissions(*perms);
+        if (parsed) {
+            settings.m_default_perms = *parsed;
+        } else {
+            r.fail(parsed.error().m_message);
+        }
+    }
+    settings.m_auto_advance = r.boolean("auto_advance", false, true);
+    if (r.ok() && (!visibility || !policy)) {
+        r.fail("unknown enum value");
+    }
+    settings.m_visibility = visibility.value_or(visibility_t::private_room);
+    settings.m_buffering_policy = policy.value_or(buffering_policy_t::pause_all);
+    return finish(r, std::move(settings), "settings");
+}
+
+result_t<timeline_t> parse_timeline(const json_t& value) {
+    field_reader_t r(value);
+    timeline_t timeline;
+    timeline.m_item_id = r.string("item", limits::k_max_id, false);
+    timeline.m_paused = r.boolean("paused");
+    timeline.m_position = r.number("pos", 0, limits::k_max_duration);
+    timeline.m_reference_time = r.integer("ref", std::numeric_limits<int64_t>::min() / 2,
+                                          std::numeric_limits<int64_t>::max() / 2);
+    timeline.m_rate = r.number("rate", limits::k_min_rate, limits::k_max_rate);
+    return finish(r, std::move(timeline), "timeline");
+}
+
+result_t<playback_t> parse_playback(const json_t& value) {
+    field_reader_t r(value);
+    playback_t playback;
+    if (const json_t* timeline = r.object("timeline")) {
+        auto parsed = parse_timeline(*timeline);
+        if (parsed) {
+            playback.m_timeline = std::move(*parsed);
+        } else {
+            r.fail(parsed.error().m_message);
+        }
+    }
+    const auto hold = parse_hold(r.string("hold", 16));
+    playback.m_revision = r.integer("rev", 0, std::numeric_limits<int64_t>::max());
+    playback.m_is_live = r.boolean("live", false, false);
+    if (r.ok() && !hold) {
+        r.fail("unknown hold");
+    }
+    playback.m_hold = hold.value_or(hold_t::none);
+    return finish(r, std::move(playback), "playback");
+}
+
+result_t<queue_t> parse_queue(const json_t& value) {
+    field_reader_t r(value);
+    queue_t queue;
+    queue.m_revision = r.integer("rev", 0, std::numeric_limits<int64_t>::max());
+    if (const json_t* items = r.array("items", limits::k_max_queue)) {
+        for (const auto& entry : *items) {
+            auto item = parse_media_item(entry);
+            if (!item) {
+                r.fail(item.error().m_message);
+                break;
+            }
+            queue.m_items.push_back(std::move(*item));
+        }
+    }
+    return finish(r, std::move(queue), "queue");
+}
+
+result_t<room_summary_t> parse_room_summary(const json_t& value) {
+    field_reader_t r(value);
+    room_summary_t summary;
+    summary.m_id = r.string("id", limits::k_max_id);
+    summary.m_name = r.string("name", limits::k_max_room_name * 4, false);
+    summary.m_members = static_cast<size_t>(r.integer("members", 0, 100'000, false, 0));
+    summary.m_has_password = r.boolean("has_password", false, false);
+    summary.m_now_playing = r.string("now_playing", limits::k_max_title, false);
+    return finish(r, std::move(summary), "room summary");
+}
+
+result_t<room_snapshot_t> parse_room_snapshot(const json_t& value) {
+    field_reader_t r(value);
+    room_snapshot_t snapshot;
+    snapshot.m_room_id = r.string("room", limits::k_max_id);
+    if (const json_t* settings = r.object("settings")) {
+        auto parsed = parse_room_settings(*settings);
+        parsed ? void(snapshot.m_settings = std::move(*parsed)) : r.fail(parsed.error().m_message);
+    }
+    if (const json_t* members = r.array("members", 1000)) {
+        for (const auto& entry : *members) {
+            auto member = parse_member(entry);
+            if (!member) {
+                r.fail(member.error().m_message);
+                break;
+            }
+            snapshot.m_members.push_back(std::move(*member));
+        }
+    }
+    if (const json_t* statuses = r.array("statuses", 1000, false)) {
+        for (const auto& entry : *statuses) {
+            auto status = parse_member_status(entry);
+            if (!status) {
+                r.fail(status.error().m_message);
+                break;
+            }
+            snapshot.m_statuses.push_back(std::move(*status));
+        }
+    }
+    if (const json_t* queue = r.object("queue")) {
+        auto parsed = parse_queue(*queue);
+        parsed ? void(snapshot.m_queue = std::move(*parsed)) : r.fail(parsed.error().m_message);
+    }
+    if (const json_t* playback = r.object("playback")) {
+        auto parsed = parse_playback(*playback);
+        parsed ? void(snapshot.m_playback = std::move(*parsed)) : r.fail(parsed.error().m_message);
+    }
+    return finish(r, std::move(snapshot), "room snapshot");
+}
+
+json_t make_message(std::string_view type) {
+    return json_t{{"type", type}};
+}
+
+json_t make_error_message(std::string_view code, std::string_view text, std::optional<int64_t> ref_seq) {
+    json_t j = make_message("error");
+    j["code"] = code;
+    j["message"] = str::truncate_utf8(text, limits::k_max_error_text);
+    if (ref_seq) {
+        j["seq"] = *ref_seq;
+    }
+    return j;
+}
+
+// ---- перечисления -------------------------------------------------------------
+
+const char* to_string(visibility_t value) {
+    return value == visibility_t::public_room ? "public" : "private";
+}
+
+const char* to_string(buffering_policy_t value) {
+    return value == buffering_policy_t::pause_all ? "pause_all" : "continue";
+}
+
+const char* to_string(role_t value) {
+    return value == role_t::owner ? "owner" : "member";
+}
+
+const char* to_string(hold_t value) {
+    switch (value) {
+    case hold_t::none: return "none";
+    case hold_t::loading: return "loading";
+    case hold_t::buffering: return "buffering";
+    }
+    return "none";
+}
+
+const char* to_string(member_state_t value) {
+    switch (value) {
+    case member_state_t::idle: return "idle";
+    case member_state_t::loading: return "loading";
+    case member_state_t::ready: return "ready";
+    case member_state_t::playing: return "playing";
+    case member_state_t::paused: return "paused";
+    case member_state_t::buffering: return "buffering";
+    case member_state_t::ended: return "ended";
+    case member_state_t::error: return "error";
+    }
+    return "idle";
+}
+
+std::optional<visibility_t> parse_visibility(std::string_view text) {
+    if (text == "public") {
+        return visibility_t::public_room;
+    }
+    if (text == "private") {
+        return visibility_t::private_room;
+    }
+    return std::nullopt;
+}
+
+std::optional<buffering_policy_t> parse_buffering_policy(std::string_view text) {
+    if (text == "pause_all") {
+        return buffering_policy_t::pause_all;
+    }
+    if (text == "continue") {
+        return buffering_policy_t::continue_playback;
+    }
+    return std::nullopt;
+}
+
+std::optional<role_t> parse_role(std::string_view text) {
+    if (text == "owner") {
+        return role_t::owner;
+    }
+    if (text == "member") {
+        return role_t::member;
+    }
+    return std::nullopt;
+}
+
+std::optional<hold_t> parse_hold(std::string_view text) {
+    if (text == "none") {
+        return hold_t::none;
+    }
+    if (text == "loading") {
+        return hold_t::loading;
+    }
+    if (text == "buffering") {
+        return hold_t::buffering;
+    }
+    return std::nullopt;
+}
+
+std::optional<member_state_t> parse_member_state(std::string_view text) {
+    static constexpr std::pair<std::string_view, member_state_t> k_states[] = {
+        {"idle", member_state_t::idle},       {"loading", member_state_t::loading},
+        {"ready", member_state_t::ready},     {"playing", member_state_t::playing},
+        {"paused", member_state_t::paused},   {"buffering", member_state_t::buffering},
+        {"ended", member_state_t::ended},     {"error", member_state_t::error},
+    };
+    for (const auto& [name, state] : k_states) {
+        if (name == text) {
+            return state;
+        }
+    }
+    return std::nullopt;
+}
+
+} // namespace ph::protocol

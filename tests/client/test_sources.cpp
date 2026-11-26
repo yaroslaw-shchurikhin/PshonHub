@@ -1,0 +1,179 @@
+#include "player/mpv_player.hpp"
+#include "sources/direct/direct_source.hpp"
+#include "sources/twitch/twitch_source.hpp"
+#include "sources/youtube/youtube_source.hpp"
+#include "sources/ytdlp_formats.hpp"
+
+#include <doctest/doctest.h>
+
+using namespace ph;
+using namespace ph::sources;
+using nlohmann::json;
+
+TEST_CASE("youtube link parsing") {
+    using yt = youtube_source_t;
+    CHECK(yt::video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=10") == "dQw4w9WgXcQ");
+    CHECK(yt::video_id("https://youtu.be/dQw4w9WgXcQ?si=abc") == "dQw4w9WgXcQ");
+    CHECK(yt::video_id("https://m.youtube.com/shorts/dQw4w9WgXcQ") == "dQw4w9WgXcQ");
+    CHECK(yt::video_id("https://www.youtube.com/live/dQw4w9WgXcQ") == "dQw4w9WgXcQ");
+    CHECK(yt::video_id("https://music.youtube.com/watch?v=dQw4w9WgXcQ") == "dQw4w9WgXcQ");
+    CHECK(yt::video_id("dQw4w9WgXcQ") == "dQw4w9WgXcQ");
+    CHECK_FALSE(yt::video_id("https://example.com/watch?v=dQw4w9WgXcQ"));
+    CHECK_FALSE(yt::video_id("https://www.youtube.com/watch?v=short"));
+    CHECK(yt::playlist_id("https://www.youtube.com/playlist?list=PL1234567890abc") == "PL1234567890abc");
+    CHECK_FALSE(yt::playlist_id("https://www.youtube.com/playlist?list=bad$id"));
+
+    auto tool = std::make_shared<tools::ytdlp_t>([] { return tools::ytdlp_config_t{}; });
+    youtube_source_t source(tool);
+    CHECK(source.accepts("https://www.youtube.com/@channel"));
+    CHECK_FALSE(source.accepts("https://vimeo.com/123"));
+}
+
+TEST_CASE("twitch link parsing") {
+    using tw = twitch_source_t;
+    CHECK(tw::canonical_url("https://www.twitch.tv/SomeChannel") == "https://www.twitch.tv/somechannel");
+    CHECK(tw::canonical_url("https://twitch.tv/videos/123456789") == "https://www.twitch.tv/videos/123456789");
+    CHECK(tw::canonical_url("https://www.twitch.tv/chan/clip/FunnyClipSlug-abc") ==
+          "https://clips.twitch.tv/FunnyClipSlug-abc");
+    CHECK(tw::canonical_url("https://clips.twitch.tv/SlugHere") == "https://clips.twitch.tv/SlugHere");
+    CHECK_FALSE(tw::canonical_url("https://www.twitch.tv/directory"));
+    CHECK_FALSE(tw::canonical_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+}
+
+TEST_CASE("direct source") {
+    direct_source_t source;
+    CHECK(source.accepts("https://example.com/movie.mp4"));
+    CHECK_FALSE(source.accepts("ftp://example.com/movie.mp4"));
+    CHECK(direct_source_t::classify("https://cdn.example.com/live/index.m3u8?token=1") == direct_source_t::kind_t::hls);
+    CHECK(direct_source_t::classify("https://cdn.example.com/a/manifest.mpd") == direct_source_t::kind_t::dash);
+    CHECK(direct_source_t::title_from_url("https://example.com/videos/My%20Movie.mkv") == "My Movie.mkv");
+
+    auto items = source.resolve_input("https://example.com/a.mp4", {});
+    REQUIRE(items);
+    REQUIRE(items->size() == 1);
+    CHECK((*items)[0].m_source == "direct");
+    auto request = source.resolve_playback((*items)[0], {}, {});
+    REQUIRE(request);
+    CHECK(request->m_streams.size() == 1);
+}
+
+namespace {
+
+json fake_youtube_info() {
+    const auto fmt = [](std::string id, std::string vcodec, std::string acodec, int height, double fps, double tbr,
+                        std::string proto = "https") {
+        json f = {{"format_id", id},      {"url", "https://cdn/" + id + "?expire=1900000000"},
+                  {"vcodec", vcodec},     {"acodec", acodec},
+                  {"protocol", proto},    {"tbr", tbr},
+                  {"http_headers", {{"User-Agent", "UA"}, {"Accept", "*/*"}}}};
+        if (height) {
+            f["height"] = height;
+            f["fps"] = fps;
+        }
+        return f;
+    };
+    json info = {{"id", "abc"}, {"title", "Test"}, {"duration", 100}, {"live_status", "not_live"}};
+    info["formats"] = json::array({
+        fmt("sb0", "none", "none", 0, 0, 0, "mhtml"),
+        fmt("18", "avc1.42001E", "mp4a.40.2", 360, 30, 500),
+        fmt("137", "avc1.640028", "none", 1080, 30, 4000),
+        fmt("248", "vp9", "none", 1080, 30, 3000),
+        fmt("399", "av01.0.08M.08", "none", 1080, 30, 2000),
+        fmt("299", "avc1.64002a", "none", 1080, 60, 6000),
+        fmt("136", "avc1.4d401f", "none", 720, 30, 2000),
+        fmt("140", "none", "mp4a.40.2", 0, 0, 128),
+        fmt("251", "none", "opus", 0, 0, 160),
+    });
+    info["formats"][7]["language"] = "en";
+    info["formats"][7]["format_note"] = "English original, medium";
+    info["formats"][7]["language_preference"] = 10;
+    info["formats"][8]["language"] = "en";
+    info["formats"][8]["language_preference"] = 10;
+    json dub = fmt("251-de", "none", "opus", 0, 0, 170);
+    dub["language"] = "de";
+    dub["format_note"] = "Deutsch, medium";
+    info["formats"].push_back(dub);
+    info["subtitles"] = {{"en", json::array({{{"ext", "json3"}, {"url", "https://s/en.json3"}},
+                                             {{"ext", "vtt"}, {"url", "https://s/en.vtt"}, {"name", "English"}}})}};
+    info["automatic_captions"] = {{"en", json::array({{{"ext", "vtt"}, {"url", "https://s/a.vtt"}}})},
+                                  {"fr", json::array({{{"ext", "vtt"}, {"url", "https://s/a.vtt&tlang=fr"}}})}};
+    return info;
+}
+
+} // namespace
+
+TEST_CASE("format selection prefers hw-friendly codecs and separate streams") {
+    media::playback_preferences_t prefs;
+    prefs.m_max_height = 1080;
+    auto request = build_playback_request(fake_youtube_info(), prefs);
+    REQUIRE(request);
+    REQUIRE(request->m_streams.size() == 2);
+    // 1080p60 выше по fps — выбирается, несмотря на кодек.
+    CHECK(request->m_streams[0].m_url.find("/299?") != std::string::npos);
+    CHECK(request->m_streams[1].m_kind == media::stream_kind_t::audio);
+    CHECK(request->m_selected_quality == "h1080f60");
+    CHECK(request->m_user_agent == "UA");
+    CHECK(request->m_expires_at_ms == 1'900'000'000'000);
+    CHECK(request->m_qualities.size() == 4); // 1080p60, 1080p, 720p, 360p
+    CHECK(request->m_audio_tracks.size() == 2);
+    CHECK(request->m_selected_audio == "en");
+
+    prefs.m_quality = "h1080";
+    request = build_playback_request(fake_youtube_info(), prefs);
+    REQUIRE(request);
+    CHECK(request->m_streams[0].m_url.find("/248?") != std::string::npos); // VP9 предпочтительнее AV1/H.264
+
+    prefs.m_prefer_av1 = true;
+    request = build_playback_request(fake_youtube_info(), prefs);
+    CHECK(request->m_streams[0].m_url.find("/399?") != std::string::npos);
+
+    prefs = {};
+    prefs.m_max_height = 720;
+    prefs.m_audio_track = "de";
+    request = build_playback_request(fake_youtube_info(), prefs);
+    REQUIRE(request);
+    CHECK(request->m_streams[0].m_url.find("/136?") != std::string::npos);
+    CHECK(request->m_streams[1].m_url.find("/251-de?") != std::string::npos);
+
+    // Субтитры: vtt предпочтителен, автоперевод отброшен.
+    REQUIRE(request->m_subtitles.size() == 2);
+    CHECK(request->m_subtitles[0].m_url == "https://s/en.vtt");
+    CHECK(request->m_subtitles[1].m_automatic);
+}
+
+TEST_CASE("live info yields combined hls stream") {
+    json info = {{"title", "Live"}, {"is_live", true}};
+    info["formats"] = json::array({
+        {{"format_id", "720p60"}, {"url", "https://hls/720.m3u8"}, {"protocol", "m3u8_native"},
+         {"vcodec", "avc1"}, {"acodec", "mp4a"}, {"height", 720}, {"fps", 60}},
+        {{"format_id", "audio_only"}, {"url", "https://hls/a.m3u8"}, {"protocol", "m3u8_native"},
+         {"vcodec", "none"}, {"acodec", "mp4a"}},
+    });
+    auto request = build_playback_request(info, {});
+    REQUIRE(request);
+    CHECK(request->m_is_live);
+    CHECK_FALSE(request->m_seekable);
+    REQUIRE(request->m_streams.size() == 1);
+    CHECK(request->m_streams[0].m_url == "https://hls/720.m3u8");
+}
+
+TEST_CASE("item metadata from yt-dlp json") {
+    json info = {{"title", "Видео"}, {"uploader", "Канал"}, {"duration", 42.5}};
+    info["thumbnails"] = json::array({{{"url", "https://i/1.jpg"}, {"width", 120}},
+                                      {{"url", "https://i/2.webp"}, {"width", 336}},
+                                      {{"url", "https://i/3.jpg"}, {"width", 480}}});
+    const auto item = item_from_info(info, "youtube", "loc");
+    CHECK(item.m_title == "Видео");
+    CHECK(item.m_author == "Канал");
+    CHECK(item.m_duration == doctest::Approx(42.5));
+    CHECK(item.m_thumbnail == "https://i/3.jpg");
+}
+
+TEST_CASE("edl url for separate streams") {
+    media::playback_request_t request;
+    request.m_streams = {{"https://v/1", media::stream_kind_t::video}, {"https://a/2;x", media::stream_kind_t::audio}};
+    CHECK(player::mpv_player_t::build_url(request) ==
+          "edl://!no_clip;!no_chapters;%11%https://v/1;!new_stream;!no_clip;!no_chapters;%13%https://a/2;x");
+    request.m_streams.resize(1);
+    CHECK(player::mpv_player_t::build_url(request) == "https://v/1");
+}

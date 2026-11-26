@@ -1,0 +1,81 @@
+#pragma once
+
+#include "protocol/codec.hpp"
+#include "protocol/types.hpp"
+
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace ph::room {
+
+using session_id_t = uint64_t;
+
+struct service_config_t {
+    size_t m_max_rooms = 1000;
+    size_t m_max_sessions = 5000;
+    size_t m_max_members_per_room = 50;
+    size_t m_max_sessions_per_ip = 20;
+    size_t m_room_creations_per_ip_per_minute = 6;
+    double m_message_rate = 20.0;  // сообщений в секунду (token bucket)
+    double m_message_burst = 60.0;
+    int64_t m_max_violations = 200; // после этого сессия закрывается
+    int64_t m_hello_timeout_ms = 10'000;
+    int64_t m_resume_grace_ms = 120'000;
+    int64_t m_empty_room_ttl_ms = 10 * 60'000;
+    int64_t m_loading_hold_timeout_ms = 15'000;
+    int64_t m_buffering_hold_timeout_ms = 20'000;
+    int64_t m_start_lead_ms = 400;  // запланированный старт с упреждением, чтобы все начали одновременно
+    int64_t m_status_broadcast_interval_ms = 2000;
+    double m_ended_tolerance = 5.0; // сек: отчёт о конце принимается, если ожидаемая позиция близка к концу
+};
+
+// Внедряемые зависимости, чтобы логику можно было тестировать детерминированно.
+struct crypto_t {
+    std::function<std::string(size_t bytes)> m_random_hex;
+    std::function<std::string(std::string_view password)> m_hash_password;
+    std::function<bool(std::string_view password, std::string_view stored_hash)> m_verify_password;
+    std::function<bool(std::string_view a, std::string_view b)> m_constant_time_equal;
+};
+
+crypto_t make_openssl_crypto();
+
+struct outbound_t {
+    session_id_t m_session = 0;
+    std::string m_text;
+};
+
+// Однопоточная логика сервера комнат. Транспорт вызывает connect/message/disconnect/tick
+// и забирает исходящие сообщения и список сессий, которые нужно закрыть.
+class service_t {
+public:
+    service_t(service_config_t config, crypto_t crypto);
+    ~service_t();
+
+    service_t(const service_t&) = delete;
+    service_t& operator=(const service_t&) = delete;
+
+    // Возвращает false, если соединение следует сразу отклонить (лимиты).
+    bool connect(session_id_t session, std::string remote_ip, int64_t now_us);
+    void message(session_id_t session, std::string_view text, int64_t now_us);
+    void disconnect(session_id_t session, int64_t now_us);
+    void tick(int64_t now_us);
+
+    std::vector<outbound_t> take_outbound();
+    std::vector<session_id_t> take_closures();
+
+    size_t room_count() const;
+    size_t session_count() const;
+
+private:
+    struct impl_t;
+    std::unique_ptr<impl_t> m_impl;
+};
+
+} // namespace ph::room

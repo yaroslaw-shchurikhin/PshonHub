@@ -1,0 +1,74 @@
+#include "client/room_client.hpp"
+#include "config/settings.hpp"
+#include "net/proxy.hpp"
+
+#include <doctest/doctest.h>
+
+#include <filesystem>
+
+using namespace ph;
+
+TEST_CASE("settings round trip and tolerance") {
+    config::settings_t s;
+    s.m_display_name = "Тест";
+    s.m_proxy_enabled = true;
+    s.m_proxy_for_source["direct"] = false;
+    s.m_recent_rooms.push_back({"ws://a/ws", "abc", "Room", "m1", "tok"});
+    s.m_pip_window = {10, 20, 480, 270, false};
+    const auto restored = config::deserialize(config::serialize(s));
+    CHECK(restored.m_display_name == "Тест");
+    CHECK(restored.proxy_for("youtube"));
+    CHECK_FALSE(restored.proxy_for("direct"));
+    REQUIRE(restored.m_recent_rooms.size() == 1);
+    CHECK(restored.m_recent_rooms[0].m_token == "tok");
+    CHECK(restored.m_pip_window.m_width == 480);
+
+    const auto broken = config::deserialize(R"({"volume":"loud","pip_opacity":5,"theme":"light","ui_scale":-3})");
+    CHECK(broken.m_volume == doctest::Approx(80));
+    CHECK(broken.m_pip_opacity == doctest::Approx(1.0f));
+    CHECK(broken.m_theme == config::theme_t::light);
+    CHECK(broken.m_ui_scale == doctest::Approx(0.0f));
+    CHECK(config::deserialize("garbage").m_server_url == config::settings_t{}.m_server_url);
+}
+
+TEST_CASE("settings file save/load") {
+    const auto dir = std::filesystem::temp_directory_path() / "pshonhub_test_settings";
+    std::filesystem::remove_all(dir);
+    config::settings_t s;
+    s.m_volume = 33;
+    REQUIRE(config::save(dir / "settings.json", s));
+    auto loaded = config::load(dir / "settings.json");
+    REQUIRE(loaded);
+    CHECK(loaded->m_volume == doctest::Approx(33));
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("proxy parsing") {
+    auto p = net::socks_proxy_t::parse("127.0.0.1:2080");
+    REQUIRE(p);
+    CHECK(p->m_port == 2080);
+    CHECK(p->url() == "socks5h://127.0.0.1:2080");
+    p = net::socks_proxy_t::parse("socks5://u:p@proxy.local:1080");
+    REQUIRE(p);
+    CHECK(p->m_user == "u");
+    CHECK(p->url() == "socks5h://u:p@proxy.local:1080");
+    CHECK_FALSE(net::socks_proxy_t::parse("http://127.0.0.1:8080"));
+}
+
+TEST_CASE("join targets and invite links") {
+    auto t = client::parse_join_target("ABC123def456");
+    REQUIRE(t);
+    CHECK(t->m_room == "abc123def456");
+    CHECK(t->m_server.empty());
+
+    const auto link = client::make_invite_link("wss://watch.example.com/ws", "abc123");
+    t = client::parse_join_target(link);
+    REQUIRE(t);
+    CHECK(t->m_server == "wss://watch.example.com/ws");
+    CHECK(t->m_room == "abc123");
+
+    t = client::parse_join_target("ws://host:8787/ws?room=xyz");
+    REQUIRE(t);
+    CHECK(t->m_server == "ws://host:8787/ws");
+    CHECK_FALSE(client::parse_join_target("bad room!"));
+}

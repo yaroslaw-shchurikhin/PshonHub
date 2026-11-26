@@ -1,0 +1,141 @@
+#pragma once
+
+#include "core/media_item.hpp"
+#include "core/timeline.hpp"
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace ph::protocol {
+
+// Версия протокола. Мажорная несовместимость — отказ в hello.
+inline constexpr int k_protocol_version = 1;
+inline constexpr int k_min_protocol_version = 1;
+
+namespace limits {
+inline constexpr size_t k_max_message_bytes = 64 * 1024;
+inline constexpr size_t k_max_name = 64;
+inline constexpr size_t k_max_room_name = 80;
+inline constexpr size_t k_max_password = 128;
+inline constexpr size_t k_max_id = 64;
+inline constexpr size_t k_max_source = 32;
+inline constexpr size_t k_max_locator = 2048;
+inline constexpr size_t k_max_title = 300;
+inline constexpr size_t k_max_thumbnail = 2048;
+inline constexpr size_t k_max_items_per_add = 50;
+inline constexpr size_t k_max_queue = 500;
+inline constexpr size_t k_max_error_text = 200;
+inline constexpr double k_max_duration = 7 * 24 * 3600.0;
+inline constexpr double k_min_rate = 0.25;
+inline constexpr double k_max_rate = 4.0;
+} // namespace limits
+
+enum class visibility_t { public_room, private_room };
+enum class buffering_policy_t { pause_all, continue_playback };
+enum class role_t { owner, member };
+
+// Причина удержания воспроизведения сервером.
+enum class hold_t { none, loading, buffering };
+
+enum class member_state_t { idle, loading, ready, playing, paused, buffering, ended, error };
+
+struct permissions_t {
+    bool m_control = true; // пауза/воспроизведение/перемотка/скорость
+    bool m_queue = true;   // изменение очереди
+    bool operator==(const permissions_t&) const = default;
+};
+
+struct member_t {
+    std::string m_id;
+    std::string m_name;
+    role_t m_role = role_t::member;
+    permissions_t m_perms;
+    bool m_connected = true;
+    bool operator==(const member_t&) const = default;
+};
+
+struct member_status_t {
+    std::string m_member_id;
+    member_state_t m_state = member_state_t::idle;
+    std::string m_item_id;
+    double m_position = 0;
+    int64_t m_revision = 0; // ревизия воспроизведения, к которой относится состояние
+    int32_t m_rtt_ms = 0;
+    double m_drift = 0;     // отклонение от шкалы комнаты, с (диагностика)
+    bool operator==(const member_status_t&) const = default;
+};
+
+struct room_settings_t {
+    std::string m_name;
+    visibility_t m_visibility = visibility_t::private_room;
+    bool m_has_password = false;
+    buffering_policy_t m_buffering_policy = buffering_policy_t::pause_all;
+    permissions_t m_default_perms;
+    bool m_auto_advance = true;
+    bool operator==(const room_settings_t&) const = default;
+};
+
+struct playback_t {
+    timeline_t m_timeline;
+    hold_t m_hold = hold_t::none;
+    int64_t m_revision = 0;
+    bool m_is_live = false;
+    bool operator==(const playback_t&) const = default;
+};
+
+struct queue_t {
+    std::vector<media_item_t> m_items;
+    int64_t m_revision = 0;
+    bool operator==(const queue_t&) const = default;
+};
+
+struct room_summary_t {
+    std::string m_id;
+    std::string m_name;
+    size_t m_members = 0;
+    bool m_has_password = false;
+    std::string m_now_playing;
+};
+
+struct room_snapshot_t {
+    std::string m_room_id;
+    room_settings_t m_settings;
+    std::vector<member_t> m_members;
+    std::vector<member_status_t> m_statuses;
+    queue_t m_queue;
+    playback_t m_playback;
+};
+
+const char* to_string(visibility_t value);
+const char* to_string(buffering_policy_t value);
+const char* to_string(role_t value);
+const char* to_string(hold_t value);
+const char* to_string(member_state_t value);
+
+std::optional<visibility_t> parse_visibility(std::string_view text);
+std::optional<buffering_policy_t> parse_buffering_policy(std::string_view text);
+std::optional<role_t> parse_role(std::string_view text);
+std::optional<hold_t> parse_hold(std::string_view text);
+std::optional<member_state_t> parse_member_state(std::string_view text);
+
+// Коды ошибок протокола (строки стабильны и являются частью протокола).
+namespace error_code {
+inline constexpr std::string_view k_bad_message = "bad_message";
+inline constexpr std::string_view k_unsupported_protocol = "unsupported_protocol";
+inline constexpr std::string_view k_not_in_room = "not_in_room";
+inline constexpr std::string_view k_room_not_found = "room_not_found";
+inline constexpr std::string_view k_wrong_password = "wrong_password";
+inline constexpr std::string_view k_room_full = "room_full";
+inline constexpr std::string_view k_permission_denied = "permission_denied";
+inline constexpr std::string_view k_stale = "stale";
+inline constexpr std::string_view k_rate_limited = "rate_limited";
+inline constexpr std::string_view k_limit = "limit";
+inline constexpr std::string_view k_resume_failed = "resume_failed";
+inline constexpr std::string_view k_server_full = "server_full";
+inline constexpr std::string_view k_not_found = "not_found";
+} // namespace error_code
+
+} // namespace ph::protocol

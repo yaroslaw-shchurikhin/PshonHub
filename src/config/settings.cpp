@@ -1,0 +1,194 @@
+#include "config/settings.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <format>
+#include <fstream>
+#include <sstream>
+
+namespace ph::config {
+
+using nlohmann::json;
+namespace fs = std::filesystem;
+
+namespace {
+
+template <typename T>
+void read(const json& j, const char* key, T& out) {
+    const auto it = j.find(key);
+    if (it == j.end()) {
+        return;
+    }
+    try {
+        T value = it->get<T>();
+        if constexpr (std::is_floating_point_v<T>) {
+            if (!std::isfinite(value)) {
+                return;
+            }
+        }
+        out = std::move(value);
+    } catch (const json::exception&) {
+        // Неверный тип — оставляем значение по умолчанию.
+    }
+}
+
+json geometry_to_json(const window_geometry_t& g) {
+    return {{"x", g.m_x}, {"y", g.m_y}, {"width", g.m_width}, {"height", g.m_height}, {"maximized", g.m_maximized}};
+}
+
+void geometry_from_json(const json& j, window_geometry_t& g) {
+    if (!j.is_object()) {
+        return;
+    }
+    read(j, "x", g.m_x);
+    read(j, "y", g.m_y);
+    read(j, "width", g.m_width);
+    read(j, "height", g.m_height);
+    read(j, "maximized", g.m_maximized);
+}
+
+} // namespace
+
+std::string serialize(const settings_t& s) {
+    json recent = json::array();
+    for (const auto& r : s.m_recent_rooms) {
+        recent.push_back({{"server", r.m_server},
+                          {"room", r.m_room},
+                          {"name", r.m_name},
+                          {"member_id", r.m_member_id},
+                          {"token", r.m_token}});
+    }
+    json j = {
+        {"version", 1},
+        {"display_name", s.m_display_name},
+        {"theme", s.m_theme == theme_t::light ? "light" : "dark"},
+        {"ui_scale", s.m_ui_scale},
+        {"server_url", s.m_server_url},
+        {"recent_rooms", recent},
+        {"volume", s.m_volume},
+        {"muted", s.m_muted},
+        {"max_height", s.m_max_height},
+        {"prefer_av1", s.m_prefer_av1},
+        {"hwdec", s.m_hwdec},
+        {"subtitle_language", s.m_subtitle_language},
+        {"library_folders", s.m_library_folders},
+        {"proxy_enabled", s.m_proxy_enabled},
+        {"proxy_url", s.m_proxy_url},
+        {"proxy_for_source", s.m_proxy_for_source},
+        {"proxy_for_server", s.m_proxy_for_server},
+        {"proxy_for_downloads", s.m_proxy_for_downloads},
+        {"sync_dead_zone", s.m_sync_dead_zone},
+        {"sync_seek_threshold", s.m_sync_seek_threshold},
+        {"sync_max_rate_adjust", s.m_sync_max_rate_adjust},
+        {"show_diagnostics", s.m_show_diagnostics},
+        {"main_window", geometry_to_json(s.m_main_window)},
+        {"pip_window", geometry_to_json(s.m_pip_window)},
+        {"pip_opacity", s.m_pip_opacity},
+        {"pip_always_on_top", s.m_pip_always_on_top},
+        {"pip_hide_main", s.m_pip_hide_main},
+        {"global_hotkeys", s.m_global_hotkeys},
+        {"ytdlp_path", s.m_ytdlp_path},
+        {"js_runtime_path", s.m_js_runtime_path},
+        {"ytdlp_remote_components", s.m_ytdlp_remote_components},
+    };
+    return j.dump(2);
+}
+
+settings_t deserialize(std::string_view text) {
+    settings_t s;
+    const json j = json::parse(text, nullptr, false);
+    if (j.is_discarded() || !j.is_object()) {
+        return s;
+    }
+    read(j, "display_name", s.m_display_name);
+    std::string theme;
+    read(j, "theme", theme);
+    s.m_theme = theme == "light" ? theme_t::light : theme_t::dark;
+    read(j, "ui_scale", s.m_ui_scale);
+    s.m_ui_scale = std::clamp(s.m_ui_scale, 0.0f, 4.0f);
+    read(j, "server_url", s.m_server_url);
+    if (const auto it = j.find("recent_rooms"); it != j.end() && it->is_array()) {
+        for (const auto& r : *it) {
+            if (!r.is_object()) {
+                continue;
+            }
+            recent_room_t room;
+            read(r, "server", room.m_server);
+            read(r, "room", room.m_room);
+            read(r, "name", room.m_name);
+            read(r, "member_id", room.m_member_id);
+            read(r, "token", room.m_token);
+            if (!room.m_room.empty()) {
+                s.m_recent_rooms.push_back(std::move(room));
+            }
+        }
+    }
+    read(j, "volume", s.m_volume);
+    s.m_volume = std::clamp(s.m_volume, 0.0, 130.0);
+    read(j, "muted", s.m_muted);
+    read(j, "max_height", s.m_max_height);
+    read(j, "prefer_av1", s.m_prefer_av1);
+    read(j, "hwdec", s.m_hwdec);
+    read(j, "subtitle_language", s.m_subtitle_language);
+    read(j, "library_folders", s.m_library_folders);
+    read(j, "proxy_enabled", s.m_proxy_enabled);
+    read(j, "proxy_url", s.m_proxy_url);
+    read(j, "proxy_for_source", s.m_proxy_for_source);
+    read(j, "proxy_for_server", s.m_proxy_for_server);
+    read(j, "proxy_for_downloads", s.m_proxy_for_downloads);
+    read(j, "sync_dead_zone", s.m_sync_dead_zone);
+    read(j, "sync_seek_threshold", s.m_sync_seek_threshold);
+    read(j, "sync_max_rate_adjust", s.m_sync_max_rate_adjust);
+    s.m_sync_dead_zone = std::clamp(s.m_sync_dead_zone, 0.01, 1.0);
+    s.m_sync_seek_threshold = std::clamp(s.m_sync_seek_threshold, 0.3, 30.0);
+    s.m_sync_max_rate_adjust = std::clamp(s.m_sync_max_rate_adjust, 0.0, 0.25);
+    read(j, "show_diagnostics", s.m_show_diagnostics);
+    if (const auto it = j.find("main_window"); it != j.end()) {
+        geometry_from_json(*it, s.m_main_window);
+    }
+    if (const auto it = j.find("pip_window"); it != j.end()) {
+        geometry_from_json(*it, s.m_pip_window);
+    }
+    read(j, "pip_opacity", s.m_pip_opacity);
+    s.m_pip_opacity = std::clamp(s.m_pip_opacity, 0.2f, 1.0f);
+    read(j, "pip_always_on_top", s.m_pip_always_on_top);
+    read(j, "pip_hide_main", s.m_pip_hide_main);
+    read(j, "global_hotkeys", s.m_global_hotkeys);
+    read(j, "ytdlp_path", s.m_ytdlp_path);
+    read(j, "js_runtime_path", s.m_js_runtime_path);
+    read(j, "ytdlp_remote_components", s.m_ytdlp_remote_components);
+    return s;
+}
+
+result_t<settings_t> load(const fs::path& file) {
+    std::ifstream in(file, std::ios::binary);
+    if (!in) {
+        return make_error(errc_t::not_found, "settings file not found");
+    }
+    std::stringstream buffer;
+    buffer << in.rdbuf();
+    return deserialize(buffer.str());
+}
+
+status_t save(const fs::path& file, const settings_t& settings) {
+    std::error_code ec;
+    fs::create_directories(file.parent_path(), ec);
+    // Запись во временный файл и переименование: при сбое старые настройки не теряются.
+    const fs::path temp = file.string() + ".tmp";
+    {
+        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+        out << serialize(settings);
+        if (!out) {
+            return make_error(errc_t::internal, std::format("cannot write {}", temp.string()));
+        }
+    }
+    fs::rename(temp, file, ec);
+    if (ec) {
+        return make_error(errc_t::internal, std::format("cannot replace settings: {}", ec.message()));
+    }
+    return {};
+}
+
+} // namespace ph::config

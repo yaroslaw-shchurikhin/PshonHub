@@ -1,0 +1,50 @@
+# Диагностическая утилита без GUI (источник -> потоки -> воспроизведение через libmpv).
+executable('pshonhub-probe',
+  'probe_main.cpp',
+  dependencies : [sources_dep, player_dep, net_dep, tools_dep],
+  install : true)
+
+# --- platform: платформозависимые операции ------------------------------------------
+sdl3_dep = dependency('sdl3', version : '>=3.2.0')
+platform_sources = ['../platform/platform_common.cpp']
+platform_deps = [sdl3_dep, core_dep]
+platform_args = []
+if host_system == 'darwin'
+  platform_sources += '../platform/platform_macos.mm'
+  platform_deps += dependency('appleframeworks', modules : ['Cocoa', 'Carbon'])
+elif host_system == 'windows'
+  platform_sources += '../platform/platform_windows.cpp'
+  platform_deps += cpp.find_library('user32')
+else
+  platform_sources += '../platform/platform_linux.cpp'
+  x11_dep = dependency('x11', required : false)
+  if x11_dep.found()
+    platform_deps += x11_dep
+    platform_args += '-DPH_HAVE_X11'
+  endif
+endif
+platform_lib = static_library('ph_platform', platform_sources,
+  cpp_args : platform_args, objcpp_args : platform_args,
+  include_directories : src_inc,
+  dependencies : platform_deps)
+platform_dep = declare_dependency(link_with : platform_lib, dependencies : platform_deps)
+
+# --- ui: Dear ImGui + SDL3 + OpenGL, точка входа клиента ------------------------------
+imgui_dep = dependency('imgui', fallback : ['imgui', 'imgui_dep'])
+stb_inc = include_directories('../../third_party/stb')
+
+client_exe = executable('pshonhub',
+  '../ui/main.cpp',
+  '../ui/app.cpp',
+  '../ui/gl.cpp',
+  '../ui/video_target.cpp',
+  '../ui/thumbnails.cpp',
+  '../ui/style.cpp',
+  '../ui/widgets.cpp',
+  '../ui/main_view.cpp',
+  '../ui/settings_view.cpp',
+  '../ui/pip_view.cpp',
+  include_directories : [src_inc, stb_inc],
+  dependencies : [imgui_dep, sdl3_dep, platform_dep, client_core_dep, sources_dep, player_dep, config_dep, tools_dep],
+  win_subsystem : 'windows',
+  install : true)

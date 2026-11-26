@@ -1,0 +1,90 @@
+#pragma once
+
+#include "ui/app.hpp"
+#include "ui/widgets.hpp"
+
+#include <imgui.h>
+
+#include <array>
+#include <cstdint>
+#include <string>
+
+namespace ph::ui {
+
+struct video_frame_t {
+    uint64_t m_texture = 0;
+    int m_width = 0;  // размер текстуры в пикселях
+    int m_height = 0;
+    int m_video_width = 0; // исходное разрешение видео (для соотношения сторон)
+    int m_video_height = 0;
+    bool m_valid = false;
+};
+
+// Запросы отрисовки к оконному менеджеру.
+struct window_requests_t {
+    bool m_toggle_pip = false;
+    bool m_toggle_fullscreen = false;
+    bool m_close_pip = false;
+    bool m_focus_main = false;
+    bool m_theme_changed = false;
+    bool m_apply_pip_window = false; // прозрачность/«поверх всех» изменены
+    ImVec2 m_video_size_px{0, 0};    // нужный размер текстуры видео
+};
+
+enum class sidebar_tab_t { queue, search, members };
+enum class settings_tab_t { general, playback, network, sync, pip, dependencies, diagnostics };
+
+struct main_ui_state_t {
+    // Лобби
+    std::array<char, 64> m_name{};
+    std::array<char, 512> m_server{};
+    std::array<char, 80> m_room_name{};
+    std::array<char, 128> m_room_password{};
+    std::array<char, 600> m_join_target{};
+    std::array<char, 128> m_join_password{};
+    bool m_create_public = false;
+    bool m_create_pause_all = true;
+    bool m_create_everyone_controls = true;
+    bool m_lobby_initialized = false;
+
+    // Комната
+    std::array<char, 2048> m_add_link{};
+    std::array<char, 256> m_search{};
+    sidebar_tab_t m_tab = sidebar_tab_t::queue;
+    seek_bar_state_t m_seek;
+    int64_t m_controls_until_ms = 0;
+    ImVec2 m_last_mouse{0, 0};
+    bool m_fullscreen = false;
+    bool m_in_pip = false;
+    std::string m_drag_item;
+
+    // Настройки
+    bool m_settings_open = false;
+    settings_tab_t m_settings_tab = settings_tab_t::general;
+    std::array<char, 512> m_proxy_url{};
+    std::array<char, 1024> m_ytdlp_path{};
+    std::array<char, 1024> m_js_path{};
+    std::array<char, 1024> m_library_folder{};
+    std::array<char, 80> m_room_settings_name{};
+    std::array<char, 128> m_room_settings_password{};
+    bool m_settings_initialized = false;
+    bool m_room_settings_open = false;
+};
+
+struct pip_ui_state_t {
+    int64_t m_controls_until_ms = 0;
+    ImVec2 m_last_mouse{-1, -1};
+    seek_bar_state_t m_seek;
+    bool m_hovered = false;
+    // Прямоугольники элементов управления (в координатах окна) для hit-test перетаскивания.
+    std::array<float, 4> m_controls_rect{0, 0, 0, 0};
+    bool m_controls_visible = false;
+};
+
+void draw_main_window(app_t& app, main_ui_state_t& state, const video_frame_t& frame, window_requests_t& requests);
+void draw_pip_window(app_t& app, pip_ui_state_t& state, const video_frame_t& frame, window_requests_t& requests);
+
+// Нужна ли анимация (перерисовка без событий) — например, крутится индикатор загрузки.
+bool main_needs_animation(app_t& app, const main_ui_state_t& state);
+
+} // namespace ph::ui

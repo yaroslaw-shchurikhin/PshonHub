@@ -1,0 +1,159 @@
+#pragma once
+
+#include "client/media_service.hpp"
+#include "client/playback_controller.hpp"
+#include "client/room_client.hpp"
+#include "config/settings.hpp"
+#include "core/task_queue.hpp"
+#include "core/worker_pool.hpp"
+#include "net/http_bridge.hpp"
+#include "net/http_client.hpp"
+#include "net/net_thread.hpp"
+#include "platform/platform.hpp"
+#include "player/mpv_player.hpp"
+#include "tools/dependencies.hpp"
+#include "ui/thumbnails.hpp"
+
+#include <deque>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace ph::ui {
+
+enum class toast_level_t { info, success, warning, error };
+
+struct toast_t {
+    std::string m_text;
+    toast_level_t m_level = toast_level_t::info;
+    int64_t m_until_ms = 0;
+};
+
+struct search_state_t {
+    std::string m_source = "youtube";
+    std::string m_query;
+    std::string m_last_query;
+    std::vector<media_item_t> m_results;
+    bool m_busy = false;
+    std::string m_error;
+    std::shared_ptr<cancel_source_t> m_cancel;
+};
+
+struct deps_state_t {
+    tools::tool_status_t m_ytdlp;
+    tools::tool_status_t m_js;
+    bool m_checking = false;
+    bool m_installing = false;
+    bool m_checked = false;
+    std::string m_message;
+};
+
+// Приложение без отрисовки: сервисы, их связи и действия пользователя.
+// Все методы — в GUI-потоке.
+class app_t {
+public:
+    struct paths_t {
+        std::filesystem::path m_data;
+        std::filesystem::path m_resources;
+        std::filesystem::path m_settings_file;
+    };
+
+    app_t(paths_t paths, std::function<void()> wakeup);
+    ~app_t();
+
+    void tick(int64_t now_us);
+    int64_t next_wakeup_ms(int64_t now_us) const;
+
+    // Сервисы
+    config::settings_t& settings() { return m_settings; }
+    void save_settings();
+    task_queue_t& queue() { return m_queue; }
+    client::room_client_t& room() { return *m_room; }
+    client::playback_controller_t& playback() { return *m_playback; }
+    player::mpv_player_t& player() { return *m_player; }
+    client::media_service_t& media() { return *m_media; }
+    thumbnail_cache_t& thumbnails() { return *m_thumbnails; }
+    const paths_t& paths() const { return m_paths; }
+
+    // Подключение и комнаты
+    void connect_server(const std::string& url);
+    void connect_local();
+    void disconnect();
+    void create_room(const client::create_room_options_t& options);
+    void join(const std::string& target, const std::string& password);
+    void resume_recent(const config::recent_room_t& recent);
+    std::string invite_link() const;
+    const std::vector<protocol::room_summary_t>& public_rooms() const { return m_public_rooms; }
+    bool connecting_for_join() const { return m_pending_join.has_value(); }
+
+    // Очередь и поиск
+    void add_input(const std::string& text, std::string_view mode);
+    bool adding() const { return m_adding > 0; }
+    void add_items(const std::vector<media_item_t>& items, std::string_view mode);
+    void run_search();
+    search_state_t& search() { return m_search; }
+
+    // Воспроизведение (локально)
+    void set_volume(double volume);
+    void toggle_mute();
+
+    // Сеть и прокси
+    void apply_network_settings();
+    std::optional<net::socks_proxy_t> proxy() const;
+    bool bridge_running() const { return m_bridge != nullptr; }
+
+    // Зависимости
+    deps_state_t& deps() { return m_deps_state; }
+    void check_dependencies();
+    void install_ytdlp();
+    void apply_dependency_settings();
+
+    // Уведомления
+    void notify(std::string text, toast_level_t level = toast_level_t::info);
+    std::deque<toast_t>& toasts() { return m_toasts; }
+
+    std::string mpv_version() const;
+
+private:
+    void build_services();
+    void on_room_error(const std::string& code, const std::string& message);
+    media::source_context_t source_context(const media::source_t& source) const;
+    std::string http_proxy_for(const media_item_t& item) const;
+    media::playback_preferences_t preferences() const;
+    void remember_room(const std::string& server, const std::string& room, const std::string& member_id,
+                       const std::string& token);
+
+    paths_t m_paths;
+    std::function<void()> m_wakeup;
+    config::settings_t m_settings;
+    task_queue_t m_queue;
+    worker_pool_t m_pool{3};
+    net::net_thread_t m_net;
+    net::http_client_t m_http{m_net.io()};
+    std::unique_ptr<net::http_socks_bridge_t> m_bridge;
+    std::unique_ptr<tools::dependency_manager_t> m_deps;
+    std::shared_ptr<tools::ytdlp_t> m_ytdlp;
+    media::source_registry_t m_registry;
+    std::unique_ptr<player::mpv_player_t> m_player;
+    std::unique_ptr<client::media_service_t> m_media;
+    std::unique_ptr<client::room_client_t> m_room;
+    std::unique_ptr<client::playback_controller_t> m_playback;
+    std::unique_ptr<thumbnail_cache_t> m_thumbnails;
+
+    struct pending_join_t {
+        std::string m_room;
+        std::string m_password;
+    };
+    std::optional<pending_join_t> m_pending_join;
+    std::vector<protocol::room_summary_t> m_public_rooms;
+    search_state_t m_search;
+    deps_state_t m_deps_state;
+    std::deque<toast_t> m_toasts;
+    int m_adding = 0;
+    std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
+};
+
+} // namespace ph::ui
