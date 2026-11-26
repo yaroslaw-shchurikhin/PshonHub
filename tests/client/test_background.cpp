@@ -339,9 +339,12 @@ TEST_CASE("owner key of a persistent room is saved by the server and survives a 
     }
     const fs::path key_file = data / "rooms" / "laundry.owner-key";
     REQUIRE(fs::exists(key_file));
-    std::ifstream in(key_file);
     std::string stored;
-    std::getline(in, stored);
+    {
+        // Закрываем файл до удаления каталога: на Windows открытый файл не удалить.
+        std::ifstream in(key_file);
+        std::getline(in, stored);
+    }
     CHECK(stored.starts_with("pbkdf2-sha256$"));
     CHECK(stored.find("ключ") == std::string::npos); // на диске только хеш
 
