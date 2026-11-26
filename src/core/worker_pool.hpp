@@ -22,14 +22,20 @@ public:
     worker_pool_t(const worker_pool_t&) = delete;
     worker_pool_t& operator=(const worker_pool_t&) = delete;
 
-    ~worker_pool_t() {
+    ~worker_pool_t() { shutdown(); }
+
+    // Дожидается завершения уже поставленных задач и останавливает потоки.
+    // Вызывать до разрушения объектов, на которые ссылаются задачи.
+    void shutdown() {
         {
             std::lock_guard lock(m_mutex);
             m_stopping = true;
         }
         m_cv.notify_all();
         for (auto& thread : m_threads) {
-            thread.join();
+            if (thread.joinable()) {
+                thread.join();
+            }
         }
     }
 

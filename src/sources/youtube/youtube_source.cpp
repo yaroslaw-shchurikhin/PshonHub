@@ -151,7 +151,7 @@ result_t<std::vector<media_item_t>> youtube_source_t::resolve_input(std::string_
             return info.error();
         }
         media_item_t item = item_from_info(*info, m_info.m_id, canonical_url(*vid));
-        if (item.m_thumbnail.empty() || item.m_thumbnail.find(".webp") != std::string::npos) {
+        if (item.m_thumbnail.empty()) {
             item.m_thumbnail = thumbnail_for(*vid);
         }
         return std::vector<media_item_t>{std::move(item)};

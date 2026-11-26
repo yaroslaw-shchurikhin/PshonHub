@@ -7,6 +7,7 @@ WORKDIR /src
 COPY meson.build meson.options ./
 COPY src ./src
 COPY tests ./tests
+COPY third_party ./third_party
 COPY subprojects/doctest.wrap ./subprojects/
 RUN meson setup /build -Dclient=false -Dbuildtype=release \
     && ninja -C /build \
@@ -16,10 +17,12 @@ RUN meson setup /build -Dclient=false -Dbuildtype=release \
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends libssl3t64 ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --no-create-home --uid 10001 pshonhub
+    && useradd --system --no-create-home --uid 10001 pshonhub \
+    && mkdir -p /data && chown pshonhub /data
 COPY --from=build /build/src/pshonhub-server /usr/local/bin/pshonhub-server
 USER pshonhub
+VOLUME ["/data"]
 EXPOSE 8787
 HEALTHCHECK --interval=30s --timeout=3s CMD curl -fsS http://127.0.0.1:8787/health || exit 1
 ENTRYPOINT ["/usr/local/bin/pshonhub-server"]
-CMD ["--listen", "0.0.0.0", "--port", "8787"]
+CMD ["--listen", "0.0.0.0", "--port", "8787", "--data-dir", "/data"]

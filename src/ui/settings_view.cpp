@@ -3,7 +3,7 @@
 #include "core/strings.hpp"
 #include "platform/platform.hpp"
 #include "sources/local/local_source.hpp"
-#include "ui/style.hpp"
+#include "ui/theme.hpp"
 #include "ui/views.hpp"
 
 #include <algorithm>
@@ -38,7 +38,7 @@ bool setting_toggle(const char* id, const char* label, bool* value, const char* 
 
 void tool_status(const tools::tool_status_t& status, const char* title) {
     const palette_t& p = palette();
-    status_dot(status.m_working ? color(p.m_success) : color(p.m_danger), 5);
+    status_dot(status.m_working ? color(p.m_success) : color(p.m_danger), tok::dot_lg);
     ImGui::SameLine();
     ImGui::PushFont(fonts().m_semibold, 0);
     ImGui::TextUnformatted(title);
@@ -65,18 +65,18 @@ void tab_general(app_t& app, window_requests_t& requests) {
         requests.m_theme_changed = true;
     }
     text_dim("Масштаб интерфейса (0 — как у системы)");
-    ImGui::SetNextItemWidth(scaled(240));
+    ImGui::SetNextItemWidth(scaled(tok::field_md));
     if (ImGui::SliderFloat("##ui_scale", &s.m_ui_scale, 0.0f, 2.5f, s.m_ui_scale <= 0 ? "авто" : "%.2f×")) {
         requests.m_theme_changed = true;
     }
-    ImGui::Dummy(ImVec2(0, scaled(6)));
+    ImGui::Dummy(ImVec2(0, scaled(tok::space_sm)));
     section_title("Профиль");
     text_dim("Имя, которое видят участники");
     static std::array<char, 64> name{};
     if (ImGui::IsWindowAppearing() || name[0] == '\0') {
         copy_to(name, s.m_display_name);
     }
-    ImGui::SetNextItemWidth(scaled(300));
+    ImGui::SetNextItemWidth(scaled(tok::field_xl));
     if (ImGui::InputText("##display_name", name.data(), name.size())) {
         s.m_display_name = name.data();
     }
@@ -91,7 +91,7 @@ void tab_playback(app_t& app, main_ui_state_t& state) {
     text_dim("Максимальное разрешение по умолчанию");
     static constexpr std::pair<int, const char*> k_heights[] = {
         {0, "Без ограничения"}, {2160, "2160p (4K)"}, {1440, "1440p"}, {1080, "1080p"}, {720, "720p"}, {480, "480p"}};
-    ImGui::SetNextItemWidth(scaled(240));
+    ImGui::SetNextItemWidth(scaled(tok::field_md));
     const char* current = "1080p";
     for (const auto& [h, label] : k_heights) {
         if (h == s.m_max_height) {
@@ -109,7 +109,7 @@ void tab_playback(app_t& app, main_ui_state_t& state) {
     setting_toggle("##av1", "Предпочитать AV1", &s.m_prefer_av1,
                    "AV1 экономнее по трафику, но аппаратно декодируется только на новых GPU "
                    "(Apple M3+, NVIDIA RTX 30+, Intel Arc/11 gen+, AMD RX 6000+). Иначе выбирается VP9/H.264.");
-    ImGui::Dummy(ImVec2(0, scaled(6)));
+    ImGui::Dummy(ImVec2(0, scaled(tok::space_sm)));
     section_title("Декодирование");
     static constexpr std::pair<const char*, const char*> k_hwdec[] = {
         {"auto-safe", "Аппаратное (рекомендуется)"},
@@ -122,7 +122,7 @@ void tab_playback(app_t& app, main_ui_state_t& state) {
             hw_label = label;
         }
     }
-    ImGui::SetNextItemWidth(scaled(320));
+    ImGui::SetNextItemWidth(scaled(tok::field_xl));
     if (ImGui::BeginCombo("##hwdec", hw_label)) {
         for (const auto& [id, label] : k_hwdec) {
             if (ImGui::Selectable(label, s.m_hwdec == id)) {
@@ -134,7 +134,7 @@ void tab_playback(app_t& app, main_ui_state_t& state) {
     }
     const auto& st = app.player().status();
     text_dim(std::format("Сейчас: {}", st.m_hwdec.empty() ? "нет видео" : st.m_hwdec == "no" ? "программное" : st.m_hwdec));
-    ImGui::Dummy(ImVec2(0, scaled(6)));
+    ImGui::Dummy(ImVec2(0, scaled(tok::space_sm)));
     section_title("Локальные файлы");
     ImGui::PushTextWrapPos(0);
     text_dim("Для синхронного просмотра локального файла он должен быть у каждого участника. "
@@ -153,7 +153,7 @@ void tab_playback(app_t& app, main_ui_state_t& state) {
         }
         ImGui::PopID();
     }
-    ImGui::SetNextItemWidth(-scaled(110));
+    ImGui::SetNextItemWidth(-scaled(tok::field_sm));
     ImGui::InputTextWithHint("##library", "/путь/к/папке", state.m_library_folder.data(), state.m_library_folder.size());
     ImGui::SameLine();
     if (ImGui::Button("Добавить", ImVec2(-1, 0)) && state.m_library_folder[0]) {
@@ -182,7 +182,7 @@ void tab_network(app_t& app, main_ui_state_t& state) {
     ImGui::PopTextWrapPos();
     bool apply = setting_toggle("##proxy_enabled", "Использовать прокси", &s.m_proxy_enabled);
     text_dim("Адрес (host:port, socks5h://user:pass@host:port)");
-    ImGui::SetNextItemWidth(scaled(360));
+    ImGui::SetNextItemWidth(scaled(tok::field_2xl));
     if (ImGui::InputText("##proxy_url", state.m_proxy_url.data(), state.m_proxy_url.size())) {
         s.m_proxy_url = state.m_proxy_url.data();
     }
@@ -192,7 +192,7 @@ void tab_network(app_t& app, main_ui_state_t& state) {
     if (!net::socks_proxy_t::parse(s.m_proxy_url)) {
         ImGui::TextColored(palette().m_danger, "Некорректный адрес прокси");
     }
-    ImGui::Dummy(ImVec2(0, scaled(4)));
+    ImGui::Dummy(ImVec2(0, scaled(tok::space_xs)));
     text_dim("Через прокси идут:");
     for (auto* source : app.media().registry().with(media::capability_t::network)) {
         const auto& id = source->info().m_id;
@@ -207,9 +207,9 @@ void tab_network(app_t& app, main_ui_state_t& state) {
     if (apply) {
         app.apply_network_settings();
     }
-    ImGui::Dummy(ImVec2(0, scaled(4)));
+    ImGui::Dummy(ImVec2(0, scaled(tok::space_xs)));
     text_dim(app.bridge_running() ? "Мост прокси запущен" : "Прокси не используется");
-    ImGui::Dummy(ImVec2(0, scaled(6)));
+    ImGui::Dummy(ImVec2(0, scaled(tok::space_sm)));
     section_title("Сервер комнат");
     text_dim(std::format("Текущий: {}", s.m_server_url));
 }
@@ -223,13 +223,13 @@ void tab_sync(app_t& app) {
     ImGui::PopTextWrapPos();
     bool changed = false;
     float dead = static_cast<float>(s.m_sync_dead_zone * 1000.0);
-    ImGui::SetNextItemWidth(scaled(260));
+    ImGui::SetNextItemWidth(scaled(tok::field_lg));
     changed |= ImGui::SliderFloat("Допуск, мс", &dead, 10.0f, 300.0f, "%.0f");
     float seek = static_cast<float>(s.m_sync_seek_threshold);
-    ImGui::SetNextItemWidth(scaled(260));
+    ImGui::SetNextItemWidth(scaled(tok::field_lg));
     changed |= ImGui::SliderFloat("Порог перемотки, с", &seek, 0.5f, 10.0f, "%.1f");
     float rate = static_cast<float>(s.m_sync_max_rate_adjust * 100.0);
-    ImGui::SetNextItemWidth(scaled(260));
+    ImGui::SetNextItemWidth(scaled(tok::field_lg));
     changed |= ImGui::SliderFloat("Макс. изменение скорости, %", &rate, 0.0f, 10.0f, "%.1f");
     if (changed) {
         s.m_sync_dead_zone = dead / 1000.0;
@@ -242,7 +242,7 @@ void tab_sync(app_t& app) {
         config.m_max_rate_adjust = s.m_sync_max_rate_adjust;
         app.playback().set_sync_config(config);
     }
-    ImGui::Dummy(ImVec2(0, scaled(6)));
+    ImGui::Dummy(ImVec2(0, scaled(tok::space_sm)));
     setting_toggle("##diag", "Показывать диагностику поверх видео", &s.m_show_diagnostics,
                    "Задержка, смещение часов, отклонение позиции, буферизация и применяемая коррекция.");
 }
@@ -263,11 +263,11 @@ void tab_pip(app_t& app, window_requests_t& requests) {
     ImGui::EndDisabled();
     setting_toggle("##pip_hide_main", "Скрывать основное окно в режиме PiP", &s.m_pip_hide_main);
     text_dim("Непрозрачность окна");
-    ImGui::SetNextItemWidth(scaled(260));
+    ImGui::SetNextItemWidth(scaled(tok::field_lg));
     if (ImGui::SliderFloat("##pip_opacity", &s.m_pip_opacity, 0.2f, 1.0f, "%.2f")) {
         requests.m_apply_pip_window = true;
     }
-    ImGui::Dummy(ImVec2(0, scaled(6)));
+    ImGui::Dummy(ImVec2(0, scaled(tok::space_sm)));
     section_title("Глобальные горячие клавиши");
     ImGui::BeginDisabled(!caps.m_global_hotkeys);
     if (setting_toggle("##hotkeys", "Включены", &s.m_global_hotkeys, "Работают, даже когда приложение не в фокусе.")) {
@@ -288,7 +288,7 @@ void tab_dependencies(app_t& app, main_ui_state_t& state) {
     }
     section_title("Внешние инструменты");
     if (deps.m_checking) {
-        spinner("##deps_spin", 10, color(palette().m_accent));
+        spinner("##deps_spin", tok::spinner, color(palette().m_accent));
         ImGui::SameLine();
         text_dim("Проверка…");
     } else {
@@ -297,17 +297,17 @@ void tab_dependencies(app_t& app, main_ui_state_t& state) {
     }
     ImGui::BeginDisabled(deps.m_installing || deps.m_checking);
     const bool managed = deps.m_ytdlp.m_origin == tools::tool_origin_t::managed;
-    if (accent_button(managed ? "Обновить yt-dlp" : "Установить yt-dlp", ImVec2(scaled(200), 0))) {
+    if (accent_button(managed ? "Обновить yt-dlp" : "Установить yt-dlp", ImVec2(scaled(tok::button_lg), 0))) {
         app.install_ytdlp();
     }
     ImGui::SameLine();
-    if (ImGui::Button("Проверить снова", ImVec2(scaled(160), 0))) {
+    if (ImGui::Button("Проверить снова", ImVec2(scaled(tok::button_lg), 0))) {
         app.check_dependencies();
     }
     ImGui::EndDisabled();
     if (deps.m_installing) {
         ImGui::SameLine();
-        spinner("##install_spin", 10, color(palette().m_accent));
+        spinner("##install_spin", tok::spinner, color(palette().m_accent));
     }
     ImGui::PushTextWrapPos(0);
     text_dim("Установка скачивает официальный релиз с GitHub в каталог данных приложения и проверяет "
@@ -316,7 +316,7 @@ void tab_dependencies(app_t& app, main_ui_state_t& state) {
         text_dim(deps.m_message);
     }
     ImGui::PopTextWrapPos();
-    ImGui::Dummy(ImVec2(0, scaled(6)));
+    ImGui::Dummy(ImVec2(0, scaled(tok::space_sm)));
     section_title("Пути вручную");
     text_dim("yt-dlp (пусто — автоматически)");
     ImGui::SetNextItemWidth(-1);
@@ -337,7 +337,7 @@ void tab_dependencies(app_t& app, main_ui_state_t& state) {
         app.apply_dependency_settings();
         app.check_dependencies();
     }
-    ImGui::Dummy(ImVec2(0, scaled(6)));
+    ImGui::Dummy(ImVec2(0, scaled(tok::space_sm)));
     section_title("Плеер");
     text_dim(std::format("libmpv API {} · {}", app.mpv_version(), platform::platform_name()));
 }
@@ -379,7 +379,7 @@ void draw_settings(app_t& app, main_ui_state_t& state, window_requests_t& reques
         state.m_settings_open = false;
     }
     const ImVec2 display = ImGui::GetIO().DisplaySize;
-    ImGui::SetNextWindowSize(ImVec2(std::min(display.x - scaled(40), scaled(820)), std::min(display.y - scaled(40), scaled(580))));
+    ImGui::SetNextWindowSize(ImVec2(std::min(display.x - scaled(tok::space_6xl), scaled(tok::settings_w)), std::min(display.y - scaled(tok::space_6xl), scaled(tok::settings_h))));
     ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     bool open = true;
     if (!ImGui::BeginPopupModal("Настройки", &open, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove)) {
@@ -391,9 +391,9 @@ void draw_settings(app_t& app, main_ui_state_t& state, window_requests_t& reques
         {settings_tab_t::pip, "PiP и клавиши"},     {settings_tab_t::dependencies, "Зависимости"},
         {settings_tab_t::diagnostics, "Диагностика"},
     };
-    ImGui::BeginChild("##settings_nav", ImVec2(scaled(190), 0), ImGuiChildFlags_None);
+    ImGui::BeginChild("##settings_nav", ImVec2(scaled(tok::settings_nav_w), 0), ImGuiChildFlags_None);
     for (const auto& [tab, label] : k_tabs) {
-        if (ImGui::Selectable(label, state.m_settings_tab == tab, 0, ImVec2(0, scaled(30)))) {
+        if (ImGui::Selectable(label, state.m_settings_tab == tab, 0, ImVec2(0, scaled(tok::settings_nav_row_h)))) {
             state.m_settings_tab = tab;
         }
     }

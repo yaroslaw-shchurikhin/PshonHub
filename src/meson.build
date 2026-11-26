@@ -2,6 +2,7 @@ src_inc = include_directories('.')
 
 # --- core: доменные типы и утилиты без внешних зависимостей ----------------------
 core_lib = static_library('ph_core',
+  'core/image_probe.cpp',
   'core/log.cpp',
   'core/strings.cpp',
   include_directories : src_inc,
@@ -28,13 +29,35 @@ room_lib = static_library('ph_room',
   dependencies : [protocol_dep, openssl_dep])
 room_dep = declare_dependency(link_with : room_lib, dependencies : [protocol_dep, openssl_dep])
 
-# --- server_net: WebSocket-транспорт сервера -------------------------------------
+# --- net: SOCKS5, HTTP-мост для mpv, HTTP(S)-клиент (с защитой от SSRF), WebSocket-клиент
+platform_tls_deps = []
+if host_system == 'darwin'
+  platform_tls_deps += dependency('appleframeworks', modules : ['Security', 'CoreFoundation'])
+elif host_system == 'windows'
+  platform_tls_deps += cpp.find_library('crypt32')
+endif
+
+net_lib = static_library('ph_net',
+  'net/address_policy.cpp',
+  'net/connect.cpp',
+  'net/http_bridge.cpp',
+  'net/http_client.cpp',
+  'net/sha256.cpp',
+  'net/tls.cpp',
+  'net/ws_client.cpp',
+  cpp_args : asio_args,
+  dependencies : [protocol_dep, boost_dep, openssl_dep] + asio_deps + platform_tls_deps)
+net_dep = declare_dependency(link_with : net_lib, compile_args : asio_args,
+  dependencies : [protocol_dep, boost_dep, openssl_dep] + asio_deps + platform_tls_deps)
+
+# --- server_net: WebSocket/HTTP-транспорт сервера и хранилище ресурсов ------------
 server_net_lib = static_library('ph_server_net',
+  'server/asset_store.cpp',
   'server/ws_server.cpp',
   cpp_args : asio_args,
-  dependencies : [room_dep, boost_dep, openssl_dep] + asio_deps)
+  dependencies : [room_dep, net_dep])
 server_net_dep = declare_dependency(link_with : server_net_lib, compile_args : asio_args,
-  dependencies : [room_dep, boost_dep, openssl_dep] + asio_deps)
+  dependencies : [room_dep, net_dep])
 
 if get_option('server')
   executable('pshonhub-server',
@@ -48,25 +71,6 @@ if not get_option('client')
 endif
 
 # ================================ Клиент =========================================
-
-# --- net: SOCKS5, HTTP-мост для mpv, HTTP(S)-клиент, WebSocket-клиент ---------------
-platform_tls_deps = []
-if host_system == 'darwin'
-  platform_tls_deps += dependency('appleframeworks', modules : ['Security', 'CoreFoundation'])
-elif host_system == 'windows'
-  platform_tls_deps += cpp.find_library('crypt32')
-endif
-
-net_lib = static_library('ph_net',
-  'net/connect.cpp',
-  'net/http_bridge.cpp',
-  'net/http_client.cpp',
-  'net/tls.cpp',
-  'net/ws_client.cpp',
-  cpp_args : asio_args,
-  dependencies : [protocol_dep, boost_dep, openssl_dep] + asio_deps + platform_tls_deps)
-net_dep = declare_dependency(link_with : net_lib, compile_args : asio_args,
-  dependencies : [protocol_dep, boost_dep, openssl_dep] + asio_deps + platform_tls_deps)
 
 # --- tools: запуск процессов, yt-dlp, управление зависимостями --------------------
 tools_lib = static_library('ph_tools',
@@ -105,8 +109,17 @@ player_dep = declare_dependency(link_with : player_lib, dependencies : [media_de
 config_lib = static_library('ph_config', 'config/settings.cpp', dependencies : [core_dep, json_dep])
 config_dep = declare_dependency(link_with : config_lib, dependencies : [core_dep, json_dep])
 
+# --- image: декодирование PNG/JPEG/WebP, уменьшение, размытие ---------------------
+webp_dep = dependency('libwebp')
+stb_inc = include_directories('../third_party/stb')
+image_lib = static_library('ph_image', 'image/image.cpp',
+  include_directories : [src_inc, stb_inc],
+  dependencies : [core_dep, webp_dep])
+image_dep = declare_dependency(link_with : image_lib, dependencies : [core_dep, webp_dep])
+
 # --- client core: протокол комнат, синхронизация, контроллер воспроизведения -------
 client_core_lib = static_library('ph_client_core',
+  'client/asset_service.cpp',
   'client/transport.cpp',
   'client/room_client.cpp',
   'client/media_service.cpp',

@@ -5,6 +5,7 @@
 
 #include <format>
 #include <map>
+#include <set>
 
 using namespace ph;
 using namespace ph::protocol;
@@ -447,4 +448,71 @@ TEST_CASE("ping returns server time") {
     REQUIRE(pong);
     CHECK((*pong)["t0"] == 42);
     CHECK((*pong)["server_us"] == h.m_now_us);
+}
+
+TEST_CASE("room background: owner sets it, everyone receives it, server fills dimensions") {
+    harness_t h;
+    const std::string known(64, 'a');
+    h.m_service.set_asset_lookup([&](std::string_view id) -> std::optional<asset_meta_t> {
+        if (id == known) {
+            return asset_meta_t{1280, 720};
+        }
+        return std::nullopt;
+    });
+    h.connect(1);
+    h.connect(2);
+    const auto room = h.create_room(1);
+    h.join(2, room);
+
+    json_t bg = {{"kind", "image"}, {"asset", known}, {"w", 1}, {"h", 1}, {"dim", 0.5}, {"blur", 0.2},
+                 {"fit", "contain"}, {"x", 0.0}, {"y", 1.0}, {"origin", "kitty.png"}};
+    h.send(1, {{"type", "update_settings"}, {"background", bg}});
+    const json_t* settings = h.last(2, "settings");
+    REQUIRE(settings);
+    auto parsed = parse_room_settings((*settings)["settings"]);
+    REQUIRE(parsed);
+    CHECK(parsed->m_background.m_kind == background_kind_t::image);
+    CHECK(parsed->m_background.m_width == 1280); // не со слов клиента
+    CHECK(parsed->m_background.m_fit == background_fit_t::contain);
+    CHECK(parsed->m_background.m_origin == "kitty.png");
+    CHECK(h.m_service.referenced_assets() == std::set<std::string>{known});
+
+    // Новый участник получает фон вместе со снимком комнаты.
+    h.connect(3);
+    h.join(3, room);
+    auto snapshot = parse_room_snapshot((*h.last(3, "joined"))["snapshot"]);
+    REQUIRE(snapshot);
+    CHECK(snapshot->m_settings.m_background.m_asset == known);
+
+    // Несуществующий ресурс отклоняется, фон не меняется.
+    bg["asset"] = std::string(64, 'b');
+    h.send(1, {{"type", "update_settings"}, {"background", bg}});
+    CHECK((*h.last(1, "error"))["code"] == "not_found");
+
+    // Права: менять фон может только владелец.
+    h.send(2, {{"type", "update_settings"}, {"background", {{"kind", "none"}}}});
+    CHECK((*h.last(2, "error"))["code"] == "permission_denied");
+
+    h.send(1, {{"type", "update_settings"}, {"background", {{"kind", "none"}}}});
+    parsed = parse_room_settings((*h.last(2, "settings"))["settings"]);
+    REQUIRE(parsed);
+    CHECK(parsed->m_background.m_kind == background_kind_t::none);
+    CHECK(h.m_service.referenced_assets().empty());
+}
+
+TEST_CASE("asset upload authorization requires owner token") {
+    harness_t h;
+    h.connect(1);
+    h.connect(2);
+    const auto room = h.create_room(1);
+    h.join(2, room);
+    const json_t owner = *h.last(1, "joined");
+    const json_t guest = *h.last(2, "joined");
+    CHECK(h.m_service.authorize_owner(room, owner["member_id"].get<std::string>(), owner["token"].get<std::string>()) ==
+          auth_result_t::ok);
+    CHECK(h.m_service.authorize_owner(room, guest["member_id"].get<std::string>(), guest["token"].get<std::string>()) ==
+          auth_result_t::forbidden);
+    CHECK(h.m_service.authorize_owner(room, owner["member_id"].get<std::string>(), "wrong") ==
+          auth_result_t::unknown_member);
+    CHECK(h.m_service.authorize_owner("nope", "m1", "x") == auth_result_t::unknown_member);
 }

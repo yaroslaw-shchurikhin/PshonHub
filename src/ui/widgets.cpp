@@ -1,7 +1,7 @@
 #include "ui/widgets.hpp"
 
 #include "core/strings.hpp"
-#include "ui/style.hpp"
+#include "ui/theme.hpp"
 
 #include <imgui_internal.h>
 
@@ -40,9 +40,6 @@ void circular_arrow(ImDrawList* dl, ImVec2 m, float s, ImU32 col, bool forward, 
 
 } // namespace
 
-float scaled(float value) {
-    return value * ImGui::GetStyle().FontScaleDpi;
-}
 
 void draw_icon(ImDrawList* dl, icon_t icon, ImVec2 m, float s, ImU32 col) {
     const float t = std::max(1.5f, s * 0.085f); // толщина линий
@@ -255,7 +252,7 @@ std::optional<double> seek_bar(const char* id, seek_bar_state_t& state, double p
     const bool active = ImGui::IsItemActive();
     const palette_t& p = palette();
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    const float track_h = (hovered || state.m_dragging) && enabled ? scaled(6) : scaled(4);
+    const float track_h = (hovered || state.m_dragging) && enabled ? scaled(tok::seek_track_active) : scaled(tok::seek_track);
     const float cy = pos.y + h * 0.5f;
     const ImVec2 a(pos.x, cy - track_h * 0.5f);
     const ImVec2 b(pos.x + width, cy + track_h * 0.5f);
@@ -279,7 +276,7 @@ std::optional<double> seek_bar(const char* id, seek_bar_state_t& state, double p
         const float x = pos.x + width * frac(shown);
         dl->AddRectFilled(a, ImVec2(x, b.y), color(p.m_accent), track_h);
         if ((hovered || state.m_dragging) && enabled) {
-            dl->AddCircleFilled(ImVec2(x, cy), scaled(7), color(ImVec4(1, 1, 1, 1)), 20);
+            dl->AddCircleFilled(ImVec2(x, cy), scaled(tok::seek_knob), color(ImVec4(1, 1, 1, 1)), 20);
             const std::string label = str::format_duration(state.m_dragging ? state.m_drag_value : mouse_value);
             ImGui::SetTooltip("%s", label.c_str());
         }
@@ -298,7 +295,7 @@ bool toggle(const char* id, bool* value) {
     const palette_t& p = palette();
     ImDrawList* dl = ImGui::GetWindowDrawList();
     dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), color(*value ? p.m_accent : p.m_border), h);
-    const float r = h * 0.5f - scaled(2.5f);
+    const float r = h * 0.5f - scaled(tok::toggle_inset);
     const float cx = *value ? pos.x + w - h * 0.5f : pos.x + h * 0.5f;
     dl->AddCircleFilled(ImVec2(cx, pos.y + h * 0.5f), r, color(ImVec4(1, 1, 1, 1)), 20);
     return pressed;
@@ -344,7 +341,7 @@ void text_ellipsis(std::string_view text, float max_width) {
 }
 
 void section_title(std::string_view text) {
-    ImGui::PushFont(fonts().m_semibold, size::k_title);
+    ImGui::PushFont(fonts().m_semibold, tok::font_title);
     ImGui::TextUnformatted(text.data(), text.data() + text.size());
     ImGui::PopFont();
 }

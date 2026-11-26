@@ -94,6 +94,8 @@ public:
     const std::string& last_error() const { return m_last_close_reason; }
     const protocol::room_snapshot_t& room() const { return m_room; }
     const std::string& member_id() const { return m_member_id; }
+    // Токен членства — для авторизации HTTP-запросов к серверу (загрузка фона).
+    const std::string& member_token() const { return m_token; }
     const protocol::member_t* me() const;
     const protocol::member_t* member(const std::string& id) const;
     const protocol::member_status_t* status_of(const std::string& id) const;

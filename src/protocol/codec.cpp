@@ -2,6 +2,7 @@
 
 #include "core/strings.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <format>
 #include <limits>
@@ -296,8 +297,26 @@ json_t to_json(const member_status_t& status) {
     };
 }
 
+json_t to_json(const background_t& b) {
+    json_t j = {{"kind", to_string(b.m_kind)}};
+    if (b.m_kind == background_kind_t::none) {
+        return j;
+    }
+    j["asset"] = b.m_asset;
+    j["origin"] = b.m_origin;
+    j["w"] = b.m_width;
+    j["h"] = b.m_height;
+    j["dim"] = b.m_dim;
+    j["blur"] = b.m_blur;
+    j["fit"] = to_string(b.m_fit);
+    j["x"] = b.m_pos_x;
+    j["y"] = b.m_pos_y;
+    return j;
+}
+
 json_t to_json(const room_settings_t& settings) {
     return {
+        {"background", to_json(settings.m_background)},
         {"name", settings.m_name},
         {"visibility", to_string(settings.m_visibility)},
         {"has_password", settings.m_has_password},
@@ -446,6 +465,37 @@ result_t<member_status_t> parse_member_status(const json_t& value) {
     return finish(r, std::move(status), "member status");
 }
 
+result_t<background_t> parse_background(const json_t& value) {
+    field_reader_t r(value);
+    background_t b;
+    const std::string kind = r.string("kind", 32);
+    if (!r.ok()) {
+        return make_error(errc_t::parse, "background: " + r.error());
+    }
+    if (kind != "image") {
+        // Неизвестный (более новый) вид фона — стандартный фон, а не ошибка.
+        return b;
+    }
+    b.m_kind = background_kind_t::image;
+    b.m_asset = r.string("asset", limits::k_asset_id);
+    b.m_origin = r.string("origin", limits::k_max_origin, false);
+    b.m_width = static_cast<uint32_t>(r.integer("w", 0, 65535, false, 0));
+    b.m_height = static_cast<uint32_t>(r.integer("h", 0, 65535, false, 0));
+    b.m_dim = r.number("dim", 0.0, limits::k_max_dim, false, b.m_dim);
+    b.m_blur = r.number("blur", 0.0, 1.0, false, 0.0);
+    const auto fit = parse_background_fit(r.string("fit", 16, false, "cover"));
+    b.m_pos_x = r.number("x", 0.0, 1.0, false, 0.5);
+    b.m_pos_y = r.number("y", 0.0, 1.0, false, 0.5);
+    if (r.ok() && !is_asset_id(b.m_asset)) {
+        r.fail("bad asset id");
+    }
+    if (r.ok() && !fit) {
+        r.fail("bad fit");
+    }
+    b.m_fit = fit.value_or(background_fit_t::cover);
+    return finish(r, std::move(b), "background");
+}
+
 result_t<room_settings_t> parse_room_settings(const json_t& value) {
     field_reader_t r(value);
     room_settings_t settings;
@@ -462,6 +512,14 @@ result_t<room_settings_t> parse_room_settings(const json_t& value) {
         }
     }
     settings.m_auto_advance = r.boolean("auto_advance", false, true);
+    if (const json_t* background = r.object("background", false)) {
+        auto parsed = parse_background(*background);
+        if (parsed) {
+            settings.m_background = std::move(*parsed);
+        } else {
+            r.fail(parsed.error().m_message);
+        }
+    }
     if (r.ok() && (!visibility || !policy)) {
         r.fail("unknown enum value");
     }
@@ -619,6 +677,37 @@ const char* to_string(member_state_t value) {
     case member_state_t::error: return "error";
     }
     return "idle";
+}
+
+const char* to_string(background_kind_t value) {
+    return value == background_kind_t::image ? "image" : "none";
+}
+
+const char* to_string(background_fit_t value) {
+    switch (value) {
+    case background_fit_t::cover: return "cover";
+    case background_fit_t::contain: return "contain";
+    case background_fit_t::stretch: return "stretch";
+    }
+    return "cover";
+}
+
+std::optional<background_fit_t> parse_background_fit(std::string_view text) {
+    if (text == "cover") {
+        return background_fit_t::cover;
+    }
+    if (text == "contain") {
+        return background_fit_t::contain;
+    }
+    if (text == "stretch") {
+        return background_fit_t::stretch;
+    }
+    return std::nullopt;
+}
+
+bool is_asset_id(std::string_view id) {
+    return id.size() == limits::k_asset_id &&
+           std::ranges::all_of(id, [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
 }
 
 std::optional<visibility_t> parse_visibility(std::string_view text) {

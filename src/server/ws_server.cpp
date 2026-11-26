@@ -3,6 +3,9 @@
 #include "core/log.hpp"
 #include "core/strings.hpp"
 #include "core/time.hpp"
+#include "net/address_policy.hpp"
+#include "net/http_client.hpp"
+#include "server/asset_store.hpp"
 
 #include <boost/asio/as_tuple.hpp>
 #include <boost/asio/co_spawn.hpp>
@@ -56,10 +59,26 @@ struct ws_server_t::impl_t : std::enable_shared_from_this<impl_t> {
     std::unordered_map<room::session_id_t, std::weak_ptr<session_base_t>> m_sessions;
     room::session_id_t m_next_session = 1;
     bool m_stopped = false;
+    std::unique_ptr<asset_store_t> m_assets;
+    std::unique_ptr<net::http_client_t> m_http;
+    std::unordered_map<std::string, std::deque<int64_t>> m_api_calls;
+    int64_t m_last_gc_ms = 0;
 
     impl_t(asio::io_context& io, server_config_t config)
         : m_io(io), m_config(std::move(config)), m_service(m_config.m_service, room::make_openssl_crypto()),
-          m_acceptor(io), m_tick_timer(io) {}
+          m_acceptor(io), m_tick_timer(io) {
+        asset_store_config_t store;
+        store.m_dir = m_config.m_data_dir / "assets";
+        store.m_quota_bytes = m_config.m_asset_quota_bytes;
+        m_assets = std::make_unique<asset_store_t>(store);
+        m_http = std::make_unique<net::http_client_t>(io);
+        m_service.set_asset_lookup([this](std::string_view id) -> std::optional<room::asset_meta_t> {
+            if (auto asset = m_assets->get(id)) {
+                return room::asset_meta_t{asset->m_info.m_width, asset->m_info.m_height};
+            }
+            return std::nullopt;
+        });
+    }
 
     // Доставляет исходящие сообщения и закрывает сессии по решению логики комнат.
     void flush() {
@@ -195,44 +214,205 @@ struct ws_server_t::impl_t : std::enable_shared_from_this<impl_t> {
         return ec ? std::string("unknown") : endpoint.address().to_string();
     }
 
+    using string_response_t = http::response<http::string_body>;
+
+    static string_response_t make_response(unsigned version, http::status status, std::string_view content_type,
+                                           std::string body) {
+        string_response_t response{status, version};
+        response.set(http::field::server, "pshonhub-server");
+        response.set(http::field::content_type, content_type);
+        response.set("X-Content-Type-Options", "nosniff");
+        response.keep_alive(false);
+        response.body() = std::move(body);
+        response.prepare_payload();
+        return response;
+    }
+
+    static string_response_t json_error(unsigned version, http::status status, std::string_view code,
+                                        std::string_view message) {
+        protocol::json_t j = {{"error", code}, {"message", message}};
+        return make_response(version, status, "application/json", protocol::serialize(j));
+    }
+
+    // Ограничение частоты загрузок с одного IP (скользящее окно).
+    bool api_rate_allowed(const std::string& ip) {
+        const int64_t now = time::steady_ms();
+        auto& times = m_api_calls[ip];
+        while (!times.empty() && now - times.front() > 60'000) {
+            times.pop_front();
+        }
+        if (times.size() >= m_config.m_api_calls_per_minute) {
+            return false;
+        }
+        times.push_back(now);
+        return true;
+    }
+
+    // Загрузка ресурса разрешена только владельцу комнаты (по токену членства).
+    std::optional<string_response_t> authorize(const http::request<http::string_body>& request) {
+        const auto auth = request[http::field::authorization];
+        const std::string_view bearer = "Bearer ";
+        if (!auth.starts_with(bearer)) {
+            return json_error(request.version(), http::status::unauthorized, "unauthorized", "token required");
+        }
+        switch (m_service.authorize_owner(request["X-PH-Room"], request["X-PH-Member"], auth.substr(bearer.size()))) {
+        case room::auth_result_t::ok: return std::nullopt;
+        case room::auth_result_t::forbidden:
+            return json_error(request.version(), http::status::forbidden, "permission_denied", "owner only");
+        case room::auth_result_t::unknown_member: break;
+        }
+        return json_error(request.version(), http::status::unauthorized, "unauthorized", "unknown membership");
+    }
+
+    string_response_t stored_response(unsigned version, const result_t<asset_t>& asset) {
+        if (!asset) {
+            const auto status = asset.error().m_code == errc_t::limit_exceeded ? http::status::payload_too_large
+                                : asset.error().m_code == errc_t::internal ? http::status::internal_server_error
+                                                                            : http::status::unsupported_media_type;
+            return json_error(version, status, "bad_image", asset.error().m_message);
+        }
+        protocol::json_t j = {{"id", asset->m_id},
+                              {"w", asset->m_info.m_width},
+                              {"h", asset->m_info.m_height},
+                              {"format", file_extension(asset->m_info.m_format)},
+                              {"size", asset->m_size}};
+        return make_response(version, http::status::created, "application/json", protocol::serialize(j));
+    }
+
+    // Сервер сам скачивает изображение: адреса проверяются после разрешения имени (и на каждом
+    // редиректе), порты ограничены, размер и время — тоже. Клиенты затем получают уже проверенный ресурс.
+    awaitable<string_response_t> fetch_remote(const http::request<http::string_body>& request) {
+        const auto body = protocol::json_t::parse(request.body(), nullptr, false);
+        protocol::field_reader_t r(body);
+        const std::string url = body.is_object() ? r.string("url", 2048) : std::string();
+        const auto parsed = str::parse_url(url);
+        if (!r.ok() || !parsed || (parsed->m_scheme != "http" && parsed->m_scheme != "https") ||
+            !parsed->m_user.empty()) {
+            co_return json_error(request.version(), http::status::bad_request, "bad_url", "нужна http(s)-ссылка");
+        }
+        net::http_request_t fetch;
+        fetch.m_url = url;
+        fetch.m_max_body = m_assets->config().m_limits.m_max_bytes;
+        fetch.m_timeout = std::chrono::seconds(15);
+        fetch.m_max_redirects = 3;
+        fetch.m_headers = {{"Accept", "image/png,image/jpeg,image/webp"}};
+        if (!m_config.m_allow_private_fetch) {
+            fetch.m_address_filter = net::is_public_address;
+            fetch.m_allowed_ports = {80, 443, 8080, 8443};
+        }
+        auto response = co_await m_http->get(std::move(fetch));
+        if (!response) {
+            log::info(k_log, "fetch {} failed: {}", parsed->m_host, response.error().m_message);
+            co_return json_error(request.version(), http::status::bad_gateway, "fetch_failed", response.error().m_message);
+        }
+        if (response->m_status != 200) {
+            co_return json_error(request.version(), http::status::bad_gateway, "fetch_failed",
+                                 std::format("HTTP {}", response->m_status));
+        }
+        co_return stored_response(request.version(), m_assets->put(response->m_body));
+    }
+
     template <typename stream_t>
-    awaitable<void> serve_http(stream_t stream, std::string ip_hint) {
+    awaitable<void> serve_asset(stream_t& stream, const http::request<http::string_body>& request,
+                                std::string_view name) {
+        const std::string id(name.substr(0, name.find('.')));
+        const auto asset = protocol::is_asset_id(id) ? m_assets->get(id) : std::nullopt;
+        if (!asset) {
+            auto response = json_error(request.version(), http::status::not_found, "not_found", "no such asset");
+            co_await http::async_write(stream, response, use_nothrow);
+            co_return;
+        }
+        const std::string etag = std::format("\"{}\"", id);
+        if (request[http::field::if_none_match] == etag) {
+            string_response_t response{http::status::not_modified, request.version()};
+            response.set(http::field::etag, etag);
+            response.keep_alive(false);
+            co_await http::async_write(stream, response, use_nothrow);
+            co_return;
+        }
+        http::response<http::file_body> response{http::status::ok, request.version()};
+        beast::error_code ec;
+        response.body().open(asset->m_path.string().c_str(), beast::file_mode::scan, ec);
+        if (ec) {
+            auto error = json_error(request.version(), http::status::internal_server_error, "io", ec.message());
+            co_await http::async_write(stream, error, use_nothrow);
+            co_return;
+        }
+        response.set(http::field::server, "pshonhub-server");
+        response.set(http::field::content_type, mime_type(asset->m_info.m_format));
+        // Ресурс адресуется хешем содержимого и никогда не меняется.
+        response.set(http::field::cache_control, "public, max-age=31536000, immutable");
+        response.set(http::field::etag, etag);
+        response.set("X-Content-Type-Options", "nosniff");
+        response.set("Content-Security-Policy", "default-src 'none'; sandbox");
+        response.keep_alive(false);
+        response.prepare_payload();
+        if (request.method() == http::verb::head) {
+            http::response_serializer<http::file_body> serializer(response);
+            co_await http::async_write_header(stream, serializer, use_nothrow);
+            co_return;
+        }
+        co_await http::async_write(stream, response, use_nothrow);
+    }
+
+    template <typename stream_t>
+    awaitable<void> serve_http(stream_t stream) {
         beast::flat_buffer buffer;
         http::request_parser<http::string_body> parser;
-        parser.body_limit(4096);
         parser.header_limit(8192);
         beast::get_lowest_layer(stream).expires_after(k_http_timeout);
-        auto [ec, n] = co_await http::async_read(stream, buffer, parser, use_nothrow);
-        if (ec) {
+        if (auto [ec, n] = co_await http::async_read_header(stream, buffer, parser, use_nothrow); ec) {
+            co_return;
+        }
+        // Лимит тела зависит от маршрута: только загрузка файла получает большой лимит.
+        const auto target = parser.get().target();
+        const bool upload = parser.get().method() == http::verb::post && target == "/api/assets";
+        parser.body_limit(upload ? m_assets->config().m_limits.m_max_bytes : 4096);
+        if (auto [ec, n] = co_await http::async_read(stream, buffer, parser, use_nothrow); ec) {
+            if (ec == http::error::body_limit) {
+                auto response = json_error(11, http::status::payload_too_large, "too_large", "request too large");
+                co_await http::async_write(stream, response, use_nothrow);
+            }
             co_return;
         }
         auto request = parser.release();
         const std::string ip = client_ip(beast::get_lowest_layer(stream).socket(), request);
-        (void)ip_hint;
+        const std::string_view path = request.target();
 
-        if (websocket::is_upgrade(request) && (request.target() == "/ws" || request.target().starts_with("/ws?"))) {
+        if (websocket::is_upgrade(request) && (path == "/ws" || path.starts_with("/ws?"))) {
             beast::get_lowest_layer(stream).expires_never();
             auto session = std::make_shared<ws_session_t<stream_t>>(*this, std::move(stream), m_next_session++);
             co_await session->run(std::move(request), ip);
             co_return;
         }
-
-        http::response<http::string_body> response;
-        response.version(request.version());
-        response.set(http::field::server, "pshonhub-server");
-        response.keep_alive(false);
-        if (request.method() == http::verb::get && request.target() == "/health") {
-            response.result(http::status::ok);
-            response.set(http::field::content_type, "application/json");
-            response.body() = std::format(R"({{"status":"ok","protocol":{},"rooms":{},"sessions":{}}})",
-                                          protocol::k_protocol_version, m_service.room_count(),
-                                          m_service.session_count());
-        } else {
-            response.result(http::status::not_found);
-            response.set(http::field::content_type, "text/plain");
-            response.body() = "PshonHub room server. WebSocket endpoint: /ws\n";
+        const auto method = request.method();
+        if ((method == http::verb::get || method == http::verb::head) && path.starts_with("/assets/")) {
+            co_await serve_asset(stream, request, path.substr(8));
+            co_return;
         }
-        response.prepare_payload();
+
+        string_response_t response;
+        if (method == http::verb::get && path == "/health") {
+            response = make_response(request.version(), http::status::ok, "application/json",
+                                     std::format(R"({{"status":"ok","protocol":{},"rooms":{},"sessions":{},"assets_mb":{}}})",
+                                                 protocol::k_protocol_version, m_service.room_count(),
+                                                 m_service.session_count(), m_assets->used_bytes() / (1024 * 1024)));
+        } else if (method == http::verb::post && (path == "/api/assets" || path == "/api/assets/fetch")) {
+            if (!api_rate_allowed(ip)) {
+                response = json_error(request.version(), http::status::too_many_requests, "rate_limited", "slow down");
+            } else if (auto denied = authorize(request)) {
+                response = std::move(*denied);
+            } else if (path == "/api/assets") {
+                response = stored_response(request.version(), m_assets->put(request.body()));
+            } else {
+                // Во время загрузки по URL соединение и запрос остаются в этой корутине.
+                beast::get_lowest_layer(stream).expires_after(std::chrono::seconds(30));
+                response = co_await fetch_remote(request);
+            }
+        } else {
+            response = make_response(request.version(), http::status::not_found, "text/plain",
+                                     "PshonHub room server. WebSocket endpoint: /ws\n");
+        }
         co_await http::async_write(stream, response, use_nothrow);
     }
 
@@ -247,9 +427,9 @@ struct ws_server_t::impl_t : std::enable_shared_from_this<impl_t> {
             if (ec) {
                 co_return;
             }
-            co_await serve_http(std::move(tls), {});
+            co_await serve_http(std::move(tls));
         } else {
-            co_await serve_http(std::move(stream), {});
+            co_await serve_http(std::move(stream));
         }
     }
 
@@ -286,6 +466,12 @@ struct ws_server_t::impl_t : std::enable_shared_from_this<impl_t> {
             }
             m_service.tick(time::steady_us());
             flush();
+            const int64_t now = time::steady_ms();
+            if (now - m_last_gc_ms > m_config.m_asset_gc_interval_ms) {
+                m_last_gc_ms = now;
+                m_assets->collect_garbage(m_service.referenced_assets());
+                std::erase_if(m_api_calls, [now](const auto& e) { return e.second.empty() || now - e.second.back() > 60'000; });
+            }
         }
     }
 };

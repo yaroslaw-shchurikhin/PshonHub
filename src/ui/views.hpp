@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
 
 namespace ph::ui {
@@ -28,6 +29,7 @@ struct window_requests_t {
     bool m_focus_main = false;
     bool m_theme_changed = false;
     bool m_apply_pip_window = false; // прозрачность/«поверх всех» изменены
+    bool m_open_background_file = false; // системный диалог выбора изображения фона
     ImVec2 m_video_size_px{0, 0};    // нужный размер текстуры видео
 };
 
@@ -69,6 +71,10 @@ struct main_ui_state_t {
     std::array<char, 128> m_room_settings_password{};
     bool m_settings_initialized = false;
     bool m_room_settings_open = false;
+
+    // Черновик фона комнаты: показывается как предпросмотр, пока открыт диалог настроек комнаты.
+    std::optional<protocol::background_t> m_bg_draft;
+    std::array<char, 2048> m_bg_url{};
 };
 
 struct pip_ui_state_t {

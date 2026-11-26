@@ -7,9 +7,11 @@
 #include "platform/platform.hpp"
 #include "ui/app.hpp"
 #include "ui/gl.hpp"
-#include "ui/style.hpp"
+#include "ui/theme.hpp"
 #include "ui/video_target.hpp"
 #include "ui/views.hpp"
+
+#include <imgui_internal.h>
 
 #include <SDL3/SDL.h>
 #include <imgui.h>
@@ -285,7 +287,7 @@ bool application_t::init() {
         *file << "[" << log::level_name(r.m_level) << "] " << r.m_channel << ": " << r.m_text << "\n";
         file->flush();
     });
-    log::info(k_log, "PshonHub 0.1.0 on {}, data: {}", platform::platform_name(), path_to_utf8(m_data));
+    log::info(k_log, "PshonHub 0.2.0 on {}, data: {}", platform::platform_name(), path_to_utf8(m_data));
 
     ui::app_t::paths_t paths{m_data, m_resources, m_data / "settings.json"};
     m_app = std::make_unique<ui::app_t>(paths, wakeup);
@@ -462,6 +464,21 @@ void application_t::handle_requests(const ui::window_requests_t& r) {
     }
     if (r.m_apply_pip_window) {
         apply_pip_window();
+    }
+    if (r.m_open_background_file) {
+        // Фильтры должны жить до вызова колбэка.
+        static const SDL_DialogFileFilter k_filters[] = {{"Изображения", "png;jpg;jpeg;webp"}};
+        SDL_ShowOpenFileDialog(
+            [](void* user, const char* const* files, int) {
+                // Колбэк может прийти из другого потока — передаём результат в GUI-поток.
+                if (!files || !files[0]) {
+                    return;
+                }
+                auto* self = static_cast<application_t*>(user);
+                const std::string file = files[0];
+                self->m_app->queue().post([self, file] { self->m_app->upload_background_file(utf8_to_path(file)); });
+            },
+            this, m_main.m_window, k_filters, 1, nullptr, false);
     }
 }
 
@@ -790,25 +807,92 @@ void application_t::selftest_step(int64_t now_ms) {
             if (st.m_load_generation != t.m_generation) {
                 fail("stream was reloaded when returning from PiP");
             } else {
-                m_main_state.m_tab = ui::sidebar_tab_t::search;
                 next("returned to main window without reload");
             }
         }
         break;
-    case 8:
-        if (elapsed > 400) {
+    case 8: {
+        // Фон комнаты: генерируем изображение, загружаем и применяем.
+        const int w = 1600;
+        const int h = 900;
+        std::vector<unsigned char> px(static_cast<size_t>(w) * h * 3);
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                unsigned char* p = px.data() + (static_cast<size_t>(y) * w + x) * 3;
+                const bool stripe = ((x + y) / 60) % 2 == 0;
+                p[0] = static_cast<unsigned char>(40 + 180 * x / w);
+                p[1] = static_cast<unsigned char>(stripe ? 90 : 30);
+                p[2] = static_cast<unsigned char>(200 - 150 * y / h);
+            }
+        }
+        const auto file = t.m_dir / "background-source.png";
+        std::error_code ec;
+        std::filesystem::create_directories(t.m_dir, ec);
+        stbi_flip_vertically_on_write(0);
+        stbi_write_png(path_to_utf8(file).c_str(), w, h, 3, px.data(), w * 3);
+        m_app->upload_background_file(file);
+        next("background image generated and uploading");
+        break;
+    }
+    case 9: {
+        auto& upload = m_app->background_upload();
+        if (upload.m_result) {
+            protocol::background_t bg;
+            bg.m_kind = protocol::background_kind_t::image;
+            bg.m_asset = upload.m_result->m_id;
+            bg.m_origin = upload.m_origin;
+            bg.m_dim = 0.35;
+            bg.m_blur = 0.15;
+            upload.m_result.reset();
+            m_app->apply_background(bg);
+            next("background uploaded and applied");
+        } else if (!upload.m_busy && !upload.m_error.empty()) {
+            fail("background upload failed: " + upload.m_error);
+        } else if (elapsed > 15'000) {
+            fail("background upload timed out");
+        }
+        break;
+    }
+    case 10:
+        if (m_app->room().room().m_settings.m_background.m_kind == protocol::background_kind_t::image &&
+            m_app->backdrop().visible(ImGui::GetTime()) && !m_app->backdrop().animating(ImGui::GetTime()) &&
+            elapsed > 800) {
+            shot(false, "05-room-background.png");
+            next("room background visible");
+        } else if (!m_app->backdrop().error().empty()) {
+            fail("backdrop error: " + m_app->backdrop().error());
+        } else if (elapsed > 15'000) {
+            fail("backdrop did not appear");
+        }
+        break;
+    case 11:
+        if (elapsed > 500) {
+            m_main_state.m_room_settings_open = true;
+            next();
+        }
+        break;
+    case 12:
+        if (elapsed > 900) {
+            shot(false, "06-room-settings.png");
+            next("room settings captured");
+        }
+        break;
+    case 13:
+        if (elapsed > 300) {
+            ImGui::SetCurrentContext(m_main.m_imgui);
+            ImGui::ClosePopupToLevel(0, false);
             m_main_state.m_settings_open = true;
             m_main_state.m_settings_tab = ui::settings_tab_t::network;
             next();
         }
         break;
-    case 9:
+    case 14:
         if (elapsed > 800) {
             shot(false, "04-settings.png");
             next("settings captured");
         }
         break;
-    case 10:
+    case 15:
         if (elapsed > 300) {
             t.m_step = 100;
         }
@@ -836,6 +920,7 @@ void application_t::shutdown() {
     }
     if (m_app) {
         m_app->thumbnails().clear();
+        m_app->backdrop().release();
         m_app->player().shutdown();
     }
     destroy_imgui(m_pip);

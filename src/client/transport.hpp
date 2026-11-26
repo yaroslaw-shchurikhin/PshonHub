@@ -38,6 +38,9 @@ std::unique_ptr<transport_t> make_ws_transport(boost::asio::io_context& io, task
                                                transport_t::callbacks_t callbacks);
 
 // Сервер комнат внутри процесса: режим без сети (один участник) и тесты.
-std::unique_ptr<transport_t> make_local_transport(task_queue_t& main, transport_t::callbacks_t callbacks);
+// asset_lookup — проверка изображений фона (в локальном режиме это кэш клиента).
+std::unique_ptr<transport_t> make_local_transport(
+    task_queue_t& main, transport_t::callbacks_t callbacks,
+    std::function<std::optional<std::pair<uint32_t, uint32_t>>(std::string_view id)> asset_lookup = {});
 
 } // namespace ph::client

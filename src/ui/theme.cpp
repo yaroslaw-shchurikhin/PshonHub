@@ -1,4 +1,4 @@
-#include "ui/style.hpp"
+#include "ui/theme.hpp"
 
 #include "core/log.hpp"
 #include "core/paths.hpp"
@@ -17,41 +17,47 @@ constexpr ImVec4 rgb(int r, int g, int b, float a = 1.0f) {
     return ImVec4(static_cast<float>(r) / 255.0f, static_cast<float>(g) / 255.0f, static_cast<float>(b) / 255.0f, a);
 }
 
+// Фирменная тёмная палитра PshonHub: чёрный фон, оранжевый акцент.
 const palette_t k_dark = {
-    rgb(14, 16, 21),      // bg
-    rgb(22, 25, 32),      // panel
-    rgb(31, 35, 44),      // elevated
-    rgb(44, 49, 61),      // border
-    rgb(230, 232, 238),   // text
-    rgb(138, 145, 160),   // text dim
-    rgb(124, 92, 255),    // accent
-    rgb(146, 120, 255),   // accent hover
-    rgb(255, 255, 255),   // accent text
-    rgb(63, 185, 80),     // success
-    rgb(210, 153, 34),    // warning
-    rgb(248, 81, 73),     // danger
-    rgb(0, 0, 0),         // video
-    rgb(10, 11, 15, 0.72f),
+    rgb(0x00, 0x00, 0x00),        // основной фон
+    rgb(0x15, 0x15, 0x15),        // панели
+    rgb(0x22, 0x22, 0x22),        // элементы управления
+    rgb(0x33, 0x33, 0x33),        // границы
+    rgb(0xFF, 0xFF, 0xFF),        // основной текст
+    rgb(0xAA, 0xAA, 0xAA),        // вторичный текст
+    rgb(0xFF, 0x99, 0x00),        // акцент
+    rgb(0xFF, 0xAD, 0x33),        // акцент при наведении
+    rgb(0x00, 0x00, 0x00),        // текст на акценте
+    rgb(0x3F, 0xB9, 0x50),        // успех
+    rgb(0xFF, 0xC1, 0x07),        // предупреждение
+    rgb(0xF0, 0x47, 0x47),        // ошибка
+    rgb(0x00, 0x00, 0x00),        // видео
+    rgb(0x00, 0x00, 0x00, 0.72f), // подложка поверх видео
+    rgb(0xFF, 0xFF, 0xFF),        // «Pshon»
 };
 
+// Светлый вариант с тем же акцентом.
 const palette_t k_light = {
-    rgb(242, 243, 246),
-    rgb(255, 255, 255),
-    rgb(236, 238, 242),
-    rgb(222, 225, 231),
-    rgb(26, 29, 36),
-    rgb(100, 107, 120),
-    rgb(106, 76, 240),
-    rgb(126, 98, 250),
-    rgb(255, 255, 255),
-    rgb(26, 127, 55),
-    rgb(154, 103, 0),
-    rgb(207, 34, 46),
-    rgb(0, 0, 0),
-    rgb(10, 11, 15, 0.66f),
+    rgb(0xF2, 0xF2, 0xF2),
+    rgb(0xFF, 0xFF, 0xFF),
+    rgb(0xE8, 0xE8, 0xE8),
+    rgb(0xD6, 0xD6, 0xD6),
+    rgb(0x11, 0x11, 0x11),
+    rgb(0x66, 0x66, 0x66),
+    rgb(0xF2, 0x8C, 0x00),
+    rgb(0xFF, 0x99, 0x00),
+    rgb(0x00, 0x00, 0x00),
+    rgb(0x1A, 0x7F, 0x37),
+    rgb(0x9A, 0x67, 0x00),
+    rgb(0xCF, 0x22, 0x2E),
+    rgb(0x00, 0x00, 0x00),
+    rgb(0x00, 0x00, 0x00, 0.66f),
+    rgb(0x11, 0x11, 0x11),
 };
 
 const palette_t* g_palette = &k_dark; // выбирается при смене темы, читается при отрисовке (GUI-поток)
+config::theme_t g_theme = config::theme_t::dark;
+bool g_backdrop = false;
 // У каждого контекста ImGui (основное окно, PiP) собственный атлас и шрифты.
 std::map<ImGuiContext*, fonts_t> g_fonts;
 
@@ -69,34 +75,88 @@ const fonts_t& fonts() {
     return g_fonts[ImGui::GetCurrentContext()];
 }
 
+config::theme_t current_theme() {
+    return g_theme;
+}
+
+float scaled(float value) {
+    return value * ImGui::GetStyle().FontScaleDpi;
+}
+
+void set_backdrop_active(bool active) {
+    g_backdrop = active;
+}
+
+bool backdrop_active() {
+    return g_backdrop;
+}
+
+ImVec4 panel_color() {
+    ImVec4 c = g_palette->m_panel;
+    if (g_backdrop) {
+        c.w *= tok::backdrop_panel_alpha;
+    }
+    return c;
+}
+
+ImVec4 window_color() {
+    ImVec4 c = g_palette->m_bg;
+    if (g_backdrop) {
+        c.w = 0.0f; // окно прозрачно — виден фон комнаты
+    }
+    return c;
+}
+
+void draw_logo(float font_size) {
+    const palette_t& p = *g_palette;
+    ImGui::PushFont(fonts().m_semibold, font_size);
+    const char* first = "Pshon";
+    const char* second = "Hub";
+    const ImVec2 pos = ImGui::GetCursorScreenPos();
+    const ImVec2 first_size = ImGui::CalcTextSize(first);
+    const ImVec2 second_size = ImGui::CalcTextSize(second);
+    const float pad_x = scaled(tok::space_xs);
+    const float pad_y = scaled(tok::space_2xs) * 0.5f;
+    const float gap = scaled(tok::space_2xs);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddText(pos, color(p.m_logo_text), first);
+    const ImVec2 badge_min(pos.x + first_size.x + gap, pos.y - pad_y);
+    const ImVec2 badge_max(badge_min.x + second_size.x + pad_x * 2, pos.y + second_size.y + pad_y);
+    dl->AddRectFilled(badge_min, badge_max, color(p.m_accent), scaled(tok::radius_logo));
+    dl->AddText(ImVec2(badge_min.x + pad_x, pos.y), color(p.m_accent_text), second);
+    ImGui::Dummy(ImVec2(badge_max.x - pos.x, first_size.y));
+    ImGui::PopFont();
+}
+
 ImU32 color(const ImVec4& c, float alpha) {
     return ImGui::ColorConvertFloat4ToU32(ImVec4(c.x, c.y, c.z, c.w * alpha));
 }
 
 void apply_theme(config::theme_t theme, float scale) {
     g_palette = theme == config::theme_t::light ? &k_light : &k_dark;
+    g_theme = theme;
     const palette_t& p = *g_palette;
     ImGuiStyle style;
     ImGui::StyleColorsDark(&style);
-    style.WindowRounding = 10.0f;
-    style.ChildRounding = 10.0f;
-    style.FrameRounding = 8.0f;
-    style.PopupRounding = 10.0f;
-    style.ScrollbarRounding = 8.0f;
-    style.GrabRounding = 8.0f;
-    style.TabRounding = 8.0f;
+    style.WindowRounding = tok::radius_lg;
+    style.ChildRounding = tok::radius_lg;
+    style.FrameRounding = tok::radius_md;
+    style.PopupRounding = tok::radius_lg;
+    style.ScrollbarRounding = tok::radius_md;
+    style.GrabRounding = tok::radius_sm;
+    style.TabRounding = tok::radius_md;
     style.WindowBorderSize = 0.0f;
     style.ChildBorderSize = 0.0f;
     style.PopupBorderSize = 1.0f;
     style.FrameBorderSize = 0.0f;
-    style.WindowPadding = ImVec2(14, 14);
-    style.FramePadding = ImVec2(10, 7);
-    style.ItemSpacing = ImVec2(8, 8);
-    style.ItemInnerSpacing = ImVec2(6, 6);
-    style.CellPadding = ImVec2(6, 5);
-    style.ScrollbarSize = 10.0f;
-    style.GrabMinSize = 12.0f;
-    style.IndentSpacing = 16.0f;
+    style.WindowPadding = ImVec2(tok::space_2xl, tok::space_2xl);
+    style.FramePadding = ImVec2(tok::space_lg, tok::space_sm + 1.0f);
+    style.ItemSpacing = ImVec2(tok::space_md, tok::space_md);
+    style.ItemInnerSpacing = ImVec2(tok::space_sm, tok::space_sm);
+    style.CellPadding = ImVec2(tok::space_sm, tok::space_xs);
+    style.ScrollbarSize = tok::space_lg;
+    style.GrabMinSize = tok::space_xl;
+    style.IndentSpacing = tok::space_3xl;
     style.SeparatorTextBorderSize = 1.0f;
     style.WindowTitleAlign = ImVec2(0.5f, 0.5f);
 
@@ -148,7 +208,7 @@ void apply_theme(config::theme_t theme, float scale) {
     c[ImGuiCol_ModalWindowDimBg] = ImVec4(0, 0, 0, theme == config::theme_t::light ? 0.25f : 0.55f);
     c[ImGuiCol_PlotHistogram] = p.m_accent;
 
-    style.FontSizeBase = size::k_body;
+    style.FontSizeBase = tok::font_body;
     style.ScaleAllSizes(scale);
     style.FontScaleDpi = scale;
     ImGui::GetStyle() = style;
@@ -162,7 +222,7 @@ fonts_t load_fonts(ImFontAtlas* atlas, const std::filesystem::path& resource_dir
         }
         ImFontConfig cfg;
         cfg.OversampleH = 2;
-        return atlas->AddFontFromFileTTF(path_to_utf8(file).c_str(), size::k_body, &cfg);
+        return atlas->AddFontFromFileTTF(path_to_utf8(file).c_str(), tok::font_body, &cfg);
     };
     // Запасные шрифты для иероглифов и прочих письменностей. Глифы растеризуются по
     // требованию (ImGui 1.92), поэтому крупный файл не раздувает атлас.
@@ -195,7 +255,7 @@ fonts_t load_fonts(ImFontAtlas* atlas, const std::filesystem::path& resource_dir
             ImFontConfig cfg;
             cfg.MergeMode = true;
             cfg.FontDataOwnedByAtlas = false;
-            atlas->AddFontFromMemoryTTF(data.data(), static_cast<int>(data.size()), size::k_body, &cfg);
+            atlas->AddFontFromMemoryTTF(data.data(), static_cast<int>(data.size()), tok::font_body, &cfg);
         }
     };
 

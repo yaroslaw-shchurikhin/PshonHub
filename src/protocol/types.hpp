@@ -31,6 +31,9 @@ inline constexpr size_t k_max_error_text = 200;
 inline constexpr double k_max_duration = 7 * 24 * 3600.0;
 inline constexpr double k_min_rate = 0.25;
 inline constexpr double k_max_rate = 4.0;
+inline constexpr double k_max_dim = 0.95;
+inline constexpr size_t k_asset_id = 64;
+inline constexpr size_t k_max_origin = 512;
 } // namespace limits
 
 enum class visibility_t { public_room, private_room };
@@ -68,6 +71,25 @@ struct member_status_t {
     bool operator==(const member_status_t&) const = default;
 };
 
+// Фон комнаты. Вид фона расширяем: новые варианты (анимация, видео, градиент) добавляются
+// новыми значениями background_kind_t; клиенты, не знающие вида, показывают стандартный фон.
+enum class background_kind_t { none, image };
+enum class background_fit_t { cover, contain, stretch };
+
+struct background_t {
+    background_kind_t m_kind = background_kind_t::none;
+    std::string m_asset;   // SHA-256 содержимого (64 hex), ресурс сервера /assets/<id>
+    std::string m_origin;  // подпись: имя файла или исходный URL
+    uint32_t m_width = 0;  // размеры изображения (заполняет сервер)
+    uint32_t m_height = 0;
+    double m_dim = 0.45;   // затемнение 0…0.95
+    double m_blur = 0.0;   // размытие 0…1 (относительно размера экрана)
+    background_fit_t m_fit = background_fit_t::cover;
+    double m_pos_x = 0.5;  // точка привязки при обрезке, 0…1
+    double m_pos_y = 0.5;
+    bool operator==(const background_t&) const = default;
+};
+
 struct room_settings_t {
     std::string m_name;
     visibility_t m_visibility = visibility_t::private_room;
@@ -75,6 +97,7 @@ struct room_settings_t {
     buffering_policy_t m_buffering_policy = buffering_policy_t::pause_all;
     permissions_t m_default_perms;
     bool m_auto_advance = true;
+    background_t m_background;
     bool operator==(const room_settings_t&) const = default;
 };
 
@@ -114,6 +137,12 @@ const char* to_string(buffering_policy_t value);
 const char* to_string(role_t value);
 const char* to_string(hold_t value);
 const char* to_string(member_state_t value);
+const char* to_string(background_kind_t value);
+const char* to_string(background_fit_t value);
+std::optional<background_fit_t> parse_background_fit(std::string_view text);
+
+// Идентификатор ресурса — ровно 64 символа [0-9a-f] (SHA-256): исключает обход путей.
+bool is_asset_id(std::string_view id);
 
 std::optional<visibility_t> parse_visibility(std::string_view text);
 std::optional<buffering_policy_t> parse_buffering_policy(std::string_view text);

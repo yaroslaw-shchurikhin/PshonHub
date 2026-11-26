@@ -9,7 +9,8 @@
 | Boost (Asio, Beast, Process v2) | 1.92 (сервер ≥ 1.81, клиент ≥ 1.88) | BSL-1.0 | сеть, процессы | заголовки + `libboost_process` |
 | OpenSSL | 3.x/4.x | Apache-2.0 | TLS, PBKDF2, SHA-256 | системная/в пакете |
 | nlohmann/json | 3.11+ | MIT | протокол, настройки | заголовки |
-| stb_image / stb_image_write | 2.34 / 1.19 | public domain / MIT | миниатюры, снимки самотеста | `third_party/stb` |
+| stb_image / stb_image_write | 2.34 / 1.19 | public domain / MIT | PNG/JPEG фонов и миниатюр, снимки самотеста | `third_party/stb` |
+| libwebp | 1.5+ | BSD-3-Clause | декодирование WebP (фоны, миниатюры) | динамическая библиотека (зависимость FFmpeg — уже в пакете) |
 | doctest | 2.5.3 | MIT | тесты | подпроект Meson |
 | шрифт Inter | 4.1 | SIL OFL 1.1 | интерфейс | `assets/fonts` (лицензия рядом) |
 | yt-dlp | 2026.11.23 | Unlicense | YouTube, Twitch | отдельный процесс; поставляется или скачивается |

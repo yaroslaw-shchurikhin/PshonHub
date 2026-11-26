@@ -166,7 +166,7 @@ TEST_CASE("item metadata from yt-dlp json") {
     CHECK(item.m_title == "Видео");
     CHECK(item.m_author == "Канал");
     CHECK(item.m_duration == doctest::Approx(42.5));
-    CHECK(item.m_thumbnail == "https://i/3.jpg");
+    CHECK(item.m_thumbnail == "https://i/2.webp"); // ближайшая к 320 px; WebP поддерживается
 }
 
 TEST_CASE("edl url for separate streams") {

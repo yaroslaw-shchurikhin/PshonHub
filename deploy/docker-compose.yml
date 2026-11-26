@@ -8,9 +8,11 @@ services:
       dockerfile: Dockerfile.server
     image: pshonhub-server:latest
     restart: unless-stopped
-    command: ["--listen", "0.0.0.0", "--port", "8787", "--trust-forwarded-for"]
+    command: ["--listen", "0.0.0.0", "--port", "8787", "--data-dir", "/data", "--trust-forwarded-for"]
     ports:
       - "${PSHONHUB_PORT:-8787}:8787"
+    volumes:
+      - pshonhub_data:/data   # изображения фонов комнат
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
@@ -35,5 +37,6 @@ services:
       - caddy_config:/config
 
 volumes:
+  pshonhub_data:
   caddy_data:
   caddy_config:

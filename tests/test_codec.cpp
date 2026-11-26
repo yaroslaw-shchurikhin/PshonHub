@@ -96,3 +96,38 @@ TEST_CASE("snapshot round trip") {
     CHECK(parsed->m_queue == s.m_queue);
     CHECK(parsed->m_playback == s.m_playback);
 }
+
+TEST_CASE("background settings round trip and forward compatibility") {
+    room_settings_t s;
+    s.m_name = "x";
+    s.m_background.m_kind = background_kind_t::image;
+    s.m_background.m_asset = std::string(64, 'a');
+    s.m_background.m_origin = "фон.png";
+    s.m_background.m_width = 1920;
+    s.m_background.m_height = 1080;
+    s.m_background.m_dim = 0.3;
+    s.m_background.m_blur = 0.25;
+    s.m_background.m_fit = background_fit_t::contain;
+    s.m_background.m_pos_x = 0.1;
+    s.m_background.m_pos_y = 0.9;
+    auto parsed = parse_room_settings(json_t::parse(serialize(to_json(s))));
+    REQUIRE(parsed);
+    CHECK(parsed->m_background == s.m_background);
+
+    // Неизвестный (будущий) вид фона — стандартный фон, а не ошибка разбора.
+    json_t future = to_json(s);
+    future["background"] = {{"kind", "animated"}, {"asset", "x"}};
+    parsed = parse_room_settings(future);
+    REQUIRE(parsed);
+    CHECK(parsed->m_background.m_kind == background_kind_t::none);
+
+    json_t bad = to_json(s);
+    bad["background"]["asset"] = "../../../etc/passwd";
+    CHECK_FALSE(parse_room_settings(bad));
+    bad = to_json(s);
+    bad["background"]["dim"] = 2.0;
+    CHECK_FALSE(parse_room_settings(bad));
+    CHECK(is_asset_id(std::string(64, 'f')));
+    CHECK_FALSE(is_asset_id(std::string(64, 'F')));
+    CHECK_FALSE(is_asset_id(std::string(63, 'a')));
+}

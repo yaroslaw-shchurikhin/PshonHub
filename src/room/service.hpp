@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -46,6 +47,15 @@ struct crypto_t {
 
 crypto_t make_openssl_crypto();
 
+// Метаданные загруженного на сервер ресурса (изображения фона).
+struct asset_meta_t {
+    uint32_t m_width = 0;
+    uint32_t m_height = 0;
+};
+using asset_lookup_t = std::function<std::optional<asset_meta_t>(std::string_view id)>;
+
+enum class auth_result_t { ok, unknown_member, forbidden };
+
 struct outbound_t {
     session_id_t m_session = 0;
     std::string m_text;
@@ -69,6 +79,13 @@ public:
 
     std::vector<outbound_t> take_outbound();
     std::vector<session_id_t> take_closures();
+
+    // Хранилище ресурсов внедряется: на сервере — файлы на диске, в локальном режиме — кэш клиента.
+    void set_asset_lookup(asset_lookup_t lookup);
+    // Может ли участник управлять ресурсами комнаты (загружать фон) — только владелец.
+    auth_result_t authorize_owner(std::string_view room, std::string_view member_id, std::string_view token) const;
+    // Ресурсы, на которые ссылаются существующие комнаты (для удаления неиспользуемых файлов).
+    std::set<std::string> referenced_assets() const;
 
     size_t room_count() const;
     size_t session_count() const;

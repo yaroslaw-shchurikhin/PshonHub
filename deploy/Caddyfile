@@ -2,4 +2,9 @@
 {$PSHONHUB_DOMAIN} {
 	reverse_proxy /ws server:8787
 	reverse_proxy /health server:8787
+	reverse_proxy /assets/* server:8787
+	reverse_proxy /api/* server:8787
+	request_body {
+		max_size 11MB
+	}
 }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "client/asset_service.hpp"
 #include "client/media_service.hpp"
 #include "client/playback_controller.hpp"
 #include "client/room_client.hpp"
@@ -12,6 +13,7 @@
 #include "platform/platform.hpp"
 #include "player/mpv_player.hpp"
 #include "tools/dependencies.hpp"
+#include "ui/backdrop.hpp"
 #include "ui/thumbnails.hpp"
 
 #include <deque>
@@ -39,6 +41,15 @@ struct search_state_t {
     std::vector<media_item_t> m_results;
     bool m_busy = false;
     std::string m_error;
+    std::shared_ptr<cancel_source_t> m_cancel;
+};
+
+// Загрузка изображения фона (до применения к комнате — черновик в окне настроек).
+struct background_upload_t {
+    bool m_busy = false;
+    std::string m_error;
+    std::optional<client::asset_ref_t> m_result; // забирается интерфейсом
+    std::string m_origin;
     std::shared_ptr<cancel_source_t> m_cancel;
 };
 
@@ -111,6 +122,13 @@ public:
     void install_ytdlp();
     void apply_dependency_settings();
 
+    // Фон комнаты
+    backdrop_t& backdrop() { return *m_backdrop; }
+    background_upload_t& background_upload() { return m_bg_upload; }
+    void upload_background_file(const std::filesystem::path& file);
+    void upload_background_url(const std::string& url);
+    void apply_background(const protocol::background_t& background);
+
     // Уведомления
     void notify(std::string text, toast_level_t level = toast_level_t::info);
     std::deque<toast_t>& toasts() { return m_toasts; }
@@ -119,6 +137,7 @@ public:
 
 private:
     void build_services();
+    void update_asset_endpoint();
     void on_room_error(const std::string& code, const std::string& message);
     media::source_context_t source_context(const media::source_t& source) const;
     std::string http_proxy_for(const media_item_t& item) const;
@@ -142,6 +161,10 @@ private:
     std::unique_ptr<client::room_client_t> m_room;
     std::unique_ptr<client::playback_controller_t> m_playback;
     std::unique_ptr<thumbnail_cache_t> m_thumbnails;
+    std::unique_ptr<client::asset_service_t> m_assets;
+    std::unique_ptr<backdrop_t> m_backdrop;
+    background_upload_t m_bg_upload;
+    std::string m_asset_endpoint_key;
 
     struct pending_join_t {
         std::string m_room;

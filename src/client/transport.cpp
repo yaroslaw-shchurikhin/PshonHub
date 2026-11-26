@@ -8,6 +8,8 @@ namespace ph::client {
 
 namespace {
 
+using asset_lookup_fn_t = std::function<std::optional<std::pair<uint32_t, uint32_t>>(std::string_view)>;
+
 // Флаг жизни: колбэки, отложенные в очередь, не должны обращаться к уничтоженному объекту.
 using alive_t = std::shared_ptr<bool>;
 
@@ -64,9 +66,18 @@ private:
 
 class local_transport_t final : public transport_t {
 public:
-    local_transport_t(task_queue_t& main, callbacks_t callbacks)
+    local_transport_t(task_queue_t& main, callbacks_t callbacks, asset_lookup_fn_t lookup)
         : m_main(main), m_callbacks(std::move(callbacks)), m_alive(std::make_shared<bool>(true)),
-          m_service(std::make_unique<room::service_t>(local_config(), room::make_openssl_crypto())) {}
+          m_service(std::make_unique<room::service_t>(local_config(), room::make_openssl_crypto())) {
+        if (lookup) {
+            m_service->set_asset_lookup([lookup = std::move(lookup)](std::string_view id) -> std::optional<room::asset_meta_t> {
+                if (auto size = lookup(id)) {
+                    return room::asset_meta_t{size->first, size->second};
+                }
+                return std::nullopt;
+            });
+        }
+    }
 
     ~local_transport_t() override { *m_alive = false; }
 
@@ -128,8 +139,9 @@ std::unique_ptr<transport_t> make_ws_transport(boost::asio::io_context& io, task
     return std::make_unique<ws_transport_t>(io, main, std::move(url), std::move(proxy), std::move(callbacks));
 }
 
-std::unique_ptr<transport_t> make_local_transport(task_queue_t& main, transport_t::callbacks_t callbacks) {
-    return std::make_unique<local_transport_t>(main, std::move(callbacks));
+std::unique_ptr<transport_t> make_local_transport(task_queue_t& main, transport_t::callbacks_t callbacks,
+                                                  asset_lookup_fn_t asset_lookup) {
+    return std::make_unique<local_transport_t>(main, std::move(callbacks), std::move(asset_lookup));
 }
 
 } // namespace ph::client

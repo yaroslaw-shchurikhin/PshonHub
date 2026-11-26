@@ -20,6 +20,7 @@ void print_usage() {
         "  --tls-cert <file>      PEM-сертификат для wss:// (env PSHONHUB_TLS_CERT)\n"
         "  --tls-key <file>       PEM-ключ (env PSHONHUB_TLS_KEY)\n"
         "  --trust-forwarded-for  брать IP клиента из X-Forwarded-For (только за своим прокси)\n"
+        "  --data-dir <dir>       каталог данных: изображения фонов (по умолчанию ./data, env PSHONHUB_DATA_DIR)\n"
         "  --max-rooms <n>        лимит комнат (по умолчанию 1000)\n"
         "  --max-members <n>      лимит участников комнаты (по умолчанию 50)\n"
         "  --log-level <lvl>      trace|debug|info|warn|error\n");
@@ -55,6 +56,9 @@ int main(int argc, char** argv) {
     if (const char* v = env("PSHONHUB_TLS_KEY")) {
         config.m_tls_key = v;
     }
+    if (const char* v = env("PSHONHUB_DATA_DIR")) {
+        config.m_data_dir = v;
+    }
     if (env("PSHONHUB_TRUST_FORWARDED_FOR")) {
         config.m_trust_forwarded_for = true;
     }
@@ -82,6 +86,8 @@ int main(int argc, char** argv) {
             config.m_tls_key = std::string(next());
         } else if (arg == "--trust-forwarded-for") {
             config.m_trust_forwarded_for = true;
+        } else if (arg == "--data-dir") {
+            config.m_data_dir = std::string(next());
         } else if (arg == "--max-rooms") {
             ok = parse_number(next(), config.m_service.m_max_rooms);
         } else if (arg == "--max-members") {

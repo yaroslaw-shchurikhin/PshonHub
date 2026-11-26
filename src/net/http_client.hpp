@@ -6,6 +6,7 @@
 
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/address.hpp>
 
 #include <chrono>
 #include <functional>
@@ -21,12 +22,18 @@ class context;
 namespace ph::net {
 
 struct http_request_t {
+    std::string m_method = "GET"; // GET или POST (редиректы — только для GET)
     std::string m_url;
+    std::string m_body;
+    std::string m_content_type;
     std::optional<socks_proxy_t> m_proxy;
     std::vector<std::pair<std::string, std::string>> m_headers;
     size_t m_max_body = 16 * 1024 * 1024;
     std::chrono::milliseconds m_timeout{30'000};
     int m_max_redirects = 5;
+    // Защита от SSRF: проверка адресов (в т.ч. после редиректов) и разрешённые порты (пусто — любые).
+    std::function<bool(const boost::asio::ip::address&)> m_address_filter;
+    std::vector<uint16_t> m_allowed_ports;
 };
 
 struct http_response_t {

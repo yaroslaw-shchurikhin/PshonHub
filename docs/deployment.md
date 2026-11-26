@@ -12,6 +12,8 @@ docker compose -f deploy/docker-compose.yml up -d
 
 - `ws://<хост>:8787/ws`, `GET /health` → `{"status":"ok","protocol":1,"rooms":N,"sessions":M}`.
 - Контейнер: непривилегированный пользователь, `read_only`, `cap_drop: ALL`, лимит памяти 256 МБ.
+- Том `pshonhub_data` → `/data`: изображения фонов комнат (`/data/assets/<sha256>.<ext>`). Неиспользуемые
+  файлы удаляются автоматически; квота — 2 ГБ.
 
 ### TLS (wss://) через Caddy
 
@@ -34,9 +36,15 @@ meson setup build-server -Dclient=false -Dbuildtype=release && ninja -C build-se
 ./build-server/src/pshonhub-server --listen 0.0.0.0 --port 8787
 ```
 
-Параметры (`--help`): `--listen`, `--port`, `--tls-cert`/`--tls-key` (PEM, встроенный TLS без прокси),
+Параметры (`--help`): `--listen`, `--port`, `--data-dir` (каталог изображений фонов, по умолчанию `./data`),
+`--tls-cert`/`--tls-key` (PEM, встроенный TLS без прокси),
 `--trust-forwarded-for`, `--max-rooms`, `--max-members`, `--log-level`. Переменные окружения:
-`PSHONHUB_LISTEN`, `PSHONHUB_PORT`, `PSHONHUB_TLS_CERT`, `PSHONHUB_TLS_KEY`, `PSHONHUB_TRUST_FORWARDED_FOR`.
+`PSHONHUB_LISTEN`, `PSHONHUB_PORT`, `PSHONHUB_DATA_DIR`, `PSHONHUB_TLS_CERT`, `PSHONHUB_TLS_KEY`,
+`PSHONHUB_TRUST_FORWARDED_FOR`.
+
+Помимо `/ws` сервер обслуживает HTTP API фонов (`/api/assets`, `/assets/<id>`, см. [protocol.md](protocol.md)).
+Обратный прокси должен пропускать эти пути и тела запросов до 11 МБ (в `deploy/Caddyfile` это настроено).
+Серверу нужен исходящий доступ в Интернет только для загрузки фонов по ссылке.
 
 Пример unit-файла systemd:
 
@@ -46,8 +54,9 @@ Description=PshonHub room server
 After=network-online.target
 
 [Service]
-ExecStart=/usr/local/bin/pshonhub-server --listen 0.0.0.0 --port 8787
+ExecStart=/usr/local/bin/pshonhub-server --listen 0.0.0.0 --port 8787 --data-dir /var/lib/pshonhub
 DynamicUser=yes
+StateDirectory=pshonhub
 NoNewPrivileges=yes
 ProtectSystem=strict
 Restart=on-failure
@@ -58,8 +67,8 @@ WantedBy=multi-user.target
 
 ## Эксплуатация
 
-- Перезапуск сервера сбрасывает комнаты; клиенты переподключатся, а войти обратно смогут, создав комнату
-  заново (сохранение состояния на диск — в roadmap).
+- Перезапуск сервера сбрасывает комнаты (сохранение состояния на диск — в roadmap); файлы фонов на диске
+  сохраняются и удаляются сборщиком, если на них больше не ссылается ни одна комната.
 - Масштабирование: несколько независимых процессов за балансировщиком с привязкой по идентификатору
   комнаты (комната живёт в одном процессе).
 - Логи — в stderr (`docker logs`). `--log-level debug` показывает подключения и события комнат.

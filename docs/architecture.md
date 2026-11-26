@@ -12,6 +12,7 @@ graph TD
   ui --> player[player — интерфейс + libmpv]
   ui --> sources
   ui --> config
+  ui --> image[image — декодирование, уменьшение, размытие]
   client --> net[net — SOCKS5, мост, HTTP, WebSocket]
   client --> room
   client --> sync
@@ -27,25 +28,28 @@ graph TD
   sync --> core
   media --> core
   config --> core
-  server[server — WebSocket-сервер] --> room
+  server[server — WebSocket/HTTP-сервер, хранилище ресурсов] --> room
+  server --> net
+  image --> core
 ```
 
 | Компонент | Каталог | Ответственность |
 |---|---|---|
-| core | `src/core` | `result_t`, отмена, журнал, очередь задач, пул потоков, `media_item_t`, `timeline_t`, строки/URL |
+| core | `src/core` | `result_t`, отмена, журнал, очередь задач, пул потоков, `media_item_t`, `timeline_t`, строки/URL, `probe_image` (формат и размеры по заголовкам) |
 | sync | `src/sync` | оценка смещения часов, регулятор рассинхронизации (чистые алгоритмы) |
 | protocol | `src/protocol` | типы снимков, кодек JSON, строгая валидация, версия протокола |
 | room | `src/room` | логика сервера: комнаты, участники, права, очередь, шкала, удержания; без транспорта |
-| server | `src/server` | Boost.Beast WebSocket, TLS, `/health`, CLI |
-| net | `src/net` | SOCKS5, локальный HTTP→SOCKS5 мост для mpv, HTTP(S)-клиент, WebSocket-клиент, системные корни TLS |
+| server | `src/server` | Boost.Beast WebSocket и HTTP API ресурсов, TLS, `/health`, CLI; `asset_store_t` — контентно-адресуемое хранилище изображений |
+| net | `src/net` | SOCKS5, локальный HTTP→SOCKS5 мост для mpv, HTTP(S)-клиент (GET/POST, фильтр адресов против SSRF), WebSocket-клиент, системные корни TLS, SHA-256; общий для клиента и сервера |
+| image | `src/image` | декодирование PNG/JPEG (stb_image) и WebP (libwebp) после проверки заголовков, уменьшение, размытие |
 | tools | `src/tools` | безопасный запуск процессов, обёртка yt-dlp, поиск/проверка/установка зависимостей |
 | media | `src/media` | интерфейс `source_t`, возможности, `playback_request_t`, реестр |
 | sources | `src/sources/*` | модули источников, каждый — своя библиотека |
 | player | `src/player` | интерфейсы `player_t` и `gl_video_output_t`, бэкенд libmpv |
 | config | `src/config` | настройки, устойчивое чтение, атомарная запись |
-| client | `src/client` | транспорт (WebSocket или встроенный сервер), `room_client_t`, `media_service_t`, `playback_controller_t` |
+| client | `src/client` | транспорт (WebSocket или встроенный сервер), `room_client_t`, `media_service_t`, `playback_controller_t`, `asset_service_t` (загрузка и кэш изображений фона) |
 | platform | `src/platform` | каталоги, PiP поверх полноэкранных окон, глобальные клавиши, возможности оконной системы |
-| ui | `src/ui` | окна SDL3, общий GL-контекст, ImGui, тема, виджеты, представления, миниатюры, самотест |
+| ui | `src/ui` | окна SDL3, общий GL-контекст, ImGui, система тем (`theme.hpp`), виджеты, представления, миниатюры, фон комнаты (`backdrop_t`), самотест |
 
 ## Потоки
 
@@ -78,6 +82,40 @@ mpv рендерит кадр через Render API в FBO с текстурой
 рисуется текстура, — mpv не перезапускается, поток не перезагружается, позиция не сбрасывается
 (проверяется самотестом). Копирований CPU↔GPU нет: при `hwdec=videotoolbox/vaapi/d3d11va` кадры
 остаются на GPU. Когда окно видео скрыто или свёрнуто, кадры поглощаются `MPV_RENDER_PARAM_SKIP_RENDERING`.
+
+## Оформление
+
+Все цвета, размеры, отступы, скругления и параметры анимаций собраны в `src/ui/theme.hpp`: палитры тем
+(фирменная тёмная — чёрный фон и оранжевый акцент `#FF9900`, и светлая) и дизайн-токены `tok::*`.
+Представления используют только токены и функции темы (`palette()`, `panel_color()`, `draw_logo()`).
+Когда в комнате установлен фон, `set_backdrop_active(true)` делает окно прозрачным, а панели —
+полупрозрачными (`tok::backdrop_panel_alpha`); область видео и PiP всегда остаются непрозрачными.
+
+## Фон комнаты
+
+```mermaid
+sequenceDiagram
+  participant O as Владелец
+  participant S as Сервер
+  participant B as Другие участники
+  O->>S: POST /api/assets (файл) или /api/assets/fetch (ссылка)
+  S-->>O: {id = sha256, w, h}
+  O->>S: WS update_settings {background: {asset: id, ...}}
+  S-->>B: WS settings {background}
+  B->>S: GET /assets/<id> (только если нет в кэше)
+  B->>B: проверка sha256, декодирование, размытие (пул потоков), текстура (GUI-поток)
+```
+
+- Параметры фона — часть `room_settings_t` (протокол), изображение — ресурс сервера по хешу.
+- `asset_service_t` кэширует файлы на диске по хешу: изменившийся файл получит новый идентификатор,
+  поэтому повторных скачиваний нет. Кэш ограничен 512 МБ (давно не использованные удаляются при старте).
+- `backdrop_t` декодирует и уменьшает изображение один раз, хранит уменьшенный исходник для повторного
+  размытия, загружает текстуру только при новом результате и плавно сменяет слои; затемнение, режим и
+  позиция применяются при отрисовке без пересчёта. Ошибка загрузки — возврат к стандартному фону.
+- Без сервера (локальный режим) хранилищем служит кэш клиента, встроенный сервер комнат проверяет
+  ресурсы через него.
+- Новые виды фона добавляются значением `background_kind_t` и веткой в `backdrop_t`; старые клиенты
+  показывают стандартный фон ([ADR 0009](adr/0009-room-background.md)).
 
 ## Расширяемость
 

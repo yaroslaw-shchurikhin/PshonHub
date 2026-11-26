@@ -380,7 +380,7 @@ media_item_t item_from_info(const json& info, std::string source, std::string lo
         for (const auto& t : *it) {
             const std::string url = json_string(t, "url");
             const int width = static_cast<int>(json_number(t, "width"));
-            if (url.empty() || width == 0 || !url.starts_with("https://") || url.find(".webp") != std::string::npos) {
+            if (url.empty() || width == 0 || !url.starts_with("https://")) {
                 continue;
             }
             const int diff = std::abs(width - 320);

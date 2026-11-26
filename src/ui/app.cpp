@@ -3,6 +3,7 @@
 #include "app/sources_setup.hpp"
 #include "core/log.hpp"
 #include "core/paths.hpp"
+#include "core/strings.hpp"
 #include "core/time.hpp"
 #include "sources/local/local_source.hpp"
 
@@ -73,10 +74,14 @@ app_t::~app_t() {
     if (m_search.m_cancel) {
         m_search.m_cancel->cancel();
     }
+    if (m_bg_upload.m_cancel) {
+        m_bg_upload.m_cancel->cancel();
+    }
     save_settings();
     m_room->disconnect();
     m_playback.reset();
     m_room.reset();
+    m_pool.shutdown(); // задачи пула ссылаются на сервисы ниже
     if (m_bridge) {
         m_bridge->stop();
     }
@@ -133,6 +138,14 @@ void app_t::build_services() {
     drift.m_max_rate_adjust = m_settings.m_sync_max_rate_adjust;
     m_playback->set_sync_config(drift);
 
+    m_assets = std::make_unique<client::asset_service_t>(m_http, m_pool, m_queue, m_paths.m_data / "cache" / "backgrounds");
+    m_pool.submit([assets = m_assets.get()] {
+        if (const size_t removed = assets->prune(512ull * 1024 * 1024)) {
+            log::info("assets", "pruned {} cached backgrounds", removed);
+        }
+    });
+    m_backdrop = std::make_unique<backdrop_t>(*m_assets, m_pool, m_queue,
+                                              [this](const std::string& message) { notify(message, toast_level_t::warning); });
     m_thumbnails = std::make_unique<thumbnail_cache_t>(m_http, m_pool, m_queue, [this] {
         return m_settings.m_proxy_for_downloads ? proxy() : std::nullopt;
     });
@@ -147,6 +160,7 @@ void app_t::save_settings() {
 
 void app_t::tick(int64_t now_us) {
     m_room->tick(now_us);
+    update_asset_endpoint();
     m_playback->update(now_us);
     const int64_t now_ms = now_us / 1000;
     while (!m_toasts.empty() && m_toasts.front().m_until_ms < now_ms) {
@@ -205,7 +219,15 @@ void app_t::connect_server(const std::string& url) {
 void app_t::connect_local() {
     m_room->connect("local",
                     [this](client::transport_t::callbacks_t cb) {
-                        return client::make_local_transport(m_queue, std::move(cb));
+                        // Без сервера изображения фона хранятся в кэше клиента.
+                        return client::make_local_transport(
+                            m_queue, std::move(cb),
+                            [assets = m_assets.get()](std::string_view id) -> std::optional<std::pair<uint32_t, uint32_t>> {
+                                if (auto ref = assets->lookup_cached(id)) {
+                                    return std::make_pair(ref->m_width, ref->m_height);
+                                }
+                                return std::nullopt;
+                            });
                     },
                     m_settings.m_display_name);
     client::create_room_options_t options;
@@ -455,6 +477,71 @@ void app_t::install_ytdlp() {
             check_dependencies();
         });
     });
+}
+
+void app_t::update_asset_endpoint() {
+    const auto& room = *m_room;
+    const std::string key = room.in_room() ? std::format("{}|{}|{}|{}|{}", room.server_label(), room.room().m_room_id,
+                                                         room.member_id(), room.member_token(), room.is_local())
+                                           : std::string();
+    if (key == m_asset_endpoint_key) {
+        return;
+    }
+    m_asset_endpoint_key = key;
+    client::asset_service_t::endpoint_t endpoint;
+    if (room.in_room() && !room.is_local()) {
+        endpoint.m_http_base = client::asset_service_t::http_base_from_ws(room.server_label());
+        endpoint.m_proxy = m_settings.m_proxy_for_server ? proxy() : std::nullopt;
+        endpoint.m_room = room.room().m_room_id;
+        endpoint.m_member = room.member_id();
+        endpoint.m_token = room.member_token();
+    }
+    m_assets->set_endpoint(std::move(endpoint));
+}
+
+void app_t::upload_background_file(const std::filesystem::path& file) {
+    if (m_bg_upload.m_cancel) {
+        m_bg_upload.m_cancel->cancel();
+    }
+    m_bg_upload.m_busy = true;
+    m_bg_upload.m_error.clear();
+    m_bg_upload.m_origin = path_to_utf8(file.filename());
+    update_asset_endpoint();
+    m_bg_upload.m_cancel = m_assets->upload_file(file, [this](result_t<client::asset_ref_t> ref) {
+        m_bg_upload.m_busy = false;
+        if (ref) {
+            m_bg_upload.m_result = *ref;
+        } else {
+            m_bg_upload.m_error = ref.error().m_message;
+        }
+    });
+}
+
+void app_t::upload_background_url(const std::string& url) {
+    const std::string trimmed(str::trim(url));
+    if (!str::istarts_with(trimmed, "http://") && !str::istarts_with(trimmed, "https://")) {
+        m_bg_upload.m_error = "Нужна ссылка http(s)";
+        return;
+    }
+    if (m_bg_upload.m_cancel) {
+        m_bg_upload.m_cancel->cancel();
+    }
+    m_bg_upload.m_busy = true;
+    m_bg_upload.m_error.clear();
+    m_bg_upload.m_origin = str::truncate_utf8(trimmed, protocol::limits::k_max_origin);
+    update_asset_endpoint();
+    m_bg_upload.m_cancel = m_assets->upload_url(trimmed, [this](result_t<client::asset_ref_t> ref) {
+        m_bg_upload.m_busy = false;
+        if (ref) {
+            m_bg_upload.m_result = *ref;
+        } else {
+            m_bg_upload.m_error = ref.error().m_message;
+        }
+    });
+}
+
+void app_t::apply_background(const protocol::background_t& background) {
+    m_room->update_settings({{"background", protocol::to_json(background)}});
 }
 
 std::string app_t::mpv_version() const {

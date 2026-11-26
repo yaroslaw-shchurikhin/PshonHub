@@ -3,9 +3,8 @@
 #include "core/log.hpp"
 #include "core/strings.hpp"
 #include "net/http_client.hpp"
+#include "net/sha256.hpp"
 #include "tools/process.hpp"
-
-#include <openssl/evp.h>
 
 #include <array>
 #include <format>
@@ -41,19 +40,6 @@ bool is_executable_file(const fs::path& path) {
 #else
     return true;
 #endif
-}
-
-std::string sha256_hex(std::string_view data) {
-    std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
-    unsigned int size = 0;
-    EVP_Digest(data.data(), data.size(), digest.data(), &size, EVP_sha256(), nullptr);
-    static constexpr char k_digits[] = "0123456789abcdef";
-    std::string out;
-    for (unsigned i = 0; i < size; ++i) {
-        out.push_back(k_digits[digest[i] >> 4]);
-        out.push_back(k_digits[digest[i] & 0x0F]);
-    }
-    return out;
 }
 
 std::string first_line(std::string_view text) {
@@ -277,7 +263,7 @@ result_t<std::string> dependency_manager_t::install_ytdlp(net::http_client_t& ht
     if (binary->m_status != 200) {
         return make_error(errc_t::network, std::format("{}: HTTP {}", asset, binary->m_status));
     }
-    if (sha256_hex(binary->m_body) != expected) {
+    if (net::sha256_hex(binary->m_body) != expected) {
         return make_error(errc_t::permission_denied, "контрольная сумма yt-dlp не совпала — файл отклонён");
     }
 

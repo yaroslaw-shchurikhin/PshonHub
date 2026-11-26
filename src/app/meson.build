@@ -31,7 +31,6 @@ platform_dep = declare_dependency(link_with : platform_lib, dependencies : platf
 
 # --- ui: Dear ImGui + SDL3 + OpenGL, точка входа клиента ------------------------------
 imgui_dep = dependency('imgui', fallback : ['imgui', 'imgui_dep'])
-stb_inc = include_directories('../../third_party/stb')
 
 client_exe = executable('pshonhub',
   '../ui/main.cpp',
@@ -39,12 +38,13 @@ client_exe = executable('pshonhub',
   '../ui/gl.cpp',
   '../ui/video_target.cpp',
   '../ui/thumbnails.cpp',
-  '../ui/style.cpp',
+  '../ui/theme.cpp',
   '../ui/widgets.cpp',
   '../ui/main_view.cpp',
   '../ui/settings_view.cpp',
   '../ui/pip_view.cpp',
+  '../ui/backdrop.cpp',
   include_directories : [src_inc, stb_inc],
-  dependencies : [imgui_dep, sdl3_dep, platform_dep, client_core_dep, sources_dep, player_dep, config_dep, tools_dep],
+  dependencies : [imgui_dep, sdl3_dep, platform_dep, image_dep, client_core_dep, sources_dep, player_dep, config_dep, tools_dep],
   win_subsystem : 'windows',
   install : true)

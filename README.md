@@ -11,6 +11,9 @@ Discord Watch Together и Rave. Каждый участник сам получ�
   прямые ссылки и HLS/DASH, локальные файлы. Новые источники подключаются отдельными модулями.
 - **Встроенный SOCKS5-прокси** для доступа к YouTube и другим сервисам (например, `127.0.0.1:2080`).
 - **Картинка в картинке**: отдельное компактное окно поверх остальных, без перезапуска потока.
+- **Фон комнаты**: изображение из файла или по ссылке (PNG, JPEG, WebP) с затемнением, размытием,
+  режимом масштабирования и позицией — одинаковое у всех участников.
+- **Фирменный стиль**: чёрный фон, оранжевый акцент, логотип Pshon**Hub**; светлая тема в настройках.
 
 Синхронизация: оценка смещения часов по RTT (фильтр NTP), синхронный старт после загрузки у всех,
 плавная коррекция скоростью ±5% для мелких расхождений и перемотка с самообучающимся упреждением
@@ -47,13 +50,13 @@ TLS и прочие варианты — [docs/deployment.md](docs/deployment.md
 ## Сборка из исходников
 
 Требования: компилятор C++20 (Clang 17+, GCC 13+), Meson ≥ 1.3, Ninja, pkg-config,
-Boost ≥ 1.88 (для сервера достаточно 1.81), OpenSSL ≥ 3, nlohmann/json, SDL3 ≥ 3.2, libmpv ≥ 0.35.
+Boost ≥ 1.88 (для сервера достаточно 1.81), OpenSSL ≥ 3, nlohmann/json, SDL3 ≥ 3.2, libmpv ≥ 0.35, libwebp.
 Dear ImGui (v1.93.0) и doctest подтягиваются как подпроекты Meson.
 
 ### macOS
 
 ```bash
-brew install meson ninja mpv sdl3 boost nlohmann-json openssl yt-dlp deno
+brew install meson ninja mpv sdl3 boost nlohmann-json openssl webp yt-dlp deno
 ```
 
 ```bash
@@ -69,7 +72,7 @@ ninja -C build && meson test -C build
 ### Linux (Ubuntu 26.04 / Debian testing / Arch)
 
 ```bash
-sudo apt install g++ meson ninja-build pkg-config libboost-dev libboost-process-dev libboost-filesystem-dev libssl-dev nlohmann-json3-dev libsdl3-dev libmpv-dev libx11-dev libgl-dev
+sudo apt install g++ meson ninja-build pkg-config libboost-dev libboost-process-dev libboost-filesystem-dev libssl-dev nlohmann-json3-dev libsdl3-dev libmpv-dev libx11-dev libgl-dev libwebp-dev
 ```
 
 ```bash
@@ -79,7 +82,7 @@ meson setup build && ninja -C build && meson test -C build
 ### Windows (MSYS2 UCRT64)
 
 ```bash
-pacman -S mingw-w64-ucrt-x86_64-{gcc,meson,ninja,pkgconf,boost,openssl,nlohmann-json,sdl3,mpv}
+pacman -S mingw-w64-ucrt-x86_64-{gcc,meson,ninja,pkgconf,boost,openssl,nlohmann-json,sdl3,mpv,libwebp}
 ```
 
 ```bash
@@ -101,7 +104,8 @@ meson setup build-server -Dclient=false && ninja -C build-server
 | `pshonhub-probe` | диагностика без GUI: ссылка → потоки → воспроизведение (`--proxy 127.0.0.1:2080`) |
 
 Клиент поддерживает `--debug` (подробный журнал) и `--selftest <каталог>` — автоматический сценарий
-(комната, воспроизведение, переключение в PiP и обратно без перезагрузки потока) со снимками окон.
+(комната, воспроизведение, переключение в PiP и обратно без перезагрузки потока, установка фона комнаты)
+со снимками окон.
 
 ## Документация
 

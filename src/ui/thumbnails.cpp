@@ -2,11 +2,7 @@
 
 #include "ui/gl.hpp"
 
-#define STB_IMAGE_IMPLEMENTATION
-#define STBI_ONLY_JPEG
-#define STBI_ONLY_PNG
-#define STBI_NO_STDIO
-#include <stb_image.h>
+#include "image/image.hpp"
 
 namespace ph::ui {
 
@@ -87,12 +83,13 @@ void thumbnail_cache_t::start(const std::string& url) {
             int w = 0;
             int h = 0;
             if (r && r->m_status == 200 && !r->m_body.empty()) {
-                int channels = 0;
-                unsigned char* pixels = stbi_load_from_memory(reinterpret_cast<const stbi_uc*>(r->m_body.data()),
-                                                              static_cast<int>(r->m_body.size()), &w, &h, &channels, 4);
-                if (pixels) {
-                    rgba.assign(pixels, pixels + static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
-                    stbi_image_free(pixels);
+                image_limits_t limits;
+                limits.m_max_bytes = k_max_bytes;
+                limits.m_max_side = 4096;
+                if (auto decoded = image::decode(as_bytes(r->m_body), limits)) {
+                    w = decoded->m_width;
+                    h = decoded->m_height;
+                    rgba = std::move(decoded->m_pixels);
                 }
             }
             main->post([this, url, alive, rgba = std::move(rgba), w, h]() mutable {

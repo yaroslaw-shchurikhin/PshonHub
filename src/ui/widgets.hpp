@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ui/theme.hpp"
+
 #include <imgui.h>
 
 #include <optional>
@@ -18,7 +20,7 @@ enum class icon_t {
 void draw_icon(ImDrawList* dl, icon_t icon, ImVec2 min, float size, ImU32 col);
 
 struct icon_button_options_t {
-    float m_size = 32.0f;          // сторона кнопки (до масштабирования)
+    float m_size = tok::icon_lg;   // сторона кнопки до масштабирования
     const char* m_tooltip = nullptr;
     bool m_active = false;         // подсветка акцентом (включённый режим)
     bool m_filled = false;         // залитый акцентный круг (главная кнопка)
@@ -42,7 +44,6 @@ bool accent_button(const char* label, ImVec2 size = ImVec2(0, 0), bool enabled =
 void text_dim(std::string_view text);
 void text_ellipsis(std::string_view text, float max_width);
 void section_title(std::string_view text);
-void status_dot(ImU32 col, float radius = 4.0f);
-float scaled(float value);
+void status_dot(ImU32 col, float radius = tok::dot_sm);
 
 } // namespace ph::ui

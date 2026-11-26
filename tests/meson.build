@@ -1,6 +1,12 @@
 test_main = static_library('ph_test_main', 'test_main.cpp', dependencies : [doctest_dep])
 
+webp_test_dep = dependency('libwebp', required : false)
+test_args = webp_test_dep.found() ? ['-DPH_TEST_HAVE_WEBP'] : []
+test_inc = include_directories('../third_party/stb')
+
 server_tests = executable('server_tests',
+  'test_assets.cpp',
+  'test_stb_write.cpp',
   'test_strings.cpp',
   'test_timeline.cpp',
   'test_clock_sync.cpp',
@@ -8,7 +14,9 @@ server_tests = executable('server_tests',
   'test_codec.cpp',
   'test_room_service.cpp',
   link_with : test_main,
-  dependencies : [doctest_dep, room_dep, sync_dep])
+  cpp_args : test_args,
+  include_directories : test_inc,
+  dependencies : [doctest_dep, room_dep, sync_dep, server_net_dep, webp_test_dep])
 test('server_tests', server_tests)
 
 if get_option('client')

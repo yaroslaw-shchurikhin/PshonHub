@@ -153,7 +153,7 @@ void room_client_t::reset_room() {
 void room_client_t::on_open() {
     json_t hello = make_message(msg::k_hello);
     hello["protocol"] = k_protocol_version;
-    hello["client"] = "pshonhub/0.1";
+    hello["client"] = "pshonhub/0.2";
     hello["name"] = m_display_name;
     m_transport->send(serialize(hello));
 }

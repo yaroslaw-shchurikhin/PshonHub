@@ -93,6 +93,7 @@ struct service_t::impl_t {
     std::vector<session_id_t> m_closures;
     int64_t m_now_ms = 0;
     int64_t m_now_us = 0;
+    asset_lookup_t m_asset_lookup;
 
     impl_t(service_config_t config, crypto_t crypto) : m_config(config), m_crypto(std::move(crypto)) {}
 
@@ -952,6 +953,7 @@ struct service_t::impl_t {
             const auto policy = r.optional_string("buffering", 24);
             const auto auto_advance = r.optional_boolean("auto_advance");
             const json_t* default_perms = r.object("default_perms", false);
+            const json_t* background_json = r.object("background", false);
             if (!r.ok()) {
                 send_error(session.m_id, error_code::k_bad_message, r.error(), seq);
                 return;
@@ -990,6 +992,27 @@ struct service_t::impl_t {
                     return;
                 }
                 s.m_default_perms = *perms;
+            }
+            if (background_json) {
+                auto background = parse_background(*background_json);
+                if (!background) {
+                    send_error(session.m_id, error_code::k_bad_message, background.error().m_message, seq);
+                    return;
+                }
+                if (background->m_kind == background_kind_t::image) {
+                    const auto meta = m_asset_lookup ? m_asset_lookup(background->m_asset) : std::nullopt;
+                    if (!meta) {
+                        send_error(session.m_id, error_code::k_not_found, "background asset not found", seq);
+                        return;
+                    }
+                    // Размеры — из проверенного сервером файла, а не со слов клиента.
+                    background->m_width = meta->m_width;
+                    background->m_height = meta->m_height;
+                    background->m_origin = sanitize_name(background->m_origin, "", limits::k_max_origin);
+                } else {
+                    background = background_t{};
+                }
+                s.m_background = std::move(*background);
             }
             broadcast_settings(room);
             return;
@@ -1181,6 +1204,35 @@ std::vector<session_id_t> service_t::take_closures() {
     const auto [first, last] = std::ranges::unique(closures);
     closures.erase(first, last);
     return closures;
+}
+
+void service_t::set_asset_lookup(asset_lookup_t lookup) {
+    m_impl->m_asset_lookup = std::move(lookup);
+}
+
+auth_result_t service_t::authorize_owner(std::string_view room_id, std::string_view member_id,
+                                         std::string_view token) const {
+    const auto it = m_impl->m_rooms.find(std::string(room_id));
+    if (it == m_impl->m_rooms.end()) {
+        return auth_result_t::unknown_member;
+    }
+    const auto& members = it->second.m_members;
+    const auto member = std::ranges::find_if(members, [&](const auto& m) { return m.m_info.m_id == member_id; });
+    if (member == members.end() || !m_impl->m_crypto.m_constant_time_equal(member->m_token, token)) {
+        return auth_result_t::unknown_member;
+    }
+    return member->m_info.m_role == role_t::owner ? auth_result_t::ok : auth_result_t::forbidden;
+}
+
+std::set<std::string> service_t::referenced_assets() const {
+    std::set<std::string> out;
+    for (const auto& [id, room] : m_impl->m_rooms) {
+        const auto& b = room.m_settings.m_background;
+        if (b.m_kind != background_kind_t::none && !b.m_asset.empty()) {
+            out.insert(b.m_asset);
+        }
+    }
+    return out;
 }
 
 size_t service_t::room_count() const {

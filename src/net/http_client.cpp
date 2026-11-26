@@ -14,6 +14,7 @@
 #include <boost/beast/http.hpp>
 #include <boost/beast/ssl.hpp>
 
+#include <algorithm>
 #include <future>
 
 namespace ph::net {
@@ -29,13 +30,20 @@ constexpr auto use_nothrow = asio::as_tuple(asio::use_awaitable);
 template <typename stream_t>
 asio::awaitable<result_t<http::response<http::string_body>>> exchange(stream_t& stream, const str::url_t& url,
                                                                       const http_request_t& request) {
-    http::request<http::empty_body> req{http::verb::get, url.m_target, 11};
+    http::request<http::string_body> req{request.m_method == "POST" ? http::verb::post : http::verb::get,
+                                         url.m_target, 11};
     req.set(http::field::host, url.m_host);
-    req.set(http::field::user_agent, "PshonHub/0.1");
+    req.set(http::field::user_agent, "PshonHub/0.2");
     req.set(http::field::accept_encoding, "identity");
     req.set(http::field::connection, "close");
     for (const auto& [name, value] : request.m_headers) {
         req.set(name, value);
+    }
+    if (request.m_method == "POST") {
+        req.body() = request.m_body;
+        req.set(http::field::content_type,
+                request.m_content_type.empty() ? std::string("application/octet-stream") : request.m_content_type);
+        req.prepare_payload();
     }
     beast::get_lowest_layer(stream).expires_after(request.m_timeout);
     if (auto [ec, n] = co_await http::async_write(stream, req, use_nothrow); ec) {
@@ -82,7 +90,12 @@ asio::awaitable<result_t<http_response_t>> http_client_t::get(http_request_t req
         if (!url || (url->m_scheme != "http" && url->m_scheme != "https")) {
             co_return make_error(errc_t::invalid_argument, std::format("unsupported url: {}", current));
         }
-        auto socket = co_await tcp_connect(url->m_host, url->effective_port(), request.m_proxy, request.m_timeout);
+        if (!request.m_allowed_ports.empty() &&
+            std::ranges::find(request.m_allowed_ports, url->effective_port()) == request.m_allowed_ports.end()) {
+            co_return make_error(errc_t::permission_denied, std::format("порт {} запрещён", url->effective_port()));
+        }
+        auto socket = co_await tcp_connect(url->m_host, url->effective_port(), request.m_proxy, request.m_timeout,
+                                           request.m_address_filter);
         if (!socket) {
             co_return socket.error();
         }
@@ -108,7 +121,7 @@ asio::awaitable<result_t<http_response_t>> http_client_t::get(http_request_t req
             co_return response.error();
         }
         const unsigned status = response->result_int();
-        if (status >= 300 && status < 400 && status != 304) {
+        if (status >= 300 && status < 400 && status != 304 && request.m_method == "GET") {
             const auto location = (*response)[http::field::location];
             if (location.empty()) {
                 co_return make_error(errc_t::network, "http: redirect without location");

@@ -28,6 +28,12 @@ playback_controller_t::playback_controller_t(room_client_t& room, player::player
                                              controller_hooks_t hooks)
     : m_room(room), m_player(player), m_media(media), m_hooks(std::move(hooks)) {}
 
+playback_controller_t::~playback_controller_t() {
+    if (m_resolve_cancel) {
+        m_resolve_cancel->cancel(); // прерывает запущенный yt-dlp
+    }
+}
+
 bool playback_controller_t::is_live() const {
     if (m_request) {
         return m_request->m_is_live;

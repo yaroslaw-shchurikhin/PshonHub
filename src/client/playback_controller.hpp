@@ -46,6 +46,7 @@ class playback_controller_t {
 public:
     playback_controller_t(room_client_t& room, player::player_t& player, media_service_t& media,
                           controller_hooks_t hooks);
+    ~playback_controller_t();
 
     void update(int64_t now_us);
     // Через сколько мс контроллеру нужно снова получить update (запланированный старт и т.п.).

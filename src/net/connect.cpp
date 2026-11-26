@@ -165,7 +165,7 @@ asio::awaitable<status_t> socks5_handshake(tcp::socket& socket, const socks_prox
 
 asio::awaitable<result_t<tcp::socket>> tcp_connect(std::string_view host, uint16_t port,
                                                    const std::optional<socks_proxy_t>& proxy,
-                                                   std::chrono::milliseconds timeout) {
+                                                   std::chrono::milliseconds timeout, const address_filter_t& filter) {
     auto executor = co_await asio::this_coro::executor;
     tcp::socket socket(executor);
     watchdog_t watchdog(socket, timeout);
@@ -178,7 +178,16 @@ asio::awaitable<result_t<tcp::socket>> tcp_connect(std::string_view host, uint16
     if (resolve_ec) {
         co_return make_error(errc_t::network, std::format("resolve {}: {}", connect_host, resolve_ec.message()));
     }
-    auto [connect_ec, endpoint] = co_await asio::async_connect(socket, endpoints, use_nothrow);
+    std::vector<tcp::endpoint> allowed;
+    for (const auto& entry : endpoints) {
+        if (proxy || !filter || filter(entry.endpoint().address())) {
+            allowed.push_back(entry.endpoint());
+        }
+    }
+    if (allowed.empty()) {
+        co_return make_error(errc_t::permission_denied, std::format("адрес {} запрещён политикой", connect_host));
+    }
+    auto [connect_ec, endpoint] = co_await asio::async_connect(socket, allowed, use_nothrow);
     if (connect_ec) {
         if (watchdog.expired()) {
             co_return make_error(errc_t::timeout, std::format("connect {}: timed out", connect_host));
