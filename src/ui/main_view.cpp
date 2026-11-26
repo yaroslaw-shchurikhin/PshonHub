@@ -476,7 +476,9 @@ void draw_controls(app_t& app, main_ui_state_t& state, window_requests_t& reques
 
     // Правый блок
     const float right_w = scaled(tok::icon_control) * 6 + ImGui::GetStyle().ItemSpacing.x * 6 + scaled(tok::field_xs);
-    ImGui::SameLine(ImGui::GetWindowWidth() - right_w - ImGui::GetStyle().WindowPadding.x);
+    // Правый блок прижат к краю, но не наезжает на время при узком окне.
+    const float after_time = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x + scaled(tok::space_xl);
+    ImGui::SameLine(std::max(after_time, ImGui::GetWindowWidth() - right_w - ImGui::GetStyle().WindowPadding.x));
     auto& settings = app.settings();
     if (icon_button("##mute", settings.m_muted || settings.m_volume <= 0 ? icon_t::mute : icon_t::volume,
                     opts("Звук (M)"))) {
