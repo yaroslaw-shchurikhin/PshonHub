@@ -516,3 +516,30 @@ TEST_CASE("asset upload authorization requires owner token") {
           auth_result_t::unknown_member);
     CHECK(h.m_service.authorize_owner("nope", "m1", "x") == auth_result_t::unknown_member);
 }
+
+TEST_CASE("persistent rooms survive being empty and keep their id") {
+    service_config_t config;
+    config.m_empty_room_ttl_ms = 1000;
+    config.m_resume_grace_ms = 500;
+    config.m_persistent_rooms = {{"laundry", "Прачечная"}};
+    harness_t h(config);
+    CHECK(h.m_service.room_count() == 1);
+    h.connect(1);
+    h.join(1, "laundry");
+    const json_t joined = *h.last(1, "joined");
+    CHECK(joined["snapshot"]["settings"]["name"] == "Прачечная");
+    CHECK((*h.last(1, "members"))["members"][0]["role"] == "owner"); // первый вошедший — владелец
+    h.m_service.disconnect(1, h.m_now_us);
+    h.advance_ms(600);
+    h.advance_ms(5000);
+    CHECK(h.m_service.room_count() == 1);
+    h.connect(2);
+    h.join(2, "laundry");
+    CHECK((*h.last(2, "members"))["members"][0]["role"] == "owner");
+
+    CHECK(parse_persistent_room("abc123:Кино")->m_name == "Кино");
+    CHECK(parse_persistent_room("ABC:Кино")->m_id == "abc");
+    CHECK_FALSE(parse_persistent_room("bad id:x"));
+    CHECK_FALSE(parse_persistent_room("abc:"));
+    CHECK_FALSE(parse_persistent_room(":x"));
+}

@@ -18,7 +18,16 @@ namespace ph::room {
 
 using session_id_t = uint64_t;
 
+// Постоянная комната: создаётся при старте сервера, не удаляется, когда пустеет, и сохраняет
+// идентификатор (а значит, и ссылку-приглашение) между перезапусками. Владельцем становится
+// первый вошедший участник.
+struct persistent_room_t {
+    std::string m_id;   // [a-z0-9]{1,64}
+    std::string m_name;
+};
+
 struct service_config_t {
+    std::vector<persistent_room_t> m_persistent_rooms;
     size_t m_max_rooms = 1000;
     size_t m_max_sessions = 5000;
     size_t m_max_members_per_room = 50;
@@ -46,6 +55,9 @@ struct crypto_t {
 };
 
 crypto_t make_openssl_crypto();
+
+// Разбор "<id>:<название>" для --room; nullopt — некорректная запись.
+std::optional<persistent_room_t> parse_persistent_room(std::string_view text);
 
 // Метаданные загруженного на сервер ресурса (изображения фона).
 struct asset_meta_t {

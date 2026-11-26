@@ -58,6 +58,7 @@ struct room_t {
     int64_t m_empty_since_ms = 0;
     uint64_t m_next_item = 1;
     uint64_t m_next_member = 1;
+    bool m_persistent = false; // не истекает, когда пустеет
 };
 
 std::string sanitize_name(std::string_view raw, std::string_view fallback, size_t max_bytes) {
@@ -1123,7 +1124,8 @@ struct service_t::impl_t {
                 remove_member(room, id, "grace expired");
             }
             check_hold(room);
-            if (room.m_empty_since_ms != 0 && m_now_ms - room.m_empty_since_ms > m_config.m_empty_room_ttl_ms) {
+            if (!room.m_persistent && room.m_empty_since_ms != 0 &&
+                m_now_ms - room.m_empty_since_ms > m_config.m_empty_room_ttl_ms) {
                 log::info(k_log, "room {} expired", room.m_id);
                 it = m_rooms.erase(it);
             } else {
@@ -1145,7 +1147,32 @@ struct service_t::impl_t {
 };
 
 service_t::service_t(service_config_t config, crypto_t crypto)
-    : m_impl(std::make_unique<impl_t>(config, std::move(crypto))) {}
+    : m_impl(std::make_unique<impl_t>(config, std::move(crypto))) {
+    for (const auto& persistent : config.m_persistent_rooms) {
+        room_t room;
+        room.m_id = persistent.m_id;
+        room.m_settings.m_name = sanitize_name(persistent.m_name, persistent.m_id, limits::k_max_room_name);
+        room.m_persistent = true;
+        m_impl->m_rooms.emplace(room.m_id, std::move(room));
+        log::info(k_log, "persistent room {} ({})", persistent.m_id, persistent.m_name);
+    }
+}
+
+std::optional<persistent_room_t> parse_persistent_room(std::string_view text) {
+    const size_t colon = text.find(':');
+    if (colon == std::string_view::npos || colon == 0 || colon > limits::k_max_id) {
+        return std::nullopt;
+    }
+    const std::string id = str::to_lower(text.substr(0, colon));
+    if (!std::ranges::all_of(id, [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'); })) {
+        return std::nullopt;
+    }
+    const std::string name(str::trim(text.substr(colon + 1)));
+    if (name.empty() || !str::is_valid_utf8(name)) {
+        return std::nullopt;
+    }
+    return persistent_room_t{id, name};
+}
 
 service_t::~service_t() = default;
 
