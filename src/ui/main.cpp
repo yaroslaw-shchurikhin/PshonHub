@@ -305,7 +305,7 @@ bool application_t::init() {
         *file << "[" << log::level_name(r.m_level) << "] " << r.m_channel << ": " << r.m_text << "\n";
         file->flush();
     });
-    log::info(k_log, "PshonHub 0.2.0 on {}, data: {}", platform::platform_name(), path_to_utf8(m_data));
+    log::info(k_log, "PshonHub {} on {}, data: {}", PH_APP_VERSION, platform::platform_name(), path_to_utf8(m_data));
 
     ui::app_t::paths_t paths{m_data, m_resources, m_data / "settings.json"};
     m_app = std::make_unique<ui::app_t>(paths, wakeup);

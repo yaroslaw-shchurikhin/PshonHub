@@ -1,5 +1,5 @@
 project('pshonhub', ['cpp'],
-  version : '0.2.0',
+  version : '0.3.0',
   license : 'see LICENSES.md',
   meson_version : '>=1.3.0',
   default_options : [
@@ -27,6 +27,9 @@ add_project_arguments(cpp.get_supported_arguments([
   '-Wno-nested-anon-types',
   '-Wno-gnu-anonymous-struct',
 ]), language : 'cpp')
+
+# Версия приложения для журналов и «О программе» — из project(), чтобы не расходилась с пакетами.
+add_project_arguments('-DPH_APP_VERSION="' + meson.project_version() + '"', language : 'cpp')
 
 if host_system == 'windows'
   add_project_arguments('-D_WIN32_WINNT=0x0A00', '-DNOMINMAX', '-DWIN32_LEAN_AND_MEAN', language : 'cpp')
