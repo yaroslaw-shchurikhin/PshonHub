@@ -34,9 +34,10 @@ iconutil -c icns "$iconset" -o "$app/Contents/Resources/PshonHub.icns"
 dylibbundler -od -b -x "$app/Contents/MacOS/PshonHub" -x "$app/Contents/MacOS/pshonhub-probe" \
   -d "$app/Contents/Frameworks" -p @executable_path/../Frameworks/ >/dev/null
 
-# dylibbundler может добавить один и тот же LC_RPATH несколько раз, а dyld в macOS 15+
-# отказывается загружать такие файлы. Оставляем по одному экземпляру каждого пути.
-for exe in "$app/Contents/MacOS/"*; do
+# dylibbundler может добавить один и тот же LC_RPATH несколько раз (в исполняемые файлы
+# и в библиотеки, например libmpv), а dyld в macOS 15+ отказывается загружать такие файлы.
+# Оставляем по одному экземпляру каждого пути во всех Mach-O бандла.
+for exe in "$app/Contents/MacOS/"* "$app/Contents/Frameworks/"*; do
   otool -l "$exe" | awk '/cmd LC_RPATH/{r=1} r&&/ path /{print $2; r=0}' | sort | uniq -d | while read -r dup; do
     while [ "$(otool -l "$exe" | awk -v p="$dup" '/cmd LC_RPATH/{r=1} r&&/ path /{if ($2==p) n++; r=0} END{print n+0}')" -gt 1 ]; do
       install_name_tool -delete_rpath "$dup" "$exe"
