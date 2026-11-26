@@ -230,6 +230,7 @@ private:
         double m_position = 0;
         bool m_failed = false;
         std::vector<std::string> m_report;
+        std::string m_saved_auth_browser;
     };
     std::optional<selftest_t> m_selftest;
     std::string m_screenshot_main;
@@ -918,6 +919,9 @@ void application_t::selftest_step(int64_t now_ms) {
     case 15:
         if (elapsed > 300) {
             m_main_state.m_settings_tab = ui::settings_tab_t::playback;
+            // Показать подсказки входа из браузера; значение возвращается на шаге 17 до сохранения.
+            t.m_saved_auth_browser = m_app->settings().m_youtube_auth_browser;
+            m_app->settings().m_youtube_auth_browser = "chrome";
             next();
         }
         break;
@@ -928,6 +932,7 @@ void application_t::selftest_step(int64_t now_ms) {
         }
         break;
     case 17:
+        m_app->settings().m_youtube_auth_browser = t.m_saved_auth_browser;
         if (elapsed > 300) {
             t.m_step = 100;
         }

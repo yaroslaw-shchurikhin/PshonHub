@@ -1,10 +1,13 @@
 #include "tools/ytdlp.hpp"
 
 #include "core/log.hpp"
+#include "core/paths.hpp"
 #include "core/strings.hpp"
 #include "tools/process.hpp"
 
+#include <filesystem>
 #include <format>
+#include <system_error>
 
 namespace ph::tools {
 
@@ -30,6 +33,31 @@ std::string last_error_line(std::string_view text) {
     return str::truncate_utf8(str::trim(found), 400);
 }
 
+// Каталог из сообщения yt-dlp «could not find <браузер> cookies database in "<путь>"».
+std::string quoted_path_after(std::string_view text, std::string_view marker) {
+    const size_t at = text.find(marker);
+    if (at == std::string_view::npos) {
+        return {};
+    }
+    const size_t open = text.find_first_of("\"'", at + marker.size());
+    if (open == std::string_view::npos) {
+        return {};
+    }
+    const size_t close = text.find(text[open], open + 1);
+    return close == std::string_view::npos ? std::string() : std::string(text.substr(open + 1, close - open - 1));
+}
+
+// Каталог браузера есть, но система не даёт его прочитать (на macOS — защита данных приложений):
+// yt-dlp в этом случае видит пустоту и сообщает, что базы cookies нет.
+bool access_denied(const std::string& dir) {
+    if (dir.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    std::filesystem::directory_iterator it(utf8_to_path(dir), ec);
+    return ec == std::errc::operation_not_permitted || ec == std::errc::permission_denied;
+}
+
 } // namespace
 
 std::string explain_ytdlp_error(std::string_view text) {
@@ -37,11 +65,17 @@ std::string explain_ytdlp_error(std::string_view text) {
     const auto has = [&](std::string_view needle) { return lower.find(needle) != std::string::npos; };
     const std::string detail = last_error_line(text);
     // Вход из браузера: нет доступа к cookies или браузер не использовался.
+    constexpr std::string_view k_full_disk_access =
+        "Система не даёт прочитать данные браузера. На macOS выдайте PshonHub «Полный доступ к диску» "
+        "(Системные настройки → Конфиденциальность и безопасность → Полный доступ к диску) и перезапустите "
+        "приложение; после обновления PshonHub переключатель нужно выключить и включить снова.";
     if (has("cookies") && has("operation not permitted")) {
-        return "Нет доступа к входу Safari: выдайте PshonHub «Полный доступ к диску» (Системные настройки → "
-               "Конфиденциальность и безопасность → Полный доступ к диску) или выберите другой браузер в настройках.";
+        return std::string(k_full_disk_access);
     }
     if (has("could not find") && has("cookies database")) {
+        if (access_denied(quoted_path_after(text, "cookies database in "))) {
+            return std::string(k_full_disk_access);
+        }
         return "Не найден профиль выбранного браузера — войдите в YouTube в этом браузере или выберите другой "
                "(Настройки → Воспроизведение → Вход YouTube).";
     }

@@ -47,4 +47,10 @@ std::unique_ptr<global_hotkeys_t> make_global_hotkeys();
 
 const char* hotkey_label(hotkey_t key);
 
+// Вход из браузера (cookies читает yt-dlp): нужно ли системное разрешение на чтение данных других
+// приложений. Пустая строка — ограничений нет. open_browser_data_access_settings открывает нужный
+// раздел системных настроек (false — на этой платформе такого раздела нет).
+const char* browser_data_access_hint();
+bool open_browser_data_access_settings();
+
 } // namespace ph::platform

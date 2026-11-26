@@ -2,6 +2,7 @@
 
 #include "core/log.hpp"
 
+#include <SDL3/SDL_misc.h>
 #include <SDL3/SDL_properties.h>
 #include <SDL3/SDL_video.h>
 
@@ -106,6 +107,17 @@ private:
 
 std::unique_ptr<global_hotkeys_t> make_global_hotkeys() {
     return std::make_unique<mac_hotkeys_t>();
+}
+
+const char* browser_data_access_hint() {
+    return "macOS защищает данные браузеров: выдайте PshonHub «Полный доступ к диску» (Системные настройки → "
+           "Конфиденциальность и безопасность → Полный доступ к диску) и перезапустите приложение. Сборка не "
+           "подписана Developer ID, поэтому после обновления PshonHub разрешение придётся выдать заново "
+           "(выключить и снова включить переключатель).";
+}
+
+bool open_browser_data_access_settings() {
+    return SDL_OpenURL("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles");
 }
 
 } // namespace ph::platform

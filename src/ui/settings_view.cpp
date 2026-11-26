@@ -137,14 +137,17 @@ void tab_playback(app_t& app, main_ui_state_t& state) {
         }
         ImGui::EndCombo();
     }
-    if (s.m_youtube_auth_browser == "safari") {
+    if (!s.m_youtube_auth_browser.empty()) {
         ImGui::PushTextWrapPos(0);
-        text_dim("Safari: macOS потребует выдать PshonHub «Полный доступ к диску» (Системные настройки → "
-                 "Конфиденциальность и безопасность).");
-        ImGui::PopTextWrapPos();
-    } else if (!s.m_youtube_auth_browser.empty()) {
-        ImGui::PushTextWrapPos(0);
-        text_dim("Браузер на основе Chromium может запросить доступ к связке ключей — разрешите его.");
+        if (const std::string hint = platform::browser_data_access_hint(); !hint.empty()) {
+            text_dim(hint);
+            if (ImGui::Button("Открыть «Полный доступ к диску»")) {
+                platform::open_browser_data_access_settings();
+            }
+        }
+        if (s.m_youtube_auth_browser != "safari" && s.m_youtube_auth_browser != "firefox") {
+            text_dim("Браузер на основе Chromium может запросить доступ к связке ключей — разрешите его.");
+        }
         ImGui::PopTextWrapPos();
     }
     ImGui::Dummy(ImVec2(0, scaled(tok::space_sm)));

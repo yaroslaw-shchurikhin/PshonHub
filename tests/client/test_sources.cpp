@@ -272,3 +272,24 @@ TEST_CASE("link normalization keeps paths and ids intact") {
     CHECK(normalize_link("просто текст") == "просто текст");
     CHECK(normalize_link("192.168.1.10/video") == "192.168.1.10/video");
 }
+
+#if !defined(_WIN32)
+TEST_CASE("unreadable browser profile folder is explained as a missing system permission") {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "pshonhub_locked_browser";
+    fs::create_directories(dir);
+    fs::permissions(dir, fs::perms::none);
+    std::error_code ec;
+    fs::directory_iterator probe(dir, ec);
+    const bool really_locked = static_cast<bool>(ec); // под root права не мешают — тогда проверять нечего
+    const std::string message = tools::explain_ytdlp_error(
+        "ERROR: could not find chrome cookies database in \"" + dir.string() + "\"");
+    if (really_locked) {
+        CHECK(message.find("Полный доступ к диску") != std::string::npos);
+    }
+    fs::permissions(dir, fs::perms::owner_all);
+    fs::remove_all(dir);
+    CHECK(tools::explain_ytdlp_error("ERROR: could not find firefox cookies database in '/nonexistent/Profiles'")
+              .find("профиль") != std::string::npos);
+}
+#endif

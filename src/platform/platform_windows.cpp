@@ -82,4 +82,12 @@ std::unique_ptr<global_hotkeys_t> make_global_hotkeys() {
     return std::make_unique<win_hotkeys_t>();
 }
 
+const char* browser_data_access_hint() {
+    return "";
+}
+
+bool open_browser_data_access_settings() {
+    return false;
+}
+
 } // namespace ph::platform
