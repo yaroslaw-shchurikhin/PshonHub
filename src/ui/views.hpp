@@ -74,6 +74,9 @@ struct main_ui_state_t {
 
     // Черновик фона комнаты: показывается как предпросмотр, пока открыт диалог настроек комнаты.
     std::optional<protocol::background_t> m_bg_draft;
+    std::array<char, 128> m_owner_key{};
+    std::array<char, 128> m_claim_key{};
+    bool m_claim_open = false;
     std::array<char, 2048> m_bg_url{};
 };
 

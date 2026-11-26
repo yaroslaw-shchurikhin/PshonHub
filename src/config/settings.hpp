@@ -43,6 +43,7 @@ struct settings_t {
     std::string m_hwdec = "auto-safe";
     std::string m_subtitle_language;
     std::vector<std::string> m_library_folders;
+    std::string m_youtube_auth_browser; // "", "safari", "chrome", "firefox", ... — вход YouTube из браузера
 
     // Сеть
     bool m_proxy_enabled = false;

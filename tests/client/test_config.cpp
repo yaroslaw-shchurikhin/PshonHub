@@ -72,3 +72,11 @@ TEST_CASE("join targets and invite links") {
     CHECK(t->m_server == "ws://host:8787/ws");
     CHECK_FALSE(client::parse_join_target("bad room!"));
 }
+
+TEST_CASE("youtube sign-in browser setting accepts only known browsers") {
+    CHECK(config::deserialize(R"({"youtube_auth_browser":"safari"})").m_youtube_auth_browser == "safari");
+    CHECK(config::deserialize(R"({"youtube_auth_browser":"firefox:profile; rm -rf"})").m_youtube_auth_browser.empty());
+    config::settings_t s;
+    s.m_youtube_auth_browser = "chrome";
+    CHECK(config::deserialize(config::serialize(s)).m_youtube_auth_browser == "chrome");
+}

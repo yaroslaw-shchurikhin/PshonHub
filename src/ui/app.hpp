@@ -167,6 +167,8 @@ private:
     std::unique_ptr<backdrop_t> m_backdrop;
     background_upload_t m_bg_upload;
     std::string m_asset_endpoint_key;
+    bool m_was_owner = false;
+    bool m_room_seen = false;
 
     struct pending_join_t {
         std::string m_room;

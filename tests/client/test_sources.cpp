@@ -6,6 +6,10 @@
 
 #include <doctest/doctest.h>
 
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+
 using namespace ph;
 using namespace ph::sources;
 using nlohmann::json;
@@ -177,3 +181,50 @@ TEST_CASE("edl url for separate streams") {
     request.m_streams.resize(1);
     CHECK(player::mpv_player_t::build_url(request) == "https://v/1");
 }
+
+TEST_CASE("yt-dlp errors are explained, including browser sign-in problems") {
+    using tools::explain_ytdlp_error;
+    CHECK(explain_ytdlp_error("ERROR: [youtube] x: Sign in to confirm your age. This video may be inappropriate")
+              .find("18+") != std::string::npos);
+    CHECK(explain_ytdlp_error("ERROR: [Errno 1] Operation not permitted: '/Users/u/Library/Containers/com.apple.Safari/"
+                              "Data/Library/Cookies/Cookies.binarycookies'")
+              .find("Полный доступ к диску") != std::string::npos);
+    CHECK(explain_ytdlp_error("ERROR: could not find chrome cookies database in \"/Users/u/Library\"")
+              .find("профиль") != std::string::npos);
+    CHECK(explain_ytdlp_error("ERROR: [youtube] x: Sign in to confirm you're not a bot").find("бот") != std::string::npos);
+}
+
+#if !defined(_WIN32)
+TEST_CASE("browser sign-in is passed to yt-dlp only when enabled") {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "pshonhub_fake_ytdlp";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const fs::path script = dir / "yt-dlp";
+    const fs::path args_file = dir / "args.txt";
+    {
+        std::ofstream out(script);
+        out << "#!/bin/sh\nprintf '%s\\n' \"$@\" > '" << args_file.string() << "'\n"
+            << "echo '{\"id\":\"dQw4w9WgXcQ\",\"title\":\"T\",\"duration\":1}'\n";
+    }
+    fs::permissions(script, fs::perms::owner_all);
+    auto tool = std::make_shared<tools::ytdlp_t>([&] {
+        tools::ytdlp_config_t config;
+        config.m_executable = script;
+        return config;
+    });
+    youtube_source_t source(tool);
+    const auto read_args = [&] {
+        std::ifstream in(args_file);
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+    media::source_context_t ctx;
+    REQUIRE(source.resolve_input("https://youtu.be/dQw4w9WgXcQ", ctx));
+    CHECK(read_args().find("--cookies-from-browser") == std::string::npos);
+    ctx.m_auth_browser = "firefox";
+    REQUIRE(source.resolve_input("https://youtu.be/dQw4w9WgXcQ", ctx)); // отдельный кэш для входа
+    CHECK(read_args().find("--cookies-from-browser\nfirefox\n") != std::string::npos);
+    CHECK(source.info().m_caps.has(media::capability_t::auth));
+    fs::remove_all(dir);
+}
+#endif

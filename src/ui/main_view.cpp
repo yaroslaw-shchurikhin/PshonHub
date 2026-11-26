@@ -826,6 +826,39 @@ void draw_members_tab(app_t& app, main_ui_state_t& state) {
         }
     }
     const auto& settings = room.room().m_settings;
+    if (!owner && settings.m_has_owner_key) {
+        if (ImGui::Button("Стать владельцем…", ImVec2(-1, 0))) {
+            state.m_claim_open = true;
+            state.m_claim_key[0] = '\0';
+        }
+    }
+    if (state.m_claim_open) {
+        ImGui::OpenPopup("Стать владельцем");
+        state.m_claim_open = false;
+    }
+    ImGui::SetNextWindowSize(ImVec2(scaled(tok::field_2xl) + scaled(tok::space_6xl), 0));
+    if (ImGui::BeginPopupModal("Стать владельцем", nullptr, ImGuiWindowFlags_NoResize)) {
+        ImGui::PushTextWrapPos(0);
+        text_dim("Введите ключ владельца, который задал владелец комнаты.");
+        ImGui::PopTextWrapPos();
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::IsWindowAppearing()) {
+            ImGui::SetKeyboardFocusHere();
+        }
+        const bool enter = ImGui::InputText("##claim_key", state.m_claim_key.data(), state.m_claim_key.size(),
+                                            ImGuiInputTextFlags_Password | ImGuiInputTextFlags_EnterReturnsTrue);
+        if (accent_button("Подтвердить", ImVec2(scaled(tok::button_md), 0), state.m_claim_key[0] != '\0') ||
+            (enter && state.m_claim_key[0] != '\0')) {
+            room.claim_owner(state.m_claim_key.data());
+            state.m_claim_key[0] = '\0';
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Отмена", ImVec2(scaled(tok::button_md), 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
     text_dim(std::format("{} · {} · {}", settings.m_visibility == visibility_t::public_room ? "публичная" : "приватная",
                          settings.m_buffering_policy == buffering_policy_t::pause_all ? "ждать отстающих" : "не ждать",
                          settings.m_default_perms.m_control ? "управляют все" : "управляет владелец"));
@@ -1056,6 +1089,30 @@ void draw_room_settings(app_t& app, main_ui_state_t& state, window_requests_t& r
         if (ImGui::Button("Сохранить название и пароль")) {
             room.update_settings({{"name", std::string(state.m_room_settings_name.data())},
                                   {"password", std::string(state.m_room_settings_password.data())}});
+        }
+    }
+    ImGui::SeparatorText("Ключ владельца");
+    ImGui::PushTextWrapPos(0);
+    text_dim(s.m_has_owner_key ? "Ключ задан. Введя его на любом компьютере (участники → «Стать владельцем»), вы "
+                                 "снова станете владельцем. Новый ключ заменит прежний."
+                               : "Позволяет стать владельцем этой комнаты с любого компьютера. На сервере хранится "
+                                 "только хеш ключа.");
+    ImGui::PopTextWrapPos();
+    ImGui::SetNextItemWidth(scaled(tok::field_xl));
+    ImGui::InputTextWithHint("##owner_key", "новый ключ", state.m_owner_key.data(), state.m_owner_key.size(),
+                             ImGuiInputTextFlags_Password);
+    ImGui::SameLine();
+    ImGui::BeginDisabled(state.m_owner_key[0] == '\0');
+    if (ImGui::Button("Сохранить ключ")) {
+        room.update_settings({{"owner_key", std::string(state.m_owner_key.data())}});
+        state.m_owner_key[0] = '\0';
+        app.notify("Ключ владельца сохранён", toast_level_t::success);
+    }
+    ImGui::EndDisabled();
+    if (s.m_has_owner_key) {
+        ImGui::SameLine();
+        if (ImGui::Button("Убрать ключ")) {
+            room.update_settings({{"owner_key", std::string()}});
         }
     }
     draw_background_section(app, state, requests);

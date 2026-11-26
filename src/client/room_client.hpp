@@ -86,6 +86,8 @@ public:
     void set_permissions(const std::string& member_id, const protocol::permissions_t& perms);
     void transfer_owner(const std::string& member_id);
     void kick(const std::string& member_id);
+    // Стать владельцем по ключу владельца комнаты (например, с другого компьютера).
+    void claim_owner(const std::string& key);
 
     connection_state_t state() const { return m_state; }
     bool in_room() const { return m_in_room; }

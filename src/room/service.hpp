@@ -24,7 +24,11 @@ using session_id_t = uint64_t;
 struct persistent_room_t {
     std::string m_id;   // [a-z0-9]{1,64}
     std::string m_name;
+    std::string m_owner_key_hash; // сохранённый хеш ключа владельца (пусто — не задан)
 };
+
+// Вызывается при смене ключа владельца постоянной комнаты, чтобы транспорт сохранил хеш на диск.
+using owner_key_listener_t = std::function<void(const std::string& room_id, const std::string& key_hash)>;
 
 struct service_config_t {
     std::vector<persistent_room_t> m_persistent_rooms;
@@ -94,6 +98,7 @@ public:
 
     // Хранилище ресурсов внедряется: на сервере — файлы на диске, в локальном режиме — кэш клиента.
     void set_asset_lookup(asset_lookup_t lookup);
+    void set_owner_key_listener(owner_key_listener_t listener);
     // Может ли участник управлять ресурсами комнаты (загружать фон) — только владелец.
     auth_result_t authorize_owner(std::string_view room, std::string_view member_id, std::string_view token) const;
     // Ресурсы, на которые ссылаются существующие комнаты (для удаления неиспользуемых файлов).

@@ -46,14 +46,27 @@
 | `queue_play` | `item` | включить элемент; права `queue` и `control` |
 | `queue_next` | `from` | следующий элемент, если текущий всё ещё `from` |
 | `queue_clear` | — | очистка |
-| `update_settings` | любые из: `name`, `visibility`, `password`, `buffering`, `auto_advance`, `default_perms`, `background` | только владелец |
+| `update_settings` | любые из: `name`, `visibility`, `password`, `owner_key`, `buffering`, `auto_advance`, `default_perms`, `background` | только владелец |
 | `set_permissions` | `member`, `perms`: {`control`, `queue`} | только владелец |
 | `transfer_owner` | `member` | только владелец |
 | `kick` | `member` | только владелец |
+| `claim_owner` | `key` (≤128) | стать владельцем по ключу владельца; любой участник |
 
 Команды воспроизведения содержат `item` — id элемента, к которому они относятся. Если текущий элемент
 уже другой, команда отклоняется с кодом `stale`. `queue_next` с полем `from` гарантирует, что два
 одновременных «следующий» пропустят ровно один элемент.
+
+### Ключ владельца
+
+Владелец задаёт `owner_key` в `update_settings` (пустая строка — убрать ключ). Сервер хранит только хеш
+PBKDF2-SHA256 и сообщает участникам лишь факт наличия ключа (`has_owner_key` в `settings`). Участник,
+знающий ключ, отправляет `claim_owner` — например, с другого компьютера, где нет токена членства владельца.
+При верном ключе он становится владельцем, прежние владельцы — обычными участниками с правами управления
+и очереди; всем рассылается `members`. Ошибки: ключ не задан — `not_found` («owner key is not set»),
+неверный ключ — `wrong_password` («wrong owner key»), больше 5 попыток в минуту — `rate_limited`.
+Для постоянных комнат хеш сохраняется в каталоге данных сервера и переживает перезапуск.
+
+### Элемент очереди
 
 `media_item` от клиента: `source`, `locator`, `title`, `author`?, `thumbnail`? (только http/https),
 `duration`, `live`. Поля `id` и `added_by` назначает сервер. Временные URL потоков, cookies и токены
@@ -73,7 +86,7 @@
 | `queue` | `queue`: {`items`, `rev`} |
 | `members` | `members`: [{`id`, `name`, `role`, `perms`, `connected`}] |
 | `member_status` | `status` (как в `status` клиента + `member`) |
-| `settings` | `settings`: {`name`, `visibility`, `has_password`, `buffering`, `default_perms`, `auto_advance`, `background`} |
+| `settings` | `settings`: {`name`, `visibility`, `has_password`, `has_owner_key`, `buffering`, `default_perms`, `auto_advance`, `background`} |
 
 `snapshot` = {`room`, `settings`, `members`, `statuses`, `queue`, `playback`}.
 

@@ -21,6 +21,7 @@
 #include <boost/beast/websocket/ssl.hpp>
 
 #include <deque>
+#include <fstream>
 #include <format>
 #include <unordered_map>
 
@@ -47,6 +48,43 @@ struct session_base_t {
     virtual void close() = 0;
 };
 
+// Хеши ключей владельца постоянных комнат: <data>/rooms/<id>.owner-key.
+std::filesystem::path owner_key_path(const std::filesystem::path& data_dir, const std::string& room_id) {
+    return data_dir / "rooms" / (room_id + ".owner-key");
+}
+
+server_config_t with_saved_owner_keys(server_config_t config) {
+    for (auto& room : config.m_service.m_persistent_rooms) {
+        std::ifstream in(owner_key_path(config.m_data_dir, room.m_id));
+        std::string hash;
+        if (in && std::getline(in, hash) && hash.starts_with("pbkdf2-sha256$")) {
+            room.m_owner_key_hash = hash;
+        }
+    }
+    return config;
+}
+
+void save_owner_key(const std::filesystem::path& data_dir, const std::string& room_id, const std::string& hash) {
+    std::error_code ec;
+    const auto path = owner_key_path(data_dir, room_id);
+    if (hash.empty()) {
+        std::filesystem::remove(path, ec);
+        return;
+    }
+    std::filesystem::create_directories(path.parent_path(), ec);
+    const auto temp = path.string() + ".tmp";
+    {
+        std::ofstream out(temp, std::ios::trunc);
+        out << hash << "\n";
+        if (!out) {
+            log::error(k_log, "cannot save owner key of room {}", room_id);
+            return;
+        }
+    }
+    std::filesystem::permissions(temp, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write, ec);
+    std::filesystem::rename(temp, path, ec);
+}
+
 } // namespace
 
 struct ws_server_t::impl_t : std::enable_shared_from_this<impl_t> {
@@ -72,6 +110,9 @@ struct ws_server_t::impl_t : std::enable_shared_from_this<impl_t> {
         store.m_quota_bytes = m_config.m_asset_quota_bytes;
         m_assets = std::make_unique<asset_store_t>(store);
         m_http = std::make_unique<net::http_client_t>(io);
+        m_service.set_owner_key_listener([this](const std::string& room_id, const std::string& hash) {
+            save_owner_key(m_config.m_data_dir, room_id, hash);
+        });
         m_service.set_asset_lookup([this](std::string_view id) -> std::optional<room::asset_meta_t> {
             if (auto asset = m_assets->get(id)) {
                 return room::asset_meta_t{asset->m_info.m_width, asset->m_info.m_height};
@@ -477,7 +518,7 @@ struct ws_server_t::impl_t : std::enable_shared_from_this<impl_t> {
 };
 
 ws_server_t::ws_server_t(asio::io_context& io, server_config_t config)
-    : m_impl(std::make_shared<impl_t>(io, std::move(config))) {}
+    : m_impl(std::make_shared<impl_t>(io, with_saved_owner_keys(std::move(config)))) {}
 
 ws_server_t::~ws_server_t() {
     stop();

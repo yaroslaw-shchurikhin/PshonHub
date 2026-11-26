@@ -97,6 +97,7 @@ struct room_settings_t {
     buffering_policy_t m_buffering_policy = buffering_policy_t::pause_all;
     permissions_t m_default_perms;
     bool m_auto_advance = true;
+    bool m_has_owner_key = false; // задан ли ключ владельца (сам ключ не передаётся)
     background_t m_background;
     bool operator==(const room_settings_t&) const = default;
 };

@@ -49,6 +49,7 @@ struct room_t {
     std::string m_id;
     room_settings_t m_settings;
     std::string m_password_hash;
+    std::string m_owner_key_hash; // ключ, по которому участник может стать владельцем
     std::vector<member_rec_t> m_members; // в порядке подключения
     queue_t m_queue;
     playback_t m_playback;
@@ -95,6 +96,7 @@ struct service_t::impl_t {
     int64_t m_now_ms = 0;
     int64_t m_now_us = 0;
     asset_lookup_t m_asset_lookup;
+    owner_key_listener_t m_owner_key_listener;
 
     impl_t(service_config_t config, crypto_t crypto) : m_config(config), m_crypto(std::move(crypto)) {}
 
@@ -382,6 +384,8 @@ struct service_t::impl_t {
         } else if (type == msg::k_update_settings || type == msg::k_set_permissions ||
                    type == msg::k_transfer_owner || type == msg::k_kick) {
             on_owner_command(session, room, member, type, j, seq);
+        } else if (type == msg::k_claim_owner) {
+            on_claim_owner(session, room, member, j, seq);
         } else {
             violation(session);
             send_error(session.m_id, error_code::k_bad_message, std::format("unknown type '{}'", type), seq);
@@ -955,6 +959,7 @@ struct service_t::impl_t {
             const auto auto_advance = r.optional_boolean("auto_advance");
             const json_t* default_perms = r.object("default_perms", false);
             const json_t* background_json = r.object("background", false);
+            const auto owner_key = r.optional_string("owner_key", limits::k_max_password);
             if (!r.ok()) {
                 send_error(session.m_id, error_code::k_bad_message, r.error(), seq);
                 return;
@@ -985,6 +990,13 @@ struct service_t::impl_t {
             }
             if (auto_advance) {
                 s.m_auto_advance = *auto_advance;
+            }
+            if (owner_key) {
+                room.m_owner_key_hash = owner_key->empty() ? std::string() : m_crypto.m_hash_password(*owner_key);
+                s.m_has_owner_key = !owner_key->empty();
+                if (room.m_persistent && m_owner_key_listener) {
+                    m_owner_key_listener(room.m_id, room.m_owner_key_hash);
+                }
             }
             if (default_perms) {
                 auto perms = parse_permissions(*default_perms);
@@ -1049,6 +1061,40 @@ struct service_t::impl_t {
             remove_member(room, target_id, "kicked");
             return;
         }
+        broadcast_members(room);
+    }
+
+    // Участник, знающий ключ владельца, становится владельцем — например, с другого компьютера.
+    void on_claim_owner(session_t& session, room_t& room, member_rec_t& member, const json_t& j,
+                        std::optional<int64_t> seq) {
+        field_reader_t r(j);
+        const std::string key = r.string("key", limits::k_max_password);
+        if (!r.ok()) {
+            send_error(session.m_id, error_code::k_bad_message, r.error(), seq);
+            return;
+        }
+        if (room.m_owner_key_hash.empty()) {
+            send_error(session.m_id, error_code::k_not_found, "owner key is not set", seq);
+            return;
+        }
+        if (!password_attempt_allowed(session)) {
+            send_error(session.m_id, error_code::k_rate_limited, "too many attempts", seq);
+            return;
+        }
+        if (!m_crypto.m_verify_password(key, room.m_owner_key_hash)) {
+            violation(session);
+            send_error(session.m_id, error_code::k_wrong_password, "wrong owner key", seq);
+            return;
+        }
+        for (auto& other : room.m_members) {
+            if (other.m_info.m_role == role_t::owner) {
+                other.m_info.m_role = role_t::member;
+                other.m_info.m_perms = permissions_t{true, true};
+            }
+        }
+        member.m_info.m_role = role_t::owner;
+        member.m_info.m_perms = permissions_t{true, true};
+        log::info(k_log, "room {}: member {} claimed ownership by key", room.m_id, member.m_info.m_id);
         broadcast_members(room);
     }
 
@@ -1153,6 +1199,8 @@ service_t::service_t(service_config_t config, crypto_t crypto)
         room.m_id = persistent.m_id;
         room.m_settings.m_name = sanitize_name(persistent.m_name, persistent.m_id, limits::k_max_room_name);
         room.m_persistent = true;
+        room.m_owner_key_hash = persistent.m_owner_key_hash;
+        room.m_settings.m_has_owner_key = !persistent.m_owner_key_hash.empty();
         m_impl->m_rooms.emplace(room.m_id, std::move(room));
         log::info(k_log, "persistent room {} ({})", persistent.m_id, persistent.m_name);
     }
@@ -1231,6 +1279,10 @@ std::vector<session_id_t> service_t::take_closures() {
     const auto [first, last] = std::ranges::unique(closures);
     closures.erase(first, last);
     return closures;
+}
+
+void service_t::set_owner_key_listener(owner_key_listener_t listener) {
+    m_impl->m_owner_key_listener = std::move(listener);
 }
 
 void service_t::set_asset_lookup(asset_lookup_t lookup) {

@@ -38,6 +38,20 @@ std::string path_of(const str::url_t& url) {
     return url.m_target.substr(0, url.m_target.find('?'));
 }
 
+// Аргументы входа: cookies сессии YouTube из браузера пользователя (для видео 18+ и т.п.).
+std::vector<std::string> with_auth(std::vector<std::string> args, const source_context_t& ctx) {
+    if (!ctx.m_auth_browser.empty()) {
+        args.push_back("--cookies-from-browser");
+        args.push_back(ctx.m_auth_browser);
+    }
+    return args;
+}
+
+// С входом и без него ответы YouTube различаются — кэшируем раздельно.
+std::string cache_key(const std::string& id, const source_context_t& ctx) {
+    return ctx.m_auth_browser.empty() ? id : id + "@" + ctx.m_auth_browser;
+}
+
 std::string thumbnail_for(std::string_view id) {
     return std::format("https://i.ytimg.com/vi/{}/mqdefault.jpg", id);
 }
@@ -49,7 +63,8 @@ youtube_source_t::youtube_source_t(std::shared_ptr<tools::ytdlp_t> ytdlp) : m_yt
     m_info.m_display_name = "YouTube";
     m_info.m_caps = {capability_t::search,       capability_t::metadata, capability_t::playlists,
                      capability_t::live,         capability_t::seek,     capability_t::quality,
-                     capability_t::audio_tracks, capability_t::subtitles, capability_t::network};
+                     capability_t::audio_tracks, capability_t::subtitles, capability_t::network,
+                     capability_t::auth};
     m_info.m_input_hint = "https://www.youtube.com/watch?v=…";
 }
 
@@ -109,11 +124,11 @@ result_t<json> youtube_source_t::fetch_info(const std::string& id, const source_
     const int64_t now = time::system_ms();
     {
         std::lock_guard lock(m_mutex);
-        if (const auto it = m_cache.find(id); it != m_cache.end() && it->second.m_valid_until_ms > now) {
+        if (const auto it = m_cache.find(cache_key(id, ctx)); it != m_cache.end() && it->second.m_valid_until_ms > now) {
             return it->second.m_info;
         }
     }
-    auto info = m_ytdlp->dump_json(canonical_url(id), {"--no-playlist"}, ctx.m_proxy, ctx.m_cancel);
+    auto info = m_ytdlp->dump_json(canonical_url(id), with_auth({"--no-playlist"}, ctx), ctx.m_proxy, ctx.m_cancel);
     if (!info) {
         return info.error();
     }
@@ -137,7 +152,7 @@ result_t<json> youtube_source_t::fetch_info(const std::string& id, const source_
         const auto oldest = std::ranges::min_element(m_cache, {}, [](const auto& e) { return e.second.m_valid_until_ms; });
         m_cache.erase(oldest);
     }
-    m_cache[id] = cached_t{*info, valid_until};
+    m_cache[cache_key(id, ctx)] = cached_t{*info, valid_until};
     return info;
 }
 
@@ -159,7 +174,7 @@ result_t<std::vector<media_item_t>> youtube_source_t::resolve_input(std::string_
     // Плейлист или канал: плоский список без разбора каждого видео.
     const std::string url = list ? std::format("https://www.youtube.com/playlist?list={}", *list)
                                  : std::string(str::trim(input));
-    auto info = m_ytdlp->dump_json(url, {"--flat-playlist", "--playlist-end", std::to_string(k_max_playlist)},
+    auto info = m_ytdlp->dump_json(url, with_auth({"--flat-playlist", "--playlist-end", std::to_string(k_max_playlist)}, ctx),
                                    ctx.m_proxy, ctx.m_cancel);
     if (!info) {
         return info.error();
@@ -189,7 +204,7 @@ result_t<std::vector<media_item_t>> youtube_source_t::search(std::string_view qu
         return std::vector<media_item_t>{};
     }
     limit = std::clamp<size_t>(limit, 1, 50);
-    auto info = m_ytdlp->dump_json(std::format("ytsearch{}:{}", limit, q), {"--flat-playlist"}, ctx.m_proxy,
+    auto info = m_ytdlp->dump_json(std::format("ytsearch{}:{}", limit, q), with_auth({"--flat-playlist"}, ctx), ctx.m_proxy,
                                    ctx.m_cancel);
     if (!info) {
         return info.error();
@@ -224,7 +239,7 @@ result_t<playback_request_t> youtube_source_t::resolve_playback(const media_item
     if (!request) {
         // Ссылки могли устареть раньше ожидаемого: сбрасываем кэш, повтор решит вызывающий.
         std::lock_guard lock(m_mutex);
-        m_cache.erase(*id);
+        m_cache.erase(cache_key(*id, ctx));
         return request.error();
     }
     request->m_use_proxy = ctx.m_proxy.has_value();
@@ -234,7 +249,8 @@ result_t<playback_request_t> youtube_source_t::resolve_playback(const media_item
 void youtube_source_t::invalidate(const media_item_t& item) {
     if (const auto id = video_id(item.m_locator)) {
         std::lock_guard lock(m_mutex);
-        m_cache.erase(*id);
+        // Все варианты: без входа и с входом из любого браузера.
+        std::erase_if(m_cache, [&](const auto& entry) { return entry.first == *id || entry.first.starts_with(*id + "@"); });
     }
 }
 

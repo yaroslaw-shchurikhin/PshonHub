@@ -74,6 +74,7 @@ std::string serialize(const settings_t& s) {
         {"hwdec", s.m_hwdec},
         {"subtitle_language", s.m_subtitle_language},
         {"library_folders", s.m_library_folders},
+        {"youtube_auth_browser", s.m_youtube_auth_browser},
         {"proxy_enabled", s.m_proxy_enabled},
         {"proxy_url", s.m_proxy_url},
         {"proxy_for_source", s.m_proxy_for_source},
@@ -133,6 +134,13 @@ settings_t deserialize(std::string_view text) {
     read(j, "hwdec", s.m_hwdec);
     read(j, "subtitle_language", s.m_subtitle_language);
     read(j, "library_folders", s.m_library_folders);
+    read(j, "youtube_auth_browser", s.m_youtube_auth_browser);
+    // Значение уходит в аргументы yt-dlp — допускаем только известные браузеры.
+    static constexpr std::string_view k_browsers[] = {"safari", "chrome", "chromium", "firefox", "edge", "brave",
+                                                     "opera", "vivaldi", "whale"};
+    if (std::ranges::find(k_browsers, s.m_youtube_auth_browser) == std::end(k_browsers)) {
+        s.m_youtube_auth_browser.clear();
+    }
     read(j, "proxy_enabled", s.m_proxy_enabled);
     read(j, "proxy_url", s.m_proxy_url);
     read(j, "proxy_for_source", s.m_proxy_for_source);

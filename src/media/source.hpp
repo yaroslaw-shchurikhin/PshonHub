@@ -109,6 +109,9 @@ struct playback_preferences_t {
 struct source_context_t {
     std::optional<net::socks_proxy_t> m_proxy;
     cancel_token_t m_cancel;
+    // Браузер, из которого источник с возможностью auth может взять вход пользователя
+    // (например, "safari"). Данные входа остаются на этом компьютере.
+    std::string m_auth_browser;
 };
 
 // Модуль-источник. Методы блокирующие и вызываются из рабочих потоков; реализация

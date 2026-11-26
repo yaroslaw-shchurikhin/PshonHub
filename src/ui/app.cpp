@@ -33,7 +33,10 @@ std::string error_text(const std::string& code, const std::string& message) {
         return "Комната не найдена — возможно, она закрыта.";
     }
     if (code == k_wrong_password) {
-        return "Неверный пароль комнаты.";
+        return message == "wrong owner key" ? "Неверный ключ владельца." : "Неверный пароль комнаты.";
+    }
+    if (code == k_not_found && message == "owner key is not set") {
+        return "Владелец не задал ключ владельца для этой комнаты.";
     }
     if (code == k_room_full) {
         return "Комната заполнена.";
@@ -160,6 +163,13 @@ void app_t::save_settings() {
 
 void app_t::tick(int64_t now_us) {
     m_room->tick(now_us);
+    // Смена роли (ключ владельца, передача прав) — сообщаем один раз.
+    const bool owner = m_room->in_room() && m_room->is_owner();
+    if (owner && !m_was_owner && m_room->in_room() && m_room_seen) {
+        notify("Теперь вы владелец комнаты", toast_level_t::success);
+    }
+    m_room_seen = m_room->in_room();
+    m_was_owner = owner;
     update_asset_endpoint();
     m_playback->update(now_us);
     const int64_t now_ms = now_us / 1000;
@@ -434,6 +444,9 @@ media::source_context_t app_t::source_context(const media::source_t& source) con
     media::source_context_t ctx;
     if (source.info().m_caps.has(media::capability_t::network) && m_settings.proxy_for(source.info().m_id)) {
         ctx.m_proxy = proxy();
+    }
+    if (source.info().m_caps.has(media::capability_t::auth)) {
+        ctx.m_auth_browser = m_settings.m_youtube_auth_browser;
     }
     return ctx;
 }

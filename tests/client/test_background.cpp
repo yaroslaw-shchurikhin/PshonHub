@@ -292,3 +292,76 @@ TEST_CASE("local mode stores backgrounds in the client cache") {
                        std::chrono::seconds(3), tick));
     fs::remove(file);
 }
+
+TEST_CASE("owner key of a persistent room is saved by the server and survives a restart") {
+    const fs::path data = fs::temp_directory_path() / "pshonhub_owner_key_test";
+    fs::remove_all(data);
+    io_thread_t server_io;
+    io_thread_t client_io;
+    server::server_config_t config;
+    config.m_listen_address = "127.0.0.1";
+    config.m_port = 0;
+    config.m_data_dir = data;
+    config.m_service.m_persistent_rooms = {{"laundry", "Прачечная", {}}};
+    std::unique_ptr<server::ws_server_t> server;
+    uint16_t port = 0;
+    const auto start = [&] {
+        server_io.run_sync([&] {
+            server = std::make_unique<server::ws_server_t>(server_io.io(), config);
+            port = server->start();
+        });
+    };
+    const auto stop = [&] {
+        server_io.run_sync([&] { server->stop(); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        server_io.run_sync([&] { server.reset(); });
+    };
+    start();
+    task_queue_t main;
+    const auto connect = [&](client::room_client_t& room) {
+        const std::string url = "ws://127.0.0.1:" + std::to_string(port) + "/ws";
+        room.connect(url, [&, url](client::transport_t::callbacks_t cb) {
+            return client::make_ws_transport(client_io.io(), main, url, std::nullopt, std::move(cb));
+        }, "x");
+        room.join_room("laundry", {});
+        REQUIRE(pump_until(main, [&] { return room.in_room(); }, std::chrono::seconds(5),
+                           [&] { room.tick(time::steady_us()); }));
+    };
+    {
+        client::room_client_t owner{{}};
+        connect(owner);
+        REQUIRE(owner.is_owner());
+        owner.update_settings({{"owner_key", "ключ-от-прачечной"}});
+        REQUIRE(pump_until(main, [&] { return owner.room().m_settings.m_has_owner_key; }, std::chrono::seconds(5),
+                           [&] { owner.tick(time::steady_us()); }));
+        owner.disconnect();
+        main.drain();
+    }
+    const fs::path key_file = data / "rooms" / "laundry.owner-key";
+    REQUIRE(fs::exists(key_file));
+    std::ifstream in(key_file);
+    std::string stored;
+    std::getline(in, stored);
+    CHECK(stored.starts_with("pbkdf2-sha256$"));
+    CHECK(stored.find("ключ") == std::string::npos); // на диске только хеш
+
+    stop();
+    start(); // перезапуск сервера: ключ загружается с диска
+    client::room_client_t first{{}};
+    client::room_client_t second{{}};
+    connect(first);   // первый вошедший — владелец
+    connect(second);
+    const auto tick = [&] {
+        first.tick(time::steady_us());
+        second.tick(time::steady_us());
+    };
+    CHECK(second.room().m_settings.m_has_owner_key);
+    CHECK_FALSE(second.is_owner());
+    second.claim_owner("ключ-от-прачечной");
+    REQUIRE(pump_until(main, [&] { return second.is_owner() && !first.is_owner(); }, std::chrono::seconds(5), tick));
+    first.disconnect();
+    second.disconnect();
+    main.drain();
+    stop();
+    fs::remove_all(data);
+}

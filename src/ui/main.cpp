@@ -914,6 +914,18 @@ void application_t::selftest_step(int64_t now_ms) {
         break;
     case 15:
         if (elapsed > 300) {
+            m_main_state.m_settings_tab = ui::settings_tab_t::playback;
+            next();
+        }
+        break;
+    case 16:
+        if (elapsed > 800) {
+            shot(false, "07-settings-playback.png");
+            next("playback settings captured");
+        }
+        break;
+    case 17:
+        if (elapsed > 300) {
             t.m_step = 100;
         }
         break;

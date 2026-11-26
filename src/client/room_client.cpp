@@ -593,6 +593,12 @@ void room_client_t::transfer_owner(const std::string& member_id) {
     send(m);
 }
 
+void room_client_t::claim_owner(const std::string& key) {
+    json_t m = make_message(msg::k_claim_owner);
+    m["key"] = key;
+    send(m);
+}
+
 void room_client_t::kick(const std::string& member_id) {
     json_t m = make_message(msg::k_kick);
     m["member"] = member_id;

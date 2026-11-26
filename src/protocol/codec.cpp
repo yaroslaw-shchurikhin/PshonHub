@@ -320,6 +320,7 @@ json_t to_json(const room_settings_t& settings) {
         {"name", settings.m_name},
         {"visibility", to_string(settings.m_visibility)},
         {"has_password", settings.m_has_password},
+        {"has_owner_key", settings.m_has_owner_key},
         {"buffering", to_string(settings.m_buffering_policy)},
         {"default_perms", to_json(settings.m_default_perms)},
         {"auto_advance", settings.m_auto_advance},
@@ -502,6 +503,7 @@ result_t<room_settings_t> parse_room_settings(const json_t& value) {
     settings.m_name = r.string("name", limits::k_max_room_name * 4);
     const auto visibility = parse_visibility(r.string("visibility", 16));
     settings.m_has_password = r.boolean("has_password", false, false);
+    settings.m_has_owner_key = r.boolean("has_owner_key", false, false);
     const auto policy = parse_buffering_policy(r.string("buffering", 24));
     if (const json_t* perms = r.object("default_perms")) {
         auto parsed = parse_permissions(*perms);

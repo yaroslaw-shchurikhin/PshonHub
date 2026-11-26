@@ -521,7 +521,7 @@ TEST_CASE("persistent rooms survive being empty and keep their id") {
     service_config_t config;
     config.m_empty_room_ttl_ms = 1000;
     config.m_resume_grace_ms = 500;
-    config.m_persistent_rooms = {{"laundry", "Прачечная"}};
+    config.m_persistent_rooms = {{"laundry", "Прачечная", {}}};
     harness_t h(config);
     CHECK(h.m_service.room_count() == 1);
     h.connect(1);
@@ -542,4 +542,57 @@ TEST_CASE("persistent rooms survive being empty and keep their id") {
     CHECK_FALSE(parse_persistent_room("bad id:x"));
     CHECK_FALSE(parse_persistent_room("abc:"));
     CHECK_FALSE(parse_persistent_room(":x"));
+}
+
+TEST_CASE("owner key lets a member become owner from another device") {
+    service_config_t config;
+    config.m_persistent_rooms = {{"laundry", "Прачечная", {}}};
+    harness_t h(config);
+    std::vector<std::pair<std::string, std::string>> saved;
+    h.m_service.set_owner_key_listener([&](const std::string& room, const std::string& hash) { saved.emplace_back(room, hash); });
+    h.connect(1);
+    h.join(1, "laundry");
+    h.connect(2);
+    h.join(2, "laundry");
+
+    h.send(2, {{"type", "claim_owner"}, {"key", "secret"}});
+    CHECK((*h.last(2, "error"))["code"] == "not_found"); // ключ не задан
+
+    h.send(2, {{"type", "update_settings"}, {"owner_key", "secret"}});
+    CHECK((*h.last(2, "error"))["code"] == "permission_denied"); // задаёт только владелец
+
+    h.send(1, {{"type", "update_settings"}, {"owner_key", "secret"}});
+    auto settings = parse_room_settings((*h.last(2, "settings"))["settings"]);
+    REQUIRE(settings);
+    CHECK(settings->m_has_owner_key);
+    CHECK(h.last(2, "settings")->dump().find("secret") == std::string::npos); // сам ключ не рассылается
+    REQUIRE(saved.size() == 1);
+    CHECK(saved[0].first == "laundry");
+    CHECK(saved[0].second == "h:secret");
+
+    h.send(2, {{"type", "claim_owner"}, {"key", "wrong"}});
+    CHECK((*h.last(2, "error"))["code"] == "wrong_password");
+    h.send(2, {{"type", "claim_owner"}, {"key", "secret"}});
+    const json_t& members = (*h.last(1, "members"))["members"];
+    CHECK(members[0]["role"] == "member");
+    CHECK(members[1]["role"] == "owner");
+
+    // Попытки ограничены (как для паролей комнат).
+    for (int i = 0; i < 6; ++i) {
+        h.send(1, {{"type", "claim_owner"}, {"key", "x"}});
+    }
+    CHECK((*h.last(1, "error"))["code"] == "rate_limited");
+}
+
+TEST_CASE("saved owner key of a persistent room is restored") {
+    service_config_t config;
+    config.m_persistent_rooms = {{"laundry", "Прачечная", "h:k"}};
+    harness_t h(config);
+    h.connect(1);
+    h.join(1, "laundry");
+    CHECK((*h.last(1, "joined"))["snapshot"]["settings"]["has_owner_key"] == true);
+    h.connect(2);
+    h.join(2, "laundry");
+    h.send(2, {{"type", "claim_owner"}, {"key", "k"}});
+    CHECK((*h.last(2, "members"))["members"][1]["role"] == "owner");
 }

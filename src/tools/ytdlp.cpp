@@ -36,6 +36,22 @@ std::string explain_ytdlp_error(std::string_view text) {
     const std::string lower = str::to_lower(text);
     const auto has = [&](std::string_view needle) { return lower.find(needle) != std::string::npos; };
     const std::string detail = last_error_line(text);
+    // Вход из браузера: нет доступа к cookies или браузер не использовался.
+    if (has("cookies") && has("operation not permitted")) {
+        return "Нет доступа к входу Safari: выдайте PshonHub «Полный доступ к диску» (Системные настройки → "
+               "Конфиденциальность и безопасность → Полный доступ к диску) или выберите другой браузер в настройках.";
+    }
+    if (has("could not find") && has("cookies database")) {
+        return "Не найден профиль выбранного браузера — войдите в YouTube в этом браузере или выберите другой "
+               "(Настройки → Воспроизведение → Вход YouTube).";
+    }
+    if (has("failed to decrypt") || (has("cookies") && has("keyring"))) {
+        return "Не удалось прочитать вход браузера (доступ к связке ключей отклонён) — разрешите доступ или "
+               "выберите другой браузер.";
+    }
+    if (has("confirm your age") || has("age-restricted") || has("inappropriate for some users")) {
+        return "Видео 18+: нужен вход в YouTube. Включите «Вход YouTube из браузера» (Настройки → Воспроизведение).";
+    }
     if (has("sign in to confirm") || has("not a bot")) {
         return "YouTube требует подтверждения, что вы не бот. Попробуйте включить прокси, сменить его адрес "
                "или обновить yt-dlp. (" + detail + ")";
@@ -62,9 +78,6 @@ std::string explain_ytdlp_error(std::string_view text) {
     }
     if (has("is not currently live") || has("is offline")) {
         return "Канал сейчас не в эфире.";
-    }
-    if (has("age") && has("confirm your age")) {
-        return "Видео с возрастным ограничением: требуется авторизация.";
     }
     if (has("requested format is not available")) {
         return "Выбранное качество недоступно для этого видео.";

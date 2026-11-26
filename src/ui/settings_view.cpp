@@ -110,6 +110,44 @@ void tab_playback(app_t& app, main_ui_state_t& state) {
                    "AV1 экономнее по трафику, но аппаратно декодируется только на новых GPU "
                    "(Apple M3+, NVIDIA RTX 30+, Intel Arc/11 gen+, AMD RX 6000+). Иначе выбирается VP9/H.264.");
     ImGui::Dummy(ImVec2(0, scaled(tok::space_sm)));
+    section_title("Вход YouTube (видео 18+)");
+    ImGui::PushTextWrapPos(0);
+    text_dim("Для видео с возрастным ограничением YouTube требует вход. PshonHub может использовать вход из "
+             "браузера, где вы уже вошли в YouTube: данные входа читает yt-dlp на этом компьютере, на сервер "
+             "комнат и другим участникам они не передаются. Google иногда временно ограничивает аккаунты, "
+             "используемые с yt-dlp, — надёжнее войти в браузере второстепенным аккаунтом.");
+    ImGui::PopTextWrapPos();
+    static constexpr std::pair<const char*, const char*> k_browsers[] = {
+        {"", "Не использовать"}, {"safari", "Safari"}, {"chrome", "Google Chrome"}, {"firefox", "Firefox"},
+        {"edge", "Microsoft Edge"}, {"brave", "Brave"}, {"chromium", "Chromium"}, {"opera", "Opera"},
+        {"vivaldi", "Vivaldi"}};
+    const char* browser_label = "Не использовать";
+    for (const auto& [id, label] : k_browsers) {
+        if (s.m_youtube_auth_browser == id) {
+            browser_label = label;
+        }
+    }
+    ImGui::SetNextItemWidth(scaled(tok::field_md));
+    if (ImGui::BeginCombo("##auth_browser", browser_label)) {
+        for (const auto& [id, label] : k_browsers) {
+            if (ImGui::Selectable(label, s.m_youtube_auth_browser == id)) {
+                s.m_youtube_auth_browser = id;
+                app.save_settings();
+            }
+        }
+        ImGui::EndCombo();
+    }
+    if (s.m_youtube_auth_browser == "safari") {
+        ImGui::PushTextWrapPos(0);
+        text_dim("Safari: macOS потребует выдать PshonHub «Полный доступ к диску» (Системные настройки → "
+                 "Конфиденциальность и безопасность).");
+        ImGui::PopTextWrapPos();
+    } else if (!s.m_youtube_auth_browser.empty()) {
+        ImGui::PushTextWrapPos(0);
+        text_dim("Браузер на основе Chromium может запросить доступ к связке ключей — разрешите его.");
+        ImGui::PopTextWrapPos();
+    }
+    ImGui::Dummy(ImVec2(0, scaled(tok::space_sm)));
     section_title("Декодирование");
     static constexpr std::pair<const char*, const char*> k_hwdec[] = {
         {"auto-safe", "Аппаратное (рекомендуется)"},
