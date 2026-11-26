@@ -31,7 +31,7 @@ constexpr std::string_view k_log = "process";
 #if defined(_WIN32)
 // На Windows консольные утилиты не должны открывать окно консоли.
 struct hide_console_t {
-    boost::system::error_code on_setup(bp::windows::default_launcher& launcher, const std::filesystem::path&,
+    boost::system::error_code on_setup(bp::windows::default_launcher& launcher, const bp::filesystem::path&,
                                        const std::wstring&) {
         launcher.creation_flags |= CREATE_NO_WINDOW;
         return {};
@@ -80,7 +80,9 @@ result_t<process_result_t> run_process(const std::filesystem::path& executable, 
 
     std::optional<bp::process> proc;
     try {
-        proc.emplace(io, executable.native(), args, bp::process_stdio{nullptr, out_pipe, err_pipe}
+        // Boost.Process использует собственный тип пути (boost::filesystem на Windows).
+        proc.emplace(io, bp::filesystem::path(executable.native()), args,
+                     bp::process_stdio{nullptr, out_pipe, err_pipe}
 #if defined(_WIN32)
                      ,
                      hide_console_t{}

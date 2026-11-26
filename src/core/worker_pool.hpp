@@ -15,7 +15,7 @@ class worker_pool_t {
 public:
     explicit worker_pool_t(size_t thread_count) {
         for (size_t i = 0; i < thread_count; ++i) {
-            m_threads.emplace_back([this](std::stop_token stop) { run(stop); });
+            m_threads.emplace_back([this] { run(); });
         }
     }
 
@@ -28,7 +28,9 @@ public:
             m_stopping = true;
         }
         m_cv.notify_all();
-        m_threads.clear();
+        for (auto& thread : m_threads) {
+            thread.join();
+        }
     }
 
     void submit(std::function<void()> task) {
@@ -40,7 +42,7 @@ public:
     }
 
 private:
-    void run(const std::stop_token&) {
+    void run() {
         while (true) {
             std::function<void()> task;
             {
@@ -60,7 +62,7 @@ private:
     std::condition_variable m_cv;
     std::deque<std::function<void()>> m_tasks;
     bool m_stopping = false;
-    std::vector<std::jthread> m_threads;
+    std::vector<std::thread> m_threads;
 };
 
 } // namespace ph
