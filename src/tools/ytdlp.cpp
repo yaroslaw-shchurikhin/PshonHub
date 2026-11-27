@@ -79,7 +79,8 @@ std::string explain_ytdlp_error(std::string_view text) {
     constexpr std::string_view k_full_disk_access =
         "Система не даёт прочитать данные браузера. На macOS выдайте PshonHub «Полный доступ к диску» "
         "(Системные настройки → Конфиденциальность и безопасность → Полный доступ к диску) и перезапустите "
-        "приложение; после обновления PshonHub переключатель нужно выключить и включить снова.";
+        "приложение. Если доступ уже выдавали версии 0.3.1 или более ранней — удалите PshonHub из списка "
+        "кнопкой «−» и добавьте заново.";
     if (has("cookies") && has("operation not permitted")) {
         return std::string(k_full_disk_access);
     }

@@ -46,8 +46,9 @@ Linux `~/.local/share/PshonHub/PshonHub`. Там же `settings.json` и `pshonh
 - **macOS** (`scripts/package-macos.sh`): `.app`, в котором `dylibbundler` переносит libmpv, FFmpeg, SDL3,
   OpenSSL и их зависимости в `Contents/Frameworks`; yt-dlp и Deno — в `Contents/Resources/tools`.
   `LSMinimumSystemVersion` вычисляется по фактическому `minos` всех исполняемых файлов и библиотек
-  (бинарные пакеты Homebrew собраны под ОС сборочной машины — сейчас macOS 15). Подпись — ad-hoc:
-  сертификата Developer ID и нотаризации нет (см. README, раздел «Установка»).
+  (бинарные пакеты Homebrew собраны под ОС сборочной машины — сейчас macOS 15). Подпись — постоянным
+  самоподписанным сертификатом проекта (секреты CI `MACOS_SIGN_P12`, ADR 0014), без секретов — ad-hoc;
+  Developer ID и нотаризации нет (см. README, раздел «Установка»).
 - **Windows** (`scripts/package-windows.sh`, MSYS2 UCRT64): exe + все DLL из префикса MSYS2, включая
   `vulkan-1.dll`, которую импортирует libmpv (берётся из пакета, а не из `System32` сборочной машины);
   yt-dlp и Deno — в `assets/tools`. В CI пакет запускается с `PATH`, содержащим только каталоги Windows.

@@ -89,6 +89,31 @@ jobs:
         run: ninja -C build
       - name: Test
         run: meson test -C build --print-errorlogs
+      - name: Signing certificate
+        # Постоянный самоподписанный сертификат проекта (см. docs/platform-limitations.md): с ним
+        # разрешения macOS сохраняются между обновлениями. Без секретов (pull request из форка) — ad-hoc,
+        # но релиз по тегу без сертификата не собирается.
+        env:
+          P12: ${{ secrets.MACOS_SIGN_P12 }}
+          P12_PASSWORD: ${{ secrets.MACOS_SIGN_P12_PASSWORD }}
+        run: |
+          if [ -z "$P12" ]; then
+            if [ "${GITHUB_REF_TYPE}" = "tag" ]; then echo "::error::MACOS_SIGN_P12 is required for releases"; exit 1; fi
+            echo "::warning::MACOS_SIGN_P12 is not set, the bundle is signed ad-hoc"
+            exit 0
+          fi
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          keychain_password=$(openssl rand -hex 16)
+          echo "$P12" | base64 --decode > "$RUNNER_TEMP/signing.p12"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$RUNNER_TEMP/signing.p12" -k "$keychain" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" >/dev/null
+          rm "$RUNNER_TEMP/signing.p12"
+          identity=$(security find-identity -p codesigning "$keychain" | awk '/\)/ {print $2; exit}')
+          echo "PH_CODESIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+          echo "PH_CODESIGN_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
       - name: Package
         run: |
           scripts/fetch-tools.sh macos dist/tools
@@ -97,6 +122,10 @@ jobs:
         run: |
           app=dist/PshonHub.app
           /usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" $app/Contents/Info.plist
+          # Сертификат проекта не меняется: с другим пользователи снова потеряют разрешения macOS.
+          if [ -n "${PH_CODESIGN_IDENTITY:-}" ]; then
+            codesign --display --requirements - $app 2>&1 | grep -i 'identifier "app.pshonhub.client" and certificate root = H"2a8c6364ae3baa3360f8c9307e495b047ace124e"'
+          fi
           # Пакет не должен ссылаться на библиотеки Homebrew.
           ! otool -L $app/Contents/MacOS/PshonHub $app/Contents/Frameworks/*.dylib | grep -E "/opt/homebrew|/usr/local/opt"
           $app/Contents/Resources/tools/ytdlp/yt-dlp_macos --version

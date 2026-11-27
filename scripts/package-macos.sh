@@ -83,17 +83,28 @@ cat > "$app/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-# Ad-hoc подпись после всех изменений: сначала вложенные файлы, затем бандл.
+# Подпись после всех изменений: сначала вложенные файлы, затем бандл.
+# PH_CODESIGN_IDENTITY — постоянный (самоподписанный) сертификат проекта, SHA-1 или имя в связке
+# ключей; без него — ad-hoc. Ad-hoc подпись macOS опознаёт только по хешу кода, поэтому разрешения
+# («Полный доступ к диску» для входа YouTube из браузера) терялись после каждого обновления;
+# с постоянным сертификатом требование подписи — идентификатор + сертификат, одно для всех сборок.
 # Подписи Developer ID и нотаризации нет — Gatekeeper потребует подтверждения при первом запуске.
 # Сборка-каталог yt-dlp уже подписана своими авторами (в ней есть Python.framework, который
 # нельзя переподписать как отдельный файл) — её не трогаем, бандл запечатает её как ресурс.
+# PH_CODESIGN_KEYCHAIN — связка ключей с сертификатом, если её нет в списке поиска.
+identity=${PH_CODESIGN_IDENTITY:--}
+sign=(codesign --force --sign "$identity")
+if [ -n "${PH_CODESIGN_KEYCHAIN:-}" ]; then
+  sign+=(--keychain "$PH_CODESIGN_KEYCHAIN")
+fi
 find "$app/Contents/Frameworks" "$app/Contents/Resources/tools" -path "$app/Contents/Resources/tools/ytdlp" -prune \
   -o -type f -print 2>/dev/null | while read -r f; do
-  codesign --force --sign - "$f"
+  "${sign[@]}" "$f"
 done
-codesign --force --sign - "$app/Contents/MacOS/pshonhub-probe"
-codesign --force --sign - "$app"
+"${sign[@]}" "$app/Contents/MacOS/pshonhub-probe"
+"${sign[@]}" "$app"
 codesign --verify --deep --strict "$app"
+codesign --display --requirements - "$app" 2>&1 | grep "designated"
 
 archive="PshonHub-${version}-macos-${arch}.zip"
 (cd "$out_dir" && rm -f "$archive" && ditto -c -k --keepParent PshonHub.app "$archive")
