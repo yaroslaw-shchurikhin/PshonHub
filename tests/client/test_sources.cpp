@@ -198,16 +198,21 @@ TEST_CASE("yt-dlp errors are explained, including browser sign-in problems") {
 }
 
 #if !defined(_WIN32)
-TEST_CASE("browser sign-in is passed to yt-dlp only when enabled") {
+TEST_CASE("browser sign-in is used only when YouTube requires it") {
     namespace fs = std::filesystem;
     const fs::path dir = fs::temp_directory_path() / "pshonhub_fake_ytdlp";
     fs::remove_all(dir);
     fs::create_directories(dir);
     const fs::path script = dir / "yt-dlp";
-    const fs::path args_file = dir / "args.txt";
+    const fs::path log_file = dir / "calls.txt";
     {
+        // Имитация yt-dlp: видео 18+ (id AgeLimited1) без cookies отвечает требованием входа.
         std::ofstream out(script);
-        out << "#!/bin/sh\nprintf '%s\\n' \"$@\" > '" << args_file.string() << "'\n"
+        out << "#!/bin/sh\n"
+            << "echo \"$*\" >> '" << log_file.string() << "'\n"
+            << "case \"$*\" in *AgeLimited1*) case \"$*\" in *--cookies-from-browser*) ;; *)\n"
+            << "  echo 'ERROR: [youtube] AgeLimited1: Sign in to confirm your age. This video may be inappropriate' >&2;"
+            << " exit 1;; esac;; esac\n"
             << "echo '{\"id\":\"dQw4w9WgXcQ\",\"title\":\"T\",\"duration\":1}'\n";
     }
     fs::permissions(script, fs::perms::owner_all);
@@ -217,16 +222,41 @@ TEST_CASE("browser sign-in is passed to yt-dlp only when enabled") {
         return config;
     });
     youtube_source_t source(tool);
-    const auto read_args = [&] {
-        std::ifstream in(args_file);
-        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const auto calls = [&] {
+        std::ifstream in(log_file);
+        std::vector<std::string> lines;
+        for (std::string line; std::getline(in, line);) {
+            lines.push_back(line);
+        }
+        fs::remove(log_file);
+        return lines;
     };
     media::source_context_t ctx;
-    REQUIRE(source.resolve_input("https://youtu.be/dQw4w9WgXcQ", ctx));
-    CHECK(read_args().find("--cookies-from-browser") == std::string::npos);
     ctx.m_auth_browser = "firefox";
-    REQUIRE(source.resolve_input("https://youtu.be/dQw4w9WgXcQ", ctx)); // отдельный кэш для входа
-    CHECK(read_args().find("--cookies-from-browser\nfirefox\n") != std::string::npos);
+
+    // Обычное видео: вход не нужен — cookies не передаются, даже если браузер выбран.
+    REQUIRE(source.resolve_input("https://youtu.be/dQw4w9WgXcQ", ctx));
+    auto c = calls();
+    REQUIRE(c.size() == 1);
+    CHECK(c[0].find("--cookies-from-browser") == std::string::npos);
+
+    // Видео 18+: сначала без входа, затем с cookies выбранного браузера.
+    REQUIRE(source.resolve_input("https://youtu.be/AgeLimited1", ctx));
+    c = calls();
+    REQUIRE(c.size() == 2);
+    CHECK(c[0].find("--cookies-from-browser") == std::string::npos);
+    CHECK(c[1].find("--cookies-from-browser firefox") != std::string::npos);
+    // Повторно — из кэша варианта со входом, без запусков yt-dlp.
+    (void)source.resolve_playback({.m_source = "youtube", .m_locator = "https://youtu.be/AgeLimited1"}, {}, ctx);
+    CHECK(calls().empty());
+
+    // Без выбранного браузера видео 18+ даёт понятную ошибку.
+    ctx.m_auth_browser.clear();
+    source.invalidate({.m_source = "youtube", .m_locator = "https://youtu.be/AgeLimited1"});
+    auto denied = source.resolve_input("https://youtu.be/AgeLimited1", ctx);
+    REQUIRE_FALSE(denied);
+    CHECK(denied.error().m_code == errc_t::permission_denied);
+    CHECK(denied.error().m_message.find("18+") != std::string::npos);
     CHECK(source.info().m_caps.has(media::capability_t::auth));
     fs::remove_all(dir);
 }

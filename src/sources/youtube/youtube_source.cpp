@@ -39,17 +39,22 @@ std::string path_of(const str::url_t& url) {
 }
 
 // Аргументы входа: cookies сессии YouTube из браузера пользователя (для видео 18+ и т.п.).
+// Вход используется только по необходимости: с cookies YouTube нередко отдаёт другой набор
+// форматов (часть — без прямых ссылок), а лишние запросы от имени аккаунта повышают риск его
+// ограничения.
 std::vector<std::string> with_auth(std::vector<std::string> args, const source_context_t& ctx) {
-    if (!ctx.m_auth_browser.empty()) {
-        args.push_back("--cookies-from-browser");
-        args.push_back(ctx.m_auth_browser);
-    }
+    args.push_back("--cookies-from-browser");
+    args.push_back(ctx.m_auth_browser);
     return args;
 }
 
+bool can_retry_signed_in(const error_t& error, const source_context_t& ctx) {
+    return error.m_code == errc_t::permission_denied && !ctx.m_auth_browser.empty();
+}
+
 // С входом и без него ответы YouTube различаются — кэшируем раздельно.
-std::string cache_key(const std::string& id, const source_context_t& ctx) {
-    return ctx.m_auth_browser.empty() ? id : id + "@" + ctx.m_auth_browser;
+std::string cache_key(const std::string& id, const source_context_t& ctx, bool signed_in) {
+    return signed_in ? id + "@" + ctx.m_auth_browser : id;
 }
 
 std::string thumbnail_for(std::string_view id) {
@@ -121,14 +126,44 @@ bool youtube_source_t::accepts(std::string_view input) const {
 }
 
 result_t<json> youtube_source_t::fetch_info(const std::string& id, const source_context_t& ctx) {
-    const int64_t now = time::system_ms();
-    {
+    if (!ctx.m_auth_browser.empty()) {
+        // Видео, для которого уже понадобился вход, сразу берём из кэша варианта со входом.
         std::lock_guard lock(m_mutex);
-        if (const auto it = m_cache.find(cache_key(id, ctx)); it != m_cache.end() && it->second.m_valid_until_ms > now) {
+        if (const auto it = m_cache.find(cache_key(id, ctx, true));
+            it != m_cache.end() && it->second.m_valid_until_ms > time::system_ms()) {
             return it->second.m_info;
         }
     }
-    auto info = m_ytdlp->dump_json(canonical_url(id), with_auth({"--no-playlist"}, ctx), ctx.m_proxy, ctx.m_cancel);
+    auto info = fetch_info_as(id, ctx, false);
+    if (!info && can_retry_signed_in(info.error(), ctx)) {
+        return fetch_info_as(id, ctx, true);
+    }
+    return info;
+}
+
+result_t<json> youtube_source_t::dump_with_sign_in_fallback(const std::string& url, std::vector<std::string> args,
+                                                            const source_context_t& ctx) {
+    auto info = m_ytdlp->dump_json(url, args, ctx.m_proxy, ctx.m_cancel);
+    if (!info && can_retry_signed_in(info.error(), ctx)) {
+        return m_ytdlp->dump_json(url, with_auth(std::move(args), ctx), ctx.m_proxy, ctx.m_cancel);
+    }
+    return info;
+}
+
+result_t<json> youtube_source_t::fetch_info_as(const std::string& id, const source_context_t& ctx, bool signed_in) {
+    const int64_t now = time::system_ms();
+    const std::string key = cache_key(id, ctx, signed_in);
+    {
+        std::lock_guard lock(m_mutex);
+        if (const auto it = m_cache.find(key); it != m_cache.end() && it->second.m_valid_until_ms > now) {
+            return it->second.m_info;
+        }
+    }
+    std::vector<std::string> args = {"--no-playlist"};
+    if (signed_in) {
+        args = with_auth(std::move(args), ctx);
+    }
+    auto info = m_ytdlp->dump_json(canonical_url(id), args, ctx.m_proxy, ctx.m_cancel);
     if (!info) {
         return info.error();
     }
@@ -152,7 +187,7 @@ result_t<json> youtube_source_t::fetch_info(const std::string& id, const source_
         const auto oldest = std::ranges::min_element(m_cache, {}, [](const auto& e) { return e.second.m_valid_until_ms; });
         m_cache.erase(oldest);
     }
-    m_cache[cache_key(id, ctx)] = cached_t{*info, valid_until};
+    m_cache[key] = cached_t{*info, valid_until};
     return info;
 }
 
@@ -174,8 +209,7 @@ result_t<std::vector<media_item_t>> youtube_source_t::resolve_input(std::string_
     // Плейлист или канал: плоский список без разбора каждого видео.
     const std::string url = list ? std::format("https://www.youtube.com/playlist?list={}", *list)
                                  : std::string(str::trim(input));
-    auto info = m_ytdlp->dump_json(url, with_auth({"--flat-playlist", "--playlist-end", std::to_string(k_max_playlist)}, ctx),
-                                   ctx.m_proxy, ctx.m_cancel);
+    auto info = dump_with_sign_in_fallback(url, {"--flat-playlist", "--playlist-end", std::to_string(k_max_playlist)}, ctx);
     if (!info) {
         return info.error();
     }
@@ -204,8 +238,8 @@ result_t<std::vector<media_item_t>> youtube_source_t::search(std::string_view qu
         return std::vector<media_item_t>{};
     }
     limit = std::clamp<size_t>(limit, 1, 50);
-    auto info = m_ytdlp->dump_json(std::format("ytsearch{}:{}", limit, q), with_auth({"--flat-playlist"}, ctx), ctx.m_proxy,
-                                   ctx.m_cancel);
+    // Поиск входа не требует.
+    auto info = m_ytdlp->dump_json(std::format("ytsearch{}:{}", limit, q), {"--flat-playlist"}, ctx.m_proxy, ctx.m_cancel);
     if (!info) {
         return info.error();
     }
@@ -238,8 +272,7 @@ result_t<playback_request_t> youtube_source_t::resolve_playback(const media_item
     auto request = build_playback_request(*info, prefs);
     if (!request) {
         // Ссылки могли устареть раньше ожидаемого: сбрасываем кэш, повтор решит вызывающий.
-        std::lock_guard lock(m_mutex);
-        m_cache.erase(cache_key(*id, ctx));
+        invalidate(item);
         return request.error();
     }
     request->m_use_proxy = ctx.m_proxy.has_value();

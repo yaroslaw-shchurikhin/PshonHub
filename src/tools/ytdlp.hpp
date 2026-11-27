@@ -43,4 +43,8 @@ private:
 // Превращает stderr yt-dlp в понятное пользователю описание проблемы.
 std::string explain_ytdlp_error(std::string_view stderr_text);
 
+// Сайт требует вход (возрастное ограничение, проверка «не бот», видео для подписчиков, приватное).
+// dump_json возвращает такие ошибки с кодом errc_t::permission_denied.
+bool ytdlp_needs_sign_in(std::string_view stderr_text);
+
 } // namespace ph::tools

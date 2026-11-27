@@ -35,7 +35,12 @@ public:
     static std::string canonical_url(std::string_view id);
 
 private:
+    // Сведения о видео: сначала без входа, с cookies браузера — только если YouTube требует вход.
     result_t<nlohmann::json> fetch_info(const std::string& id, const media::source_context_t& ctx);
+    result_t<nlohmann::json> fetch_info_as(const std::string& id, const media::source_context_t& ctx, bool signed_in);
+    // Запрос к yt-dlp с тем же правилом входа (плейлисты и каналы).
+    result_t<nlohmann::json> dump_with_sign_in_fallback(const std::string& url, std::vector<std::string> args,
+                                                        const media::source_context_t& ctx);
 
     struct cached_t {
         nlohmann::json m_info;

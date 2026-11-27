@@ -60,6 +60,17 @@ bool access_denied(const std::string& dir) {
 
 } // namespace
 
+bool ytdlp_needs_sign_in(std::string_view text) {
+    const std::string lower = str::to_lower(text);
+    for (std::string_view needle : {"confirm your age", "age-restricted", "inappropriate for some users", "sign in to confirm",
+                                    "not a bot", "members-only", "join this channel", "private video", "--cookies"}) {
+        if (lower.find(needle) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
 std::string explain_ytdlp_error(std::string_view text) {
     const std::string lower = str::to_lower(text);
     const auto has = [&](std::string_view needle) { return lower.find(needle) != std::string::npos; };
@@ -166,7 +177,8 @@ result_t<nlohmann::json> ytdlp_t::dump_json(const std::string& url, const std::v
     }
     if (result->m_exit_code != 0) {
         log::warn(k_log, "exit {}: {}", result->m_exit_code, last_error_line(result->m_stderr));
-        return make_error(errc_t::external_tool, explain_ytdlp_error(result->m_stderr));
+        return make_error(ytdlp_needs_sign_in(result->m_stderr) ? errc_t::permission_denied : errc_t::external_tool,
+                          explain_ytdlp_error(result->m_stderr));
     }
     auto json = nlohmann::json::parse(result->m_stdout, nullptr, false);
     if (json.is_discarded() || !json.is_object()) {
