@@ -134,6 +134,11 @@ private:
     int m_retries = 0;
     int64_t m_retry_at_us = 0;
     double m_retry_position = 0;
+    // Быстрые повторы при HTTP 403: тот же поток открывается заново без запроса к источнику.
+    // Некоторые серверы VPN YouTube отклоняет выборочно — повтор через долю секунды часто проходит,
+    // а новое получение ссылок занимает секунды.
+    int m_fast_retries = 0;
+    int64_t m_fast_retry_at_us = 0;
 
     protocol::member_state_t m_last_reported = protocol::member_state_t::idle;
     int64_t m_last_report_revision = -1;

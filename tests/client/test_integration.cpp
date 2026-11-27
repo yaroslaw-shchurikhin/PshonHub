@@ -8,6 +8,7 @@
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <mutex>
 
 #include <cmath>
@@ -32,6 +33,12 @@ public:
         m_base_us = time::steady_us();
         m_ready_at_us = m_base_us + 150'000;
         m_loads++;
+        if (m_forbidden_loads > 0) {
+            // Имитация отказа сервера видео (HTTP 403) для этой загрузки.
+            --m_forbidden_loads;
+            m_ready_at_us = 0;
+            m_events.push_back({player::player_event_kind_t::failed, m_status.m_load_generation, "HTTP error 403", true});
+        }
         return m_status.m_load_generation;
     }
     void stop() override {
@@ -96,6 +103,7 @@ public:
 
     int m_loads = 0;
     int m_seeks = 0;
+    int m_forbidden_loads = 0; // сколько следующих загрузок завершатся 403
 
 private:
     void rebase() {
@@ -352,4 +360,42 @@ TEST_CASE("next queue item is resolved in advance while the current one plays") 
     CHECK(resolved[1] == "fake:second");
     pump_until(main, [] { return false; }, std::chrono::milliseconds(300), tick);
     CHECK(fake->resolved().size() == 2); // повторно не запрашивается
+}
+
+TEST_CASE("HTTP 403 reopens the same stream quickly before fetching new links") {
+    task_queue_t main;
+    worker_pool_t pool(1);
+    media::source_registry_t registry;
+    auto source = std::make_unique<fake_source_t>();
+    auto* fake = source.get();
+    registry.add(std::move(source));
+    participant_t solo(main, registry, pool);
+    solo.m_room.connect("local", [&](client::transport_t::callbacks_t cb) {
+        return client::make_local_transport(main, std::move(cb));
+    }, "Solo");
+    solo.m_room.create_room({});
+    const auto tick = [&] { solo.tick(); };
+    REQUIRE(pump_until(main, [&] { return solo.m_room.in_room(); }, std::chrono::seconds(3), tick));
+
+    // Два отказа подряд: поток открывается заново без нового запроса к источнику.
+    solo.m_player.m_forbidden_loads = 2;
+    media_item_t item;
+    item.m_source = "fake";
+    item.m_locator = "fake:flaky";
+    item.m_duration = 100;
+    solo.m_room.queue_add({item}, "end");
+    REQUIRE(pump_until(main, [&] { return solo.m_player.playing(); }, std::chrono::seconds(5), tick));
+    CHECK(solo.m_player.m_loads == 3);
+    CHECK(fake->resolved().size() == 1);
+
+    // Постоянные отказы: после быстрых повторов — новые ссылки от источника.
+    solo.m_player.m_forbidden_loads = 100;
+    media_item_t second = item;
+    second.m_locator = "fake:blocked";
+    solo.m_room.queue_add({second}, "play");
+    REQUIRE(pump_until(main, [&] {
+        const auto r = fake->resolved();
+        return std::count(r.begin(), r.end(), std::string("fake:blocked")) >= 2;
+    }, std::chrono::seconds(10), tick));
+    CHECK(solo.m_controller.phase() != client::local_phase_t::ready);
 }

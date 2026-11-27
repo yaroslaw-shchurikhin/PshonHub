@@ -21,6 +21,8 @@ constexpr int64_t k_align_cooldown_us = 1'000'000;
 constexpr double k_paused_align_tolerance = 0.25;
 constexpr double k_ready_tolerance = 0.6;
 constexpr int k_max_retries = 3;
+constexpr int k_max_fast_retries = 4;
+constexpr int64_t k_fast_retry_step_us = 300'000;
 constexpr int64_t k_live_edge_after_pause_us = 10'000'000;
 
 } // namespace
@@ -116,6 +118,9 @@ int64_t playback_controller_t::next_wakeup_ms(int64_t now_us) const {
     if (m_retry_at_us > 0) {
         wake = std::min(wake, std::max<int64_t>(0, (m_retry_at_us - now_us) / 1000));
     }
+    if (m_fast_retry_at_us > 0) {
+        wake = std::min(wake, std::max<int64_t>(0, (m_fast_retry_at_us - now_us) / 1000));
+    }
     if (m_optimistic) {
         wake = std::min(wake, std::max<int64_t>(0, (m_optimistic->m_until_us - now_us) / 1000));
     }
@@ -134,6 +139,8 @@ void playback_controller_t::start_item(const media_item_t& item, int64_t now_us)
     m_ended_reported = false;
     m_retries = 0;
     m_retry_at_us = 0;
+    m_fast_retries = 0;
+    m_fast_retry_at_us = 0;
     m_optimistic.reset();
     m_drift.reset();
     m_player.stop();
@@ -144,6 +151,7 @@ void playback_controller_t::resolve(const media_item_t& item, double start, bool
     if (m_resolve_cancel) {
         m_resolve_cancel->cancel();
     }
+    m_fast_retry_at_us = 0; // ссылки будут новыми — повтор старых не нужен
     if (!keep_phase) {
         m_phase = local_phase_t::resolving;
     }
@@ -170,6 +178,7 @@ void playback_controller_t::resolve(const media_item_t& item, double start, bool
             return;
         }
         m_request = std::move(*r);
+        m_fast_retries = 0;
         // За время разрешения шкала ушла вперёд — стартуем с актуальной позиции.
         const double now_pos = m_room.in_room() ? expected_position(m_room.server_now_ms()) : start;
         load_request(is_live() ? 0.0 : now_pos);
@@ -247,6 +256,7 @@ void playback_controller_t::handle_player_events(int64_t now_us) {
                 m_phase = local_phase_t::ready;
                 m_restart_pending = false;
                 m_retries = 0;
+                m_fast_retries = 0;
             }
             break;
         case player::player_event_kind_t::ended:
@@ -257,12 +267,20 @@ void playback_controller_t::handle_player_events(int64_t now_us) {
             break;
         case player::player_event_kind_t::failed:
             // Истёкшие ссылки и сетевые ошибки — повторное получение потока.
+            if (event.m_http_forbidden && m_request && m_fast_retries < k_max_fast_retries) {
+                ++m_fast_retries;
+                m_fast_retry_at_us = now_us + k_fast_retry_step_us * m_fast_retries;
+                m_phase = local_phase_t::loading;
+                log::info(k_log, "HTTP 403 for {}, reopening the same stream ({}/{})", m_item_id, m_fast_retries,
+                          k_max_fast_retries);
+                break;
+            }
             if (m_item) {
                 m_media.invalidate(*m_item);
             }
             if (event.m_http_forbidden) {
                 // Свежие ссылки тоже отклоняются — дело не в истечении, объясняем возможную причину.
-                std::string reason = "Сервер видео отказал в доступе к потоку (HTTP 403).";
+                std::string reason = "Сервер видео отказал в доступе к потоку (HTTP 403), повторы не помогли.";
                 if (m_request && !m_request->m_access_hint.empty()) {
                     reason += " " + m_request->m_access_hint;
                 }
@@ -309,6 +327,10 @@ void playback_controller_t::update(int64_t now_us) {
 
     handle_player_events(now_us);
 
+    if (m_fast_retry_at_us > 0 && now_us >= m_fast_retry_at_us) {
+        m_fast_retry_at_us = 0;
+        load_request(is_live() ? 0.0 : expected_position(m_room.server_now_ms()));
+    }
     if (m_retry_at_us > 0 && now_us >= m_retry_at_us && m_item) {
         m_retry_at_us = 0;
         resolve(*m_item, m_retry_position, true);
@@ -551,6 +573,8 @@ void playback_controller_t::next() {
 void playback_controller_t::retry() {
     if (m_item) {
         m_retries = 0;
+        m_fast_retries = 0;
+        m_fast_retry_at_us = 0;
         m_media.invalidate(*m_item);
         resolve(*m_item, expected_position(m_room.server_now_ms()), false);
     }
