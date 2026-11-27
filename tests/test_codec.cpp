@@ -131,3 +131,29 @@ TEST_CASE("background settings round trip and forward compatibility") {
     CHECK_FALSE(is_asset_id(std::string(64, 'F')));
     CHECK_FALSE(is_asset_id(std::string(63, 'a')));
 }
+
+TEST_CASE("repeat and sponsor skipping settings: round trip and older servers") {
+    room_settings_t s;
+    s.m_name = "x";
+    s.m_repeat = repeat_t::one;
+    s.m_skip_sponsors = true;
+    auto parsed = parse_room_settings(json_t::parse(serialize(to_json(s))));
+    REQUIRE(parsed);
+    CHECK(parsed->m_repeat == repeat_t::one);
+    CHECK(parsed->m_skip_sponsors);
+
+    // Сервер до 0.3.1 этих полей не присылает — значения по умолчанию.
+    json_t old = to_json(s);
+    old.erase("repeat");
+    old.erase("skip_sponsors");
+    parsed = parse_room_settings(old);
+    REQUIRE(parsed);
+    CHECK(parsed->m_repeat == repeat_t::off);
+    CHECK_FALSE(parsed->m_skip_sponsors);
+
+    json_t bad = to_json(s);
+    bad["repeat"] = "forever";
+    CHECK_FALSE(parse_room_settings(bad));
+    CHECK(parse_repeat("all") == repeat_t::all);
+    CHECK_FALSE(parse_repeat(""));
+}

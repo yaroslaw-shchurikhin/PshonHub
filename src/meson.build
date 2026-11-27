@@ -128,6 +128,7 @@ client_core_lib = static_library('ph_client_core',
   'client/room_client.cpp',
   'client/media_service.cpp',
   'client/playback_controller.cpp',
+  'client/watch_history.cpp',
   dependencies : [net_dep, room_dep, sync_dep, media_dep])
 client_core_dep = declare_dependency(link_with : client_core_lib,
   dependencies : [net_dep, room_dep, sync_dep, media_dep])

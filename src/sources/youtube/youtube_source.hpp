@@ -1,6 +1,7 @@
 #pragma once
 
 #include "media/source.hpp"
+#include "net/http_client.hpp"
 #include "tools/ytdlp.hpp"
 
 #include <nlohmann/json.hpp>
@@ -16,7 +17,8 @@ namespace ph::sources {
 // https://www.youtube.com/watch?v=<id>; плейлисты разворачиваются в отдельные элементы.
 class youtube_source_t final : public media::source_t {
 public:
-    explicit youtube_source_t(std::shared_ptr<tools::ytdlp_t> ytdlp);
+    // http — для отрезков SponsorBlock (nullptr — без них).
+    explicit youtube_source_t(std::shared_ptr<tools::ytdlp_t> ytdlp, net::http_client_t* http = nullptr);
 
     const media::source_info_t& info() const override { return m_info; }
     bool accepts(std::string_view input) const override;
@@ -28,6 +30,13 @@ public:
                                                          const media::playback_preferences_t& prefs,
                                                          const media::source_context_t& ctx) override;
     void invalidate(const media_item_t& item) override;
+    // Рекламные вставки и прочее из SponsorBlock. Запрос по 4 первым символам SHA-256 от id видео:
+    // сервис не узнаёт, какое именно видео смотрят.
+    result_t<std::vector<media::skip_segment_t>> skip_segments(const media_item_t& item,
+                                                               const media::source_context_t& ctx) override;
+    // Разбор ответа SponsorBlock — открыт для тестов.
+    static std::vector<media::skip_segment_t> parse_sponsorblock(std::string_view body, std::string_view video_id);
+    std::optional<media_item_t> quick_item(std::string_view input) const override;
 
     // Разбор ссылок — открыт для тестов.
     static std::optional<std::string> video_id(std::string_view input);
@@ -51,6 +60,12 @@ private:
     std::shared_ptr<tools::ytdlp_t> m_ytdlp;
     std::mutex m_mutex;
     std::map<std::string, cached_t> m_cache;
+    net::http_client_t* m_http = nullptr;
+    struct cached_segments_t {
+        std::vector<media::skip_segment_t> m_segments;
+        int64_t m_valid_until_ms = 0;
+    };
+    std::map<std::string, cached_segments_t> m_segments_cache;
 };
 
 } // namespace ph::sources

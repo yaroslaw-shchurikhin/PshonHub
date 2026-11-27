@@ -8,6 +8,8 @@
 #include "sources/local/local_source.hpp"
 
 #include <format>
+#include <fstream>
+#include <iterator>
 #include <random>
 
 namespace ph::ui {
@@ -69,6 +71,10 @@ app_t::app_t(paths_t paths, std::function<void()> wakeup) : m_paths(std::move(pa
     if (m_settings.m_display_name.empty()) {
         m_settings.m_display_name = std::format("Зритель {}", std::random_device{}() % 1000);
     }
+    if (std::ifstream in(m_paths.m_data / "history.json", std::ios::binary); in) {
+        const std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+        m_history = client::watch_history_t::from_json(protocol::json_t::parse(text, nullptr, false));
+    }
     build_services();
 }
 
@@ -94,7 +100,7 @@ void app_t::build_services() {
     m_deps = std::make_unique<tools::dependency_manager_t>(m_paths.m_data / "tools", m_paths.m_resources / "tools");
     apply_dependency_settings();
     m_ytdlp = std::make_shared<tools::ytdlp_t>([this] { return m_deps->ytdlp_config(); });
-    app::register_sources(m_registry, m_ytdlp);
+    app::register_sources(m_registry, m_ytdlp, &m_http);
     if (auto* local = dynamic_cast<sources::local_source_t*>(m_registry.find("local"))) {
         std::vector<std::filesystem::path> folders;
         for (const auto& f : m_settings.m_library_folders) {
@@ -134,6 +140,7 @@ void app_t::build_services() {
     hooks.m_preferences = [this] { return preferences(); };
     hooks.m_http_proxy_for = [this](const media_item_t& item) { return http_proxy_for(item); };
     hooks.m_on_error = [this](const std::string& message) { notify(message, toast_level_t::error); };
+    hooks.m_on_notice = [this](const std::string& message) { notify(message, toast_level_t::info); };
     m_playback = std::make_unique<client::playback_controller_t>(*m_room, *m_player, *m_media, std::move(hooks));
     sync::drift_config_t drift;
     drift.m_dead_zone = m_settings.m_sync_dead_zone;
@@ -172,6 +179,7 @@ void app_t::tick(int64_t now_us) {
     m_was_owner = owner;
     update_asset_endpoint();
     m_playback->update(now_us);
+    record_history();
     const int64_t now_ms = now_us / 1000;
     while (!m_toasts.empty() && m_toasts.front().m_until_ms < now_ms) {
         m_toasts.pop_front();
@@ -311,6 +319,12 @@ void app_t::add_input(const std::string& text, std::string_view mode) {
         notify("Сначала войдите в комнату", toast_level_t::warning);
         return;
     }
+    if (m_room->server_supports("queue_update") && m_room->can_edit_queue()) {
+        if (auto quick = m_media->quick_item(input)) {
+            add_instantly(input, std::move(*quick), mode);
+            return;
+        }
+    }
     const uint64_t id = m_next_add++;
     m_pending_adds.push_back({id, nullptr, time::steady_ms()});
     const std::string mode_copy(mode);
@@ -335,6 +349,106 @@ void app_t::add_input(const std::string& text, std::string_view mode) {
             pending.m_cancel = std::move(cancel);
         }
     }
+}
+
+bool app_t::add_external_link(std::string_view text) {
+    if (text.size() > protocol::limits::k_max_locator) {
+        return false;
+    }
+    const std::string link = client::normalize_link(text);
+    if (link.empty() || link.find_first_of("\r\n") != std::string::npos || !m_registry.match(link)) {
+        return false;
+    }
+    add_input(link, "end");
+    return true;
+}
+
+// Элемент попадает в очередь сразу (ссылка и превью), а заголовок, автор и длительность
+// приходят следом сообщением queue_update: разбор видео через yt-dlp занимает секунды.
+void app_t::add_instantly(const std::string& input, media_item_t placeholder, std::string_view mode) {
+    m_room->queue_add({placeholder}, mode);
+    const uint64_t id = m_next_add++;
+    auto cancel = m_media->resolve_input(input, [this, id, placeholder, alive = m_alive](
+                                                    result_t<std::vector<media_item_t>> items) {
+        if (!*alive) {
+            return;
+        }
+        std::erase_if(m_background_adds, [id](const background_add_t& b) { return b.m_id == id; });
+        if (items && items->size() == 1) {
+            media_item_t update = std::move(items->front());
+            update.m_source = placeholder.m_source;
+            update.m_locator = placeholder.m_locator;
+            m_room->queue_update(update);
+            return;
+        }
+        notify(items ? std::string("Ссылка ведёт не на одно видео") : items.error().m_message, toast_level_t::error);
+        // Заготовка без сведений не нужна: убираем свои элементы с этим адресом, у которых
+        // заголовок так и остался ссылкой.
+        for (const auto& item : m_room->room().m_queue.m_items) {
+            if (item.m_source == placeholder.m_source && item.m_locator == placeholder.m_locator &&
+                item.m_added_by == m_room->member_id() && item.m_title == item.m_locator) {
+                m_room->queue_remove(item.m_id);
+            }
+        }
+    });
+    m_background_adds.push_back({id, std::move(cancel)});
+}
+
+void app_t::record_history() {
+    const media_item_t* item = m_room->in_room() ? m_room->current_item() : nullptr;
+    if (!item) {
+        return;
+    }
+    std::string seen = m_room->room().m_room_id + '\n' + item->m_id + '\n' + item->m_title;
+    if (seen == m_history_seen) {
+        return;
+    }
+    m_history_seen = std::move(seen);
+    if (m_history.record(m_room->room().m_room_id, *item, time::system_ms())) {
+        save_history();
+    }
+}
+
+void app_t::save_history() {
+    // Запись — в пуле потоков; при нескольких подряд побеждает последняя версия.
+    auto text = std::make_shared<std::string>(m_history.to_json().dump(1));
+    const uint64_t generation = ++m_history_generation;
+    m_pool.submit([writer = m_history_writer, text, generation, file = m_paths.m_data / "history.json"] {
+        std::lock_guard lock(writer->m_mutex);
+        if (generation <= writer->m_written) {
+            return;
+        }
+        writer->m_written = generation;
+        std::error_code ec;
+        std::filesystem::create_directories(file.parent_path(), ec);
+        const auto temp = std::filesystem::path(file).concat(".tmp");
+        {
+            std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+            out << *text;
+            if (!out) {
+                log::warn(k_log, "cannot write {}", path_to_utf8(temp));
+                return;
+            }
+        }
+        std::filesystem::rename(temp, file, ec);
+        if (ec) {
+            log::warn(k_log, "cannot save watch history: {}", ec.message());
+        }
+    });
+}
+
+const std::vector<client::history_entry_t>& app_t::history() const {
+    return m_history.entries(m_room->room().m_room_id);
+}
+
+void app_t::forget_history_item(const media_item_t& item) {
+    m_history.remove(m_room->room().m_room_id, item.m_source, item.m_locator);
+    save_history();
+}
+
+void app_t::clear_history() {
+    m_history.clear(m_room->room().m_room_id);
+    save_history();
 }
 
 int64_t app_t::adding_elapsed_ms() const {

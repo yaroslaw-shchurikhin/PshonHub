@@ -124,7 +124,10 @@ public:
     fake_source_t() {
         m_info.m_id = "fake";
         m_info.m_display_name = "Fake";
-        m_info.m_caps = {media::capability_t::seek};
+        m_info.m_caps = {media::capability_t::seek, media::capability_t::skip_segments};
+    }
+    result_t<std::vector<media::skip_segment_t>> skip_segments(const media_item_t&, const media::source_context_t&) override {
+        return std::vector<media::skip_segment_t>{{30.0, 45.0, "sponsor"}};
     }
     const media::source_info_t& info() const override { return m_info; }
     bool accepts(std::string_view input) const override { return input.starts_with("fake:"); }
@@ -398,4 +401,67 @@ TEST_CASE("HTTP 403 reopens the same stream quickly before fetching new links") 
         return std::count(r.begin(), r.end(), std::string("fake:blocked")) >= 2;
     }, std::chrono::seconds(10), tick));
     CHECK(solo.m_controller.phase() != client::local_phase_t::ready);
+}
+
+TEST_CASE("placeholder item gets its metadata later through queue_update") {
+    task_queue_t main;
+    worker_pool_t pool(1);
+    media::source_registry_t registry;
+    registry.add(std::make_unique<fake_source_t>());
+    participant_t solo(main, registry, pool);
+    solo.m_room.connect("local", [&](client::transport_t::callbacks_t cb) {
+        return client::make_local_transport(main, std::move(cb));
+    }, "Solo");
+    solo.m_room.create_room({});
+    const auto tick = [&] { solo.tick(); };
+    REQUIRE(pump_until(main, [&] { return solo.m_room.in_room(); }, std::chrono::seconds(3), tick));
+    CHECK(solo.m_room.server_supports("queue_update"));
+    CHECK(solo.m_room.server_supports("repeat"));
+    CHECK_FALSE(solo.m_room.server_supports("time_travel"));
+
+    media_item_t placeholder;
+    placeholder.m_source = "fake";
+    placeholder.m_locator = "fake:later";
+    solo.m_room.queue_add({placeholder}, "end");
+    REQUIRE(pump_until(main, [&] { return solo.m_room.current_item() != nullptr; }, std::chrono::seconds(3), tick));
+    CHECK(solo.m_room.current_item()->m_title == "fake:later");
+
+    media_item_t update = placeholder;
+    update.m_title = "Название пришло";
+    update.m_duration = 321;
+    solo.m_room.queue_update(update);
+    REQUIRE(pump_until(main, [&] { return solo.m_room.current_item()->m_title == "Название пришло"; },
+                       std::chrono::seconds(3), tick));
+    CHECK(solo.m_room.current_item()->m_duration == doctest::Approx(321));
+}
+
+TEST_CASE("sponsor segment is skipped for the whole room when enabled") {
+    task_queue_t main;
+    worker_pool_t pool(1);
+    media::source_registry_t registry;
+    registry.add(std::make_unique<fake_source_t>());
+    participant_t solo(main, registry, pool);
+    solo.m_room.connect("local", [&](client::transport_t::callbacks_t cb) {
+        return client::make_local_transport(main, std::move(cb));
+    }, "Solo");
+    solo.m_room.create_room({});
+    const auto tick = [&] { solo.tick(); };
+    REQUIRE(pump_until(main, [&] { return solo.m_room.in_room(); }, std::chrono::seconds(3), tick));
+    solo.m_room.update_settings({{"skip_sponsors", true}});
+    media_item_t item;
+    item.m_source = "fake";
+    item.m_locator = "fake:sponsored";
+    item.m_duration = 100;
+    solo.m_room.queue_add({item}, "end");
+    REQUIRE(pump_until(main, [&] { return solo.m_player.playing(); }, std::chrono::seconds(5), tick));
+    REQUIRE(pump_until(main, [&] { return !solo.m_controller.skip_segments().empty(); }, std::chrono::seconds(3), tick));
+
+    // Перемотка в начало вставки — комната перескакивает на её конец.
+    solo.m_controller.seek(31);
+    REQUIRE(pump_until(main, [&] { return solo.m_room.room().m_playback.m_timeline.m_position >= 44.9; },
+                       std::chrono::seconds(3), tick));
+    // Назад внутрь уже пропущенной вставки — пользователь так решил, повторно не перематываем.
+    solo.m_controller.seek(35);
+    pump_until(main, [] { return false; }, std::chrono::milliseconds(400), tick);
+    CHECK(solo.m_room.room().m_playback.m_timeline.m_position < 40);
 }

@@ -33,7 +33,7 @@ struct window_requests_t {
     ImVec2 m_video_size_px{0, 0};    // нужный размер текстуры видео
 };
 
-enum class sidebar_tab_t { queue, search, members };
+enum class sidebar_tab_t { queue, search, history, members };
 enum class settings_tab_t { general, playback, network, sync, pip, dependencies, diagnostics };
 
 struct main_ui_state_t {

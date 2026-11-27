@@ -17,7 +17,7 @@ public:
     result_t<media::playback_request_t> resolve_playback(const media_item_t& item,
                                                          const media::playback_preferences_t& prefs,
                                                          const media::source_context_t& ctx) override;
-    // необязательно: search(), invalidate()
+    // необязательно: search(), invalidate(), quick_item(), skip_segments()
 };
 ```
 
@@ -25,7 +25,7 @@ public:
 
 - `info().m_id` — стабильная строка, она уходит в протокол как `media_item_t::m_source`. Не меняйте её.
 - `m_caps` честно перечисляет возможности (`search`, `playlists`, `live`, `seek`, `quality`,
-  `audio_tracks`, `subtitles`, `network`, `local_files`). Интерфейс показывает элементы управления по ним.
+  `audio_tracks`, `subtitles`, `network`, `local_files`, `skip_segments`). Интерфейс показывает элементы управления по ним.
 - Локатор (`m_locator`) — **канонический публичный** адрес (по нему любой участник получит поток сам).
   Никаких временных URL, cookies, токенов: они уходят на сервер и другим участникам.
 - Временные потоки, заголовки и прочее живут только в `playback_request_t` (никогда не покидает клиент).
@@ -33,6 +33,12 @@ public:
   во все сетевые операции. Внутренний кэш защищайте мьютексом.
 - Ошибки возвращайте как `make_error(errc_t::..., "понятное пользователю сообщение")`.
 - Если потоки могут протухать (HTTP 403), реализуйте `invalidate()` — контроллер вызовет его перед повтором.
+- `quick_item()` — элемент без сети (как `accepts()`, вызывается в GUI-потоке): локатор и, если можно,
+  превью. Тогда видео появляется в очереди сразу, а сведения из `resolve_input` приходят следом.
+  Для плейлистов и всего, что нельзя назвать без сети, возвращайте `nullopt`.
+- `skip_segments()` (возможность `skip_segments`) — отрезки, которые комната пропускает, если владелец
+  включил пропуск вставок. Главы кладите в `playback_request_t::m_chapters` (у yt-dlp это делает
+  `build_playback_request`).
 
 Если сайт поддерживается yt-dlp, используйте `tools::ytdlp_t` и общий помощник
 `sources::build_playback_request()` (выбор потоков, качества, аудиодорожек, субтитров) — как в

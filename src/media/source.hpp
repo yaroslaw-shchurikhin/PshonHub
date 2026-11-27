@@ -28,6 +28,7 @@ enum class capability_t : uint32_t {
     auth = 1u << 8,
     network = 1u << 9,      // работает через сеть (к нему применим прокси)
     local_files = 1u << 10, // контент должен быть у каждого участника локально
+    skip_segments = 1u << 11, // отрезки для пропуска (рекламные вставки и т. п.), см. skip_segments()
 };
 
 class capabilities_t {
@@ -71,6 +72,22 @@ struct subtitle_option_t {
     bool m_automatic = false;
 };
 
+// Глава видео (по данным площадки).
+struct chapter_t {
+    double m_start = 0;
+    double m_end = 0;
+    std::string m_title;
+    bool operator==(const chapter_t&) const = default;
+};
+
+// Отрезок, который комната пропускает (рекламная вставка, напоминание подписаться и т. п.).
+struct skip_segment_t {
+    double m_start = 0;
+    double m_end = 0;
+    std::string m_category; // "sponsor", "selfpromo", "interaction"
+    bool operator==(const skip_segment_t&) const = default;
+};
+
 enum class stream_kind_t { combined, video, audio };
 
 struct stream_t {
@@ -98,6 +115,7 @@ struct playback_request_t {
     // Подсказка источника на случай, когда сервер видео отказывает в доступе (HTTP 403)
     // даже к только что полученной ссылке.
     std::string m_access_hint;
+    std::vector<chapter_t> m_chapters;
 };
 
 struct playback_preferences_t {
@@ -131,6 +149,14 @@ public:
     // Строка пользователя -> элементы очереди (одно видео или содержимое плейлиста).
     virtual result_t<std::vector<media_item_t>> resolve_input(std::string_view input, const source_context_t& ctx) = 0;
 
+    // Элемент очереди сразу, без сети (как accepts(): быстро, можно вызывать из GUI-потока):
+    // локатор и, если можно, превью. Заголовок и прочее уточнит resolve_input. nullopt —
+    // источник так не умеет или ввод — не одиночное видео (например, плейлист).
+    virtual std::optional<media_item_t> quick_item(std::string_view input) const {
+        (void)input;
+        return std::nullopt;
+    }
+
     virtual result_t<std::vector<media_item_t>> search(std::string_view query, size_t limit,
                                                        const source_context_t& ctx) {
         (void)query;
@@ -143,6 +169,13 @@ public:
     virtual result_t<playback_request_t> resolve_playback(const media_item_t& item,
                                                           const playback_preferences_t& prefs,
                                                           const source_context_t& ctx) = 0;
+
+    // Отрезки для пропуска (только при capability_t::skip_segments). Пустой список — нечего пропускать.
+    virtual result_t<std::vector<skip_segment_t>> skip_segments(const media_item_t& item, const source_context_t& ctx) {
+        (void)item;
+        (void)ctx;
+        return make_error(errc_t::unsupported, "источник не знает отрезков для пропуска");
+    }
 
     // Сбросить закэшированные потоки элемента (например, после ошибки HTTP 403).
     virtual void invalidate(const media_item_t& item) { (void)item; }

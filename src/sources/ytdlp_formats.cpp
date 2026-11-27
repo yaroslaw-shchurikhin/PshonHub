@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <format>
 #include <map>
 #include <set>
@@ -238,6 +239,35 @@ int64_t url_expiry_ms(std::string_view url) {
     return seconds * 1000;
 }
 
+std::vector<chapter_t> parse_chapters(const json& info, double duration) {
+    std::vector<chapter_t> chapters;
+    const auto it = info.find("chapters");
+    if (it == info.end() || !it->is_array()) {
+        return chapters;
+    }
+    for (const auto& c : *it) {
+        if (!c.is_object() || chapters.size() >= 500) {
+            continue;
+        }
+        chapter_t chapter;
+        chapter.m_start = json_number(c, "start_time");
+        chapter.m_end = json_number(c, "end_time");
+        chapter.m_title = str::truncate_utf8(json_string(c, "title"), 200);
+        // Отбрасываем некорректные и выходящие за длительность главы.
+        if (!std::isfinite(chapter.m_start) || !std::isfinite(chapter.m_end) || chapter.m_start < 0 ||
+            chapter.m_end <= chapter.m_start || (duration > 0 && chapter.m_start >= duration)) {
+            continue;
+        }
+        chapters.push_back(std::move(chapter));
+    }
+    std::ranges::sort(chapters, {}, &chapter_t::m_start);
+    // Одна глава на всё видео ничего не добавляет к полосе перемотки.
+    if (chapters.size() < 2) {
+        chapters.clear();
+    }
+    return chapters;
+}
+
 result_t<playback_request_t> build_playback_request(const json& info, const playback_preferences_t& prefs) {
     const auto formats = collect_formats(info);
     if (formats.empty()) {
@@ -248,6 +278,7 @@ result_t<playback_request_t> build_playback_request(const json& info, const play
     request.m_duration = json_number(info, "duration");
     request.m_is_live = json_bool(info, "is_live") || json_string(info, "live_status") == "is_live";
     request.m_seekable = !request.m_is_live;
+    request.m_chapters = parse_chapters(info, request.m_duration);
 
     // Список качеств.
     std::map<std::pair<int, int>, quality_option_t, std::greater<>> qualities;

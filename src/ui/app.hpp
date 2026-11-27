@@ -4,6 +4,7 @@
 #include "client/media_service.hpp"
 #include "client/playback_controller.hpp"
 #include "client/room_client.hpp"
+#include "client/watch_history.hpp"
 #include "config/settings.hpp"
 #include "core/task_queue.hpp"
 #include "core/worker_pool.hpp"
@@ -20,6 +21,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -102,12 +104,20 @@ public:
 
     // Очередь и поиск
     void add_input(const std::string& text, std::string_view mode);
+    // Ссылка извне поля ввода (вставка из буфера обмена, перетаскивание на окно): добавляется
+    // в конец очереди, если её распознаёт какой-либо источник. Иначе — false, без сообщений.
+    bool add_external_link(std::string_view text);
     bool adding() const { return !m_pending_adds.empty(); }
     int64_t adding_elapsed_ms() const; // сколько ждёт самая старая операция добавления
     void cancel_adding();
     void add_items(const std::vector<media_item_t>& items, std::string_view mode);
     void run_search();
     search_state_t& search() { return m_search; }
+
+    // История просмотров текущей комнаты (локальная, новые — первыми).
+    const std::vector<client::history_entry_t>& history() const;
+    void forget_history_item(const media_item_t& item);
+    void clear_history();
 
     // Воспроизведение (локально)
     void set_volume(double volume);
@@ -138,6 +148,7 @@ public:
     std::string mpv_version() const;
 
 private:
+    void add_instantly(const std::string& input, media_item_t placeholder, std::string_view mode);
     void build_services();
     void update_asset_endpoint();
     void on_room_error(const std::string& code, const std::string& message);
@@ -185,6 +196,22 @@ private:
         int64_t m_started_ms = 0;
     };
     std::vector<pending_add_t> m_pending_adds;
+    // Уточнение сведений об уже добавленных элементах (см. add_instantly).
+    struct background_add_t {
+        uint64_t m_id = 0;
+        std::shared_ptr<cancel_source_t> m_cancel;
+    };
+    std::vector<background_add_t> m_background_adds;
+    client::watch_history_t m_history;
+    std::string m_history_seen; // комната, элемент и заголовок, уже записанные в историю
+    struct history_writer_t {
+        std::mutex m_mutex;
+        uint64_t m_written = 0;
+    };
+    std::shared_ptr<history_writer_t> m_history_writer = std::make_shared<history_writer_t>();
+    uint64_t m_history_generation = 0;
+    void record_history();
+    void save_history();
     uint64_t m_next_add = 1;
     std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
 };

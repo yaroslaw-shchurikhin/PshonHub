@@ -39,6 +39,8 @@ inline constexpr size_t k_max_origin = 512;
 enum class visibility_t { public_room, private_room };
 enum class buffering_policy_t { pause_all, continue_playback };
 enum class role_t { owner, member };
+// Повтор: всей очереди (после последнего — снова первый) или текущего элемента.
+enum class repeat_t { off, all, one };
 
 // Причина удержания воспроизведения сервером.
 enum class hold_t { none, loading, buffering };
@@ -98,6 +100,9 @@ struct room_settings_t {
     permissions_t m_default_perms;
     bool m_auto_advance = true;
     bool m_has_owner_key = false; // задан ли ключ владельца (сам ключ не передаётся)
+    repeat_t m_repeat = repeat_t::off;
+    // Пропускать рекламные вставки и т. п. (отрезки берут клиенты у источника, например SponsorBlock).
+    bool m_skip_sponsors = false;
     background_t m_background;
     bool operator==(const room_settings_t&) const = default;
 };
@@ -136,6 +141,7 @@ struct room_snapshot_t {
 const char* to_string(visibility_t value);
 const char* to_string(buffering_policy_t value);
 const char* to_string(role_t value);
+const char* to_string(repeat_t value);
 const char* to_string(hold_t value);
 const char* to_string(member_state_t value);
 const char* to_string(background_kind_t value);
@@ -148,6 +154,7 @@ bool is_asset_id(std::string_view id);
 std::optional<visibility_t> parse_visibility(std::string_view text);
 std::optional<buffering_policy_t> parse_buffering_policy(std::string_view text);
 std::optional<role_t> parse_role(std::string_view text);
+std::optional<repeat_t> parse_repeat(std::string_view text);
 std::optional<hold_t> parse_hold(std::string_view text);
 std::optional<member_state_t> parse_member_state(std::string_view text);
 

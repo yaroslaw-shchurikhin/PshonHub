@@ -38,6 +38,22 @@ void circular_arrow(ImDrawList* dl, ImVec2 m, float s, ImU32 col, bool forward, 
     dl->AddTriangleFilled(ImVec2(tip.x + dir * d, tip.y), ImVec2(tip.x - dir * d * 0.6f, tip.y - d), ImVec2(tip.x - dir * d * 0.6f, tip.y + d), col);
 }
 
+// Наконечник стрелки в точке tip, направленный по (dx, dy) — единичному вектору.
+void arrow_head(ImDrawList* dl, ImVec2 tip, float dx, float dy, float size, ImU32 col) {
+    const ImVec2 back(tip.x - dx * size, tip.y - dy * size);
+    dl->AddTriangleFilled(tip, ImVec2(back.x - dy * size * 0.7f, back.y + dx * size * 0.7f),
+                          ImVec2(back.x + dy * size * 0.7f, back.y - dx * size * 0.7f), col);
+}
+
+void repeat_loop(ImDrawList* dl, ImVec2 m, float s, ImU32 col, float t) {
+    const ImVec2 top[] = {at(m, s, 0.20f, 0.58f), at(m, s, 0.20f, 0.34f), at(m, s, 0.70f, 0.34f)};
+    dl->AddPolyline(top, 3, col, t);
+    arrow_head(dl, at(m, s, 0.84f, 0.34f), 1.0f, 0.0f, s * 0.15f, col);
+    const ImVec2 bottom[] = {at(m, s, 0.80f, 0.42f), at(m, s, 0.80f, 0.66f), at(m, s, 0.30f, 0.66f)};
+    dl->AddPolyline(bottom, 3, col, t);
+    arrow_head(dl, at(m, s, 0.16f, 0.66f), -1.0f, 0.0f, s * 0.15f, col);
+}
+
 } // namespace
 
 
@@ -205,6 +221,39 @@ void draw_icon(ImDrawList* dl, icon_t icon, ImVec2 m, float s, ImU32 col) {
         dl->AddCircleFilled(at(m, s, 0.5f, 0.70f), s * 0.045f, col);
         break;
     }
+    case icon_t::repeat:
+        repeat_loop(dl, m, s, col, t);
+        break;
+    case icon_t::repeat_one: {
+        repeat_loop(dl, m, s, col, t);
+        const char* label = "1";
+        ImFont* font = ImGui::GetFont();
+        const float fs = s * 0.34f;
+        const ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, label);
+        dl->AddText(font, fs, ImVec2(m.x + (s - ts.x) * 0.5f, m.y + (s - ts.y) * 0.5f), col, label);
+        break;
+    }
+    case icon_t::shuffle: {
+        const ImVec2 a[] = {at(m, s, 0.16f, 0.32f), at(m, s, 0.36f, 0.32f), at(m, s, 0.62f, 0.68f), at(m, s, 0.72f, 0.68f)};
+        dl->AddPolyline(a, 4, col, t);
+        arrow_head(dl, at(m, s, 0.86f, 0.68f), 1.0f, 0.0f, s * 0.15f, col);
+        const ImVec2 b[] = {at(m, s, 0.16f, 0.68f), at(m, s, 0.36f, 0.68f), at(m, s, 0.62f, 0.32f), at(m, s, 0.72f, 0.32f)};
+        dl->AddPolyline(b, 4, col, t);
+        arrow_head(dl, at(m, s, 0.86f, 0.32f), 1.0f, 0.0f, s * 0.15f, col);
+        break;
+    }
+    case icon_t::history: {
+        const ImVec2 c = at(m, s, 0.52f, 0.52f);
+        const float r = s * 0.32f;
+        const float a0 = k_pi * 0.95f;
+        dl->PathArcTo(c, r, a0, a0 + k_pi * 1.75f, 28);
+        dl->PathStroke(col, t);
+        const ImVec2 tip(c.x + std::cos(a0) * r, c.y + std::sin(a0) * r);
+        arrow_head(dl, ImVec2(tip.x, tip.y + s * 0.06f), 0.0f, 1.0f, s * 0.13f, col);
+        dl->AddLine(c, at(m, s, 0.52f, 0.32f), col, t);
+        dl->AddLine(c, at(m, s, 0.66f, 0.60f), col, t);
+        break;
+    }
     }
 }
 
@@ -243,7 +292,7 @@ bool icon_button(const char* id, icon_t icon, const icon_button_options_t& o) {
 }
 
 std::optional<double> seek_bar(const char* id, seek_bar_state_t& state, double position, double duration,
-                               double buffered_until, bool enabled, float height) {
+                               double buffered_until, bool enabled, float height, const seek_marks_t& marks) {
     const float h = scaled(height);
     const ImVec2 pos = ImGui::GetCursorScreenPos();
     const float width = ImGui::GetContentRegionAvail().x;
@@ -273,11 +322,30 @@ std::optional<double> seek_bar(const char* id, seek_bar_state_t& state, double p
         if (buffered_until > position) {
             dl->AddRectFilled(a, ImVec2(pos.x + width * frac(buffered_until), b.y), color(ImVec4(1, 1, 1, 0.38f)), track_h);
         }
+        for (const auto& segment : marks.m_segments) {
+            dl->AddRectFilled(ImVec2(pos.x + width * frac(segment.m_start), a.y), ImVec2(pos.x + width * frac(segment.m_end), b.y),
+                              color(p.m_success, 0.85f));
+        }
         const float x = pos.x + width * frac(shown);
         dl->AddRectFilled(a, ImVec2(x, b.y), color(p.m_accent), track_h);
-        if ((hovered || state.m_dragging) && enabled) {
-            dl->AddCircleFilled(ImVec2(x, cy), scaled(tok::seek_knob), color(ImVec4(1, 1, 1, 1)), 20);
-            const std::string label = str::format_duration(state.m_dragging ? state.m_drag_value : mouse_value);
+        // Разрывы между главами — поверх заливки, как на YouTube.
+        for (size_t i = 1; i < marks.m_chapters.size(); ++i) {
+            const float cx = pos.x + width * frac(marks.m_chapters[i].m_start);
+            const float half = scaled(tok::seek_chapter_gap) * 0.5f;
+            dl->AddRectFilled(ImVec2(cx - half, a.y - 1.0f), ImVec2(cx + half, b.y + 1.0f), color(p.m_bg));
+        }
+        if ((hovered || state.m_dragging) && (enabled || !marks.m_chapters.empty())) {
+            const double at_value = state.m_dragging ? state.m_drag_value : mouse_value;
+            if (enabled) {
+                dl->AddCircleFilled(ImVec2(x, cy), scaled(tok::seek_knob), color(ImVec4(1, 1, 1, 1)), 20);
+            }
+            std::string label = str::format_duration(at_value);
+            for (auto it = marks.m_chapters.rbegin(); it != marks.m_chapters.rend(); ++it) {
+                if (at_value >= it->m_start) {
+                    label += " · " + it->m_title;
+                    break;
+                }
+            }
             ImGui::SetTooltip("%s", label.c_str());
         }
     }

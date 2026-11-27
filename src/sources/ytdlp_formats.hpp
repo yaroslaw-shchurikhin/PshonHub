@@ -15,6 +15,9 @@ result_t<media::playback_request_t> build_playback_request(const nlohmann::json&
                                                            const media::playback_preferences_t& prefs);
 
 // Метаданные элемента очереди из JSON yt-dlp.
+// Главы из сведений yt-dlp (поле chapters): проверенные и отсортированные; меньше двух — пусто.
+std::vector<media::chapter_t> parse_chapters(const nlohmann::json& info, double duration);
+
 media_item_t item_from_info(const nlohmann::json& info, std::string source, std::string locator);
 
 // Время истечения ссылки по параметру expire=<unix> (googlevideo и подобные), мс; 0 — нет.

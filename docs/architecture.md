@@ -47,7 +47,7 @@ graph TD
 | sources | `src/sources/*` | модули источников, каждый — своя библиотека |
 | player | `src/player` | интерфейсы `player_t` и `gl_video_output_t`, бэкенд libmpv |
 | config | `src/config` | настройки, устойчивое чтение, атомарная запись |
-| client | `src/client` | транспорт (WebSocket или встроенный сервер), `room_client_t`, `media_service_t`, `playback_controller_t`, `asset_service_t` (загрузка и кэш изображений фона) |
+| client | `src/client` | транспорт (WebSocket или встроенный сервер), `room_client_t`, `media_service_t`, `playback_controller_t` (в т.ч. пропуск вставок), `asset_service_t` (загрузка и кэш изображений фона), `watch_history_t` (локальная история просмотров по комнатам) |
 | platform | `src/platform` | каталоги, PiP поверх полноэкранных окон, глобальные клавиши, возможности оконной системы |
 | ui | `src/ui` | окна SDL3, общий GL-контекст, ImGui, система тем (`theme.hpp`), виджеты, представления, миниатюры, фон комнаты (`backdrop_t`), самотест |
 
@@ -68,6 +68,8 @@ graph TD
 
 1. Пользователь добавляет ссылку → `media_service_t` находит модуль (`source_t::accepts`) → в пуле
    `resolve_input` → элементы с **публичным локатором** отправляются на сервер (`queue_add`).
+   Если сервер поддерживает `queue_update`, а модуль умеет `quick_item` (одиночное видео YouTube),
+   заготовка уходит сразу, а сведения — следом сообщением `queue_update` (ADR 0013).
 2. Сервер назначает id, при необходимости запускает элемент с удержанием `loading` и рассылает `playback`.
 3. У каждого клиента `playback_controller_t` видит новый текущий элемент → `resolve_playback` своим
    модулем-источником (свои потоки, свой прокси, своё качество) → `player_t::load` на паузе.

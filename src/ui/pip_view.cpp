@@ -91,7 +91,8 @@ void draw_pip_window(app_t& app, pip_ui_state_t& state, const video_frame_t& fra
         if (!live) {
             const auto& st = app.player().status();
             if (auto target = seek_bar("##pip_seek", state.m_seek, pb.display_position(now_us), pb.duration(),
-                                       st.m_position + st.m_cache_seconds, control && pb.can_seek(), 14)) {
+                                       st.m_position + st.m_cache_seconds, control && pb.can_seek(), 14,
+                                       {pb.chapters(), pb.skip_segments()})) {
                 pb.seek(*target);
             }
         }

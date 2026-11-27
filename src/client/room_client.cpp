@@ -253,6 +253,15 @@ void room_client_t::handle_message(const std::string& text) {
     }
     if (type == msg::k_welcome) {
         m_welcomed = true;
+        m_server_features.clear();
+        field_reader_t r(j);
+        if (const json_t* features = r.array("features", 32, false)) {
+            for (const auto& feature : *features) {
+                if (feature.is_string() && feature.get_ref<const std::string&>().size() <= 32) {
+                    m_server_features.push_back(feature.get<std::string>());
+                }
+            }
+        }
         m_state = connection_state_t::connected;
         m_reconnect_attempt = 0;
         m_burst_pings = k_burst_count;
@@ -586,6 +595,26 @@ void room_client_t::queue_next() {
 
 void room_client_t::queue_clear() {
     send(make_message(msg::k_queue_clear));
+}
+
+void room_client_t::queue_update(const media_item_t& item) {
+    json_t m = make_message(msg::k_queue_update);
+    m["item"] = to_json(item);
+    send(m);
+}
+
+void room_client_t::queue_shuffle() {
+    send(make_message(msg::k_queue_shuffle));
+}
+
+void room_client_t::set_repeat(repeat_t mode) {
+    json_t m = make_message(msg::k_set_repeat);
+    m["mode"] = to_string(mode);
+    send(m);
+}
+
+bool room_client_t::server_supports(std::string_view feature) const {
+    return m_welcomed && std::ranges::find(m_server_features, feature) != m_server_features.end();
 }
 
 void room_client_t::update_settings(const json_t& changes) {

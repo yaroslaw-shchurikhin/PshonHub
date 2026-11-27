@@ -14,6 +14,8 @@
 
 #include <imgui_internal.h>
 
+#include <string_view>
+
 #include <SDL3/SDL.h>
 #include <imgui.h>
 #include <imgui_impl_opengl3.h>
@@ -538,6 +540,19 @@ void application_t::process_event(const SDL_Event& e) {
         ui::apply_theme(m_app->settings().m_theme, ui_scale_for(target->m_window, m_app->settings()));
         ImGui::SetCurrentContext(prev);
     }
+    // Ссылка или файл, перетащенные на окно, — в конец очереди.
+    if ((e.type == SDL_EVENT_DROP_TEXT || e.type == SDL_EVENT_DROP_FILE) && target == &m_main && e.drop.data) {
+        std::string_view text(e.drop.data);
+        text = text.substr(0, text.find_first_of("\r\n")); // из списка ссылок — первая
+        if (!m_app->room().in_room()) {
+            m_app->notify("Сначала войдите в комнату", ui::toast_level_t::warning);
+        } else if (m_app->add_external_link(text)) {
+            m_main_state.m_tab = ui::sidebar_tab_t::queue;
+        } else {
+            m_app->notify("Ссылка не распознана ни одним источником", ui::toast_level_t::warning);
+        }
+        m_main.m_dirty = true;
+    }
     ImGui::SetCurrentContext(target->m_imgui);
     ImGui_ImplSDL3_ProcessEvent(&e);
     target->touch(now_ms);
@@ -937,6 +952,70 @@ void application_t::selftest_step(int64_t now_ms) {
     case 17:
         m_app->settings().m_youtube_auth_browser = t.m_saved_auth_browser;
         if (elapsed > 300) {
+            ImGui::SetCurrentContext(m_main.m_imgui);
+            if (ImGui::GetCurrentContext()->OpenPopupStack.Size > 0) {
+                ImGui::ClosePopupToLevel(0, false);
+            }
+            m_main_state.m_settings_open = false;
+            next();
+        }
+        break;
+    case 18:
+        // Контекстное меню строки очереди: правый щелчок по первой строке списка.
+        if (elapsed > 500) {
+            ImGui::SetCurrentContext(m_main.m_imgui);
+            const ImGuiWindow* list = nullptr;
+            for (const ImGuiWindow* w : ImGui::GetCurrentContext()->Windows) {
+                if (std::string_view(w->Name).find("##queue_list") != std::string_view::npos && w->Active) {
+                    list = w;
+                }
+            }
+            if (!list) {
+                fail("queue list not found");
+                break;
+            }
+            const float row_y = list->Pos.y + ui::scaled(ui::tok::thumb_h) * 0.5f;
+            ImGuiIO& io = ImGui::GetIO();
+            io.AddMousePosEvent(list->Pos.x + list->Size.x * 0.3f, row_y);
+            io.AddMouseButtonEvent(ImGuiMouseButton_Right, true);
+            io.AddMouseButtonEvent(ImGuiMouseButton_Right, false);
+            // Образец письменностей из запасных шрифтов — виден на снимке во всплывающем сообщении.
+            m_app->notify("Шрифты: 𝗕𝗼𝗹𝗱 𝘐𝘵𝘢𝘭𝘪𝘤 𝔉𝔯𝔞𝔨 𝟏𝟐𝟑 ★ ♫ ✓ → 漢字 한글", ui::toast_level_t::info);
+            next();
+        }
+        break;
+    case 19:
+        if (elapsed > 800) {
+            ImGui::SetCurrentContext(m_main.m_imgui);
+            if (ImGui::GetCurrentContext()->OpenPopupStack.Size == 0) {
+                fail("queue context menu did not open");
+                break;
+            }
+            shot(false, "08-queue-menu.png");
+            next("queue context menu captured");
+        }
+        break;
+    case 20:
+        if (elapsed > 300) {
+            ImGui::SetCurrentContext(m_main.m_imgui);
+            ImGui::ClosePopupToLevel(0, false);
+            m_main_state.m_tab = ui::sidebar_tab_t::history;
+            next();
+        }
+        break;
+    case 21:
+        if (elapsed > 800) {
+            if (m_app->history().empty()) {
+                fail("watch history is empty");
+                break;
+            }
+            shot(false, "09-history.png");
+            next("history captured");
+        }
+        break;
+    case 22:
+        if (elapsed > 300) {
+            m_main_state.m_tab = ui::sidebar_tab_t::queue;
             t.m_step = 100;
         }
         break;

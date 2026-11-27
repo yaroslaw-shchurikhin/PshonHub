@@ -224,29 +224,47 @@ fonts_t load_fonts(ImFontAtlas* atlas, const std::filesystem::path& resource_dir
         cfg.OversampleH = 2;
         return atlas->AddFontFromFileTTF(path_to_utf8(file).c_str(), tok::font_body, &cfg);
     };
-    // Запасные шрифты для иероглифов и прочих письменностей. Глифы растеризуются по
-    // требованию (ImGui 1.92), поэтому крупный файл не раздувает атлас.
+    // Запасные шрифты: иероглифы, хангыль, символы и «стилизованные» буквы
+    // (Mathematical Alphanumeric Symbols — ими оформляют названия видео: 𝗕𝗼𝗹𝗱, 𝘐𝘵𝘢𝘭𝘪𝘤).
+    // Глифы растеризуются по требованию (ImGui 1.92), поэтому крупные файлы не раздувают атлас.
+    // Цветные эмодзи (sbix/COLR) растеризатор stb не рисует.
+    struct fallback_t {
+        const char* m_path;
+        int m_font_no; // номер начертания в коллекции .ttc
+    };
     static constexpr std::array k_fallbacks = {
 #if defined(__APPLE__)
-        "/System/Library/Fonts/Hiragino Sans GB.ttc",
-        "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+        fallback_t{"/System/Library/Fonts/Hiragino Sans GB.ttc", 0},
+        fallback_t{"/System/Library/Fonts/AppleSDGothicNeo.ttc", 0},
+        fallback_t{"/System/Library/Fonts/Apple Symbols.ttf", 0},
+        fallback_t{"/System/Library/Fonts/Supplemental/STIXTwoMath.otf", 0},
 #elif defined(_WIN32)
-        "C:\\Windows\\Fonts\\msyh.ttc",
-        "C:\\Windows\\Fonts\\malgun.ttf",
-        "C:\\Windows\\Fonts\\YuGothR.ttc",
+        fallback_t{"C:\\Windows\\Fonts\\msyh.ttc", 0},
+        fallback_t{"C:\\Windows\\Fonts\\malgun.ttf", 0},
+        fallback_t{"C:\\Windows\\Fonts\\YuGothR.ttc", 0},
+        fallback_t{"C:\\Windows\\Fonts\\seguisym.ttf", 0},
+        fallback_t{"C:\\Windows\\Fonts\\cambria.ttc", 1}, // Cambria Math
 #else
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+        fallback_t{"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0},
+        fallback_t{"/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 0},
+        fallback_t{"/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc", 0},
+        fallback_t{"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0},
+        fallback_t{"/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf", 0},
+        fallback_t{"/usr/share/fonts/truetype/noto/NotoSansMath-Regular.ttf", 0},
+        fallback_t{"/usr/share/fonts/noto/NotoSansMath-Regular.ttf", 0},
 #endif
     };
     // Файлы запасных шрифтов читаются один раз и разделяются между начертаниями.
-    static std::vector<std::vector<char>> fallback_data;
+    struct fallback_data_t {
+        std::vector<char> m_bytes;
+        int m_font_no = 0;
+    };
+    static std::vector<fallback_data_t> fallback_data;
     if (fallback_data.empty()) {
-        for (const char* path : k_fallbacks) {
-            std::ifstream in(path, std::ios::binary);
+        for (const auto& fallback : k_fallbacks) {
+            std::ifstream in(fallback.m_path, std::ios::binary);
             if (in) {
-                fallback_data.emplace_back(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+                fallback_data.push_back({{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()}, fallback.m_font_no});
             }
         }
     }
@@ -255,7 +273,8 @@ fonts_t load_fonts(ImFontAtlas* atlas, const std::filesystem::path& resource_dir
             ImFontConfig cfg;
             cfg.MergeMode = true;
             cfg.FontDataOwnedByAtlas = false;
-            atlas->AddFontFromMemoryTTF(data.data(), static_cast<int>(data.size()), tok::font_body, &cfg);
+            cfg.FontNo = data.m_font_no;
+            atlas->AddFontFromMemoryTTF(data.m_bytes.data(), static_cast<int>(data.m_bytes.size()), tok::font_body, &cfg);
         }
     };
 

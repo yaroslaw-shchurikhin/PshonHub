@@ -82,6 +82,28 @@ std::shared_ptr<cancel_source_t> media_service_t::resolve_input(std::string inpu
         std::move(callback));
 }
 
+std::optional<media_item_t> media_service_t::quick_item(std::string_view input) const {
+    const std::string link = normalize_link(input);
+    const media::source_t* source = m_registry.match(link);
+    return source ? source->quick_item(link) : std::nullopt;
+}
+
+std::shared_ptr<cancel_source_t> media_service_t::skip_segments(media_item_t item, segments_callback_t callback) {
+    using result_type = result_t<std::vector<media::skip_segment_t>>;
+    media::source_t* source = m_registry.find(item.m_source);
+    if (!source || !source->info().m_caps.has(media::capability_t::skip_segments)) {
+        callback(make_error(errc_t::unsupported, "источник не знает отрезков для пропуска"));
+        return std::make_shared<cancel_source_t>();
+    }
+    auto ctx = m_context_factory(*source);
+    return run<result_type>(
+        [source, item = std::move(item), ctx](const cancel_token_t& token) mutable -> result_type {
+            ctx.m_cancel = token;
+            return source->skip_segments(item, ctx);
+        },
+        std::move(callback));
+}
+
 std::shared_ptr<cancel_source_t> media_service_t::search(std::string source_id, std::string query, size_t limit,
                                                          items_callback_t callback) {
     using result_type = result_t<std::vector<media_item_t>>;

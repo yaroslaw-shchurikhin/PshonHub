@@ -323,3 +323,62 @@ TEST_CASE("unreadable browser profile folder is explained as a missing system pe
               .find("профиль") != std::string::npos);
 }
 #endif
+
+TEST_CASE("youtube quick item: instant placeholder for single videos only") {
+    auto tool = std::make_shared<tools::ytdlp_t>([] { return tools::ytdlp_config_t{}; });
+    youtube_source_t source(tool);
+    const auto item = source.quick_item("https://youtu.be/dQw4w9WgXcQ?si=abc");
+    REQUIRE(item);
+    CHECK(item->m_source == "youtube");
+    CHECK(item->m_locator == "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+    CHECK(item->m_thumbnail == "https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg");
+    CHECK(item->m_title.empty());
+    CHECK_FALSE(source.quick_item("https://www.youtube.com/playlist?list=PL1234567890abc"));
+    CHECK_FALSE(source.quick_item("https://www.youtube.com/@channel"));
+    // Без HTTP-клиента источник не обещает отрезков SponsorBlock.
+    CHECK_FALSE(source.info().m_caps.has(media::capability_t::skip_segments));
+}
+
+TEST_CASE("sponsorblock response parsing") {
+    const std::string body = R"([
+        {"videoID": "other000000", "segments": [{"category": "sponsor", "actionType": "skip", "segment": [1, 50]}]},
+        {"videoID": "dQw4w9WgXcQ", "segments": [
+            {"category": "selfpromo", "actionType": "skip", "segment": [120.5, 140]},
+            {"category": "sponsor", "actionType": "skip", "segment": [10, 40.25]},
+            {"category": "sponsor", "actionType": "mute", "segment": [60, 70]},
+            {"category": "music_offtopic", "actionType": "skip", "segment": [80, 90]},
+            {"category": "interaction", "actionType": "skip", "segment": [200, 200.4]},
+            {"category": "sponsor", "actionType": "skip", "segment": ["a", 5]},
+            {"category": "sponsor", "actionType": "skip", "segment": [300]}
+        ]}
+    ])";
+    const auto segments = youtube_source_t::parse_sponsorblock(body, "dQw4w9WgXcQ");
+    REQUIRE(segments.size() == 2);
+    CHECK(segments[0].m_category == "sponsor");
+    CHECK(segments[0].m_start == doctest::Approx(10));
+    CHECK(segments[0].m_end == doctest::Approx(40.25));
+    CHECK(segments[1].m_category == "selfpromo");
+    CHECK(youtube_source_t::parse_sponsorblock("not json", "dQw4w9WgXcQ").empty());
+    CHECK(youtube_source_t::parse_sponsorblock("{}", "dQw4w9WgXcQ").empty());
+}
+
+TEST_CASE("chapters from yt-dlp info are validated and sorted") {
+    const json info = json::parse(R"({
+        "duration": 600,
+        "chapters": [
+            {"start_time": 300, "end_time": 600, "title": "Финал"},
+            {"start_time": 0, "end_time": 120, "title": "Вступление"},
+            {"start_time": 120, "end_time": 300, "title": "Середина"},
+            {"start_time": 700, "end_time": 800, "title": "За концом"},
+            {"start_time": 50, "end_time": 40, "title": "Наоборот"},
+            "мусор"
+        ]
+    })");
+    const auto chapters = parse_chapters(info, 600);
+    REQUIRE(chapters.size() == 3);
+    CHECK(chapters[0].m_title == "Вступление");
+    CHECK(chapters[2].m_start == doctest::Approx(300));
+    // Одна глава — не разметка.
+    CHECK(parse_chapters(json::parse(R"({"chapters":[{"start_time":0,"end_time":10,"title":"x"}]})"), 10).empty());
+    CHECK(parse_chapters(json::parse(R"({"chapters":"x"})"), 10).empty());
+}

@@ -324,6 +324,8 @@ json_t to_json(const room_settings_t& settings) {
         {"buffering", to_string(settings.m_buffering_policy)},
         {"default_perms", to_json(settings.m_default_perms)},
         {"auto_advance", settings.m_auto_advance},
+        {"repeat", to_string(settings.m_repeat)},
+        {"skip_sponsors", settings.m_skip_sponsors},
     };
 }
 
@@ -514,6 +516,13 @@ result_t<room_settings_t> parse_room_settings(const json_t& value) {
         }
     }
     settings.m_auto_advance = r.boolean("auto_advance", false, true);
+    // Необязательное поле: серверы до 0.3.1 его не присылают.
+    const auto repeat = parse_repeat(r.string("repeat", 8, false, "off"));
+    if (r.ok() && !repeat) {
+        r.fail("unknown repeat mode");
+    }
+    settings.m_repeat = repeat.value_or(repeat_t::off);
+    settings.m_skip_sponsors = r.boolean("skip_sponsors", false, false);
     if (const json_t* background = r.object("background", false)) {
         auto parsed = parse_background(*background);
         if (parsed) {
@@ -658,6 +667,15 @@ const char* to_string(role_t value) {
     return value == role_t::owner ? "owner" : "member";
 }
 
+const char* to_string(repeat_t value) {
+    switch (value) {
+    case repeat_t::off: return "off";
+    case repeat_t::all: return "all";
+    case repeat_t::one: return "one";
+    }
+    return "off";
+}
+
 const char* to_string(hold_t value) {
     switch (value) {
     case hold_t::none: return "none";
@@ -718,6 +736,19 @@ std::optional<visibility_t> parse_visibility(std::string_view text) {
     }
     if (text == "private") {
         return visibility_t::private_room;
+    }
+    return std::nullopt;
+}
+
+std::optional<repeat_t> parse_repeat(std::string_view text) {
+    if (text == "off") {
+        return repeat_t::off;
+    }
+    if (text == "all") {
+        return repeat_t::all;
+    }
+    if (text == "one") {
+        return repeat_t::one;
     }
     return std::nullopt;
 }

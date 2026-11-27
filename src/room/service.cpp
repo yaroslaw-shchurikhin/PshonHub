@@ -9,6 +9,7 @@
 #include <deque>
 #include <format>
 #include <limits>
+#include <random>
 
 namespace ph::room {
 
@@ -284,6 +285,10 @@ struct service_t::impl_t {
             start_item(room, &room.m_queue.m_items[next], play);
             return;
         }
+        if (room.m_settings.m_repeat == repeat_t::all && !room.m_queue.m_items.empty()) {
+            start_item(room, &room.m_queue.m_items.front(), play);
+            return;
+        }
         // Очередь закончилась: останавливаемся на конце текущего элемента.
         auto& tl = room.m_playback.m_timeline;
         tl.rebase(m_now_ms);
@@ -386,6 +391,8 @@ struct service_t::impl_t {
             on_owner_command(session, room, member, type, j, seq);
         } else if (type == msg::k_claim_owner) {
             on_claim_owner(session, room, member, j, seq);
+        } else if (type == msg::k_set_repeat) {
+            on_set_repeat(session, room, member, j, seq);
         } else {
             violation(session);
             send_error(session.m_id, error_code::k_bad_message, std::format("unknown type '{}'", type), seq);
@@ -415,6 +422,8 @@ struct service_t::impl_t {
         welcome["limits"] = {{"max_message", limits::k_max_message_bytes},
                              {"max_queue", limits::k_max_queue},
                              {"max_members", m_config.m_max_members_per_room}};
+        // Совместимые расширения протокола 1: клиент включает их, только если сервер их назвал.
+        welcome["features"] = {"queue_update", "queue_shuffle", "repeat", "skip_sponsors"};
         if (seq) {
             welcome["seq"] = *seq;
         }
@@ -811,7 +820,16 @@ struct service_t::impl_t {
                 return;
             }
         }
-        if (room.m_settings.m_auto_advance) {
+        if (room.m_settings.m_repeat == repeat_t::one) {
+            // Повтор элемента: та же шкала с начала, с запасом на перемотку у всех.
+            auto& tl = pb.m_timeline;
+            tl.m_position = 0;
+            tl.m_reference_time = m_now_ms + m_config.m_start_lead_ms;
+            tl.m_paused = false;
+            pb.m_hold = hold_t::none;
+            bump_playback(room);
+            broadcast_playback(room);
+        } else if (room.m_settings.m_auto_advance) {
             advance(room, true);
         } else {
             auto& tl = pb.m_timeline;
@@ -929,8 +947,94 @@ struct service_t::impl_t {
             ++room.m_queue.m_revision;
             broadcast_queue(room);
             start_item(room, nullptr, false);
+        } else if (type == msg::k_queue_update) {
+            on_queue_update(session, room, member, r, seq);
+        } else if (type == msg::k_queue_shuffle) {
+            // Текущий элемент становится первым, остальные идут после него в случайном порядке.
+            if (const auto index = item_index(room, current)) {
+                std::rotate(items.begin(), items.begin() + static_cast<std::ptrdiff_t>(*index),
+                            items.begin() + static_cast<std::ptrdiff_t>(*index + 1));
+            }
+            const auto first = items.begin() + (find_item(room, current) ? 1 : 0);
+            std::mt19937_64 rng(seed_from_hex(m_crypto.m_random_hex(8)));
+            std::shuffle(first, items.end(), rng);
+            ++room.m_queue.m_revision;
+            broadcast_queue(room);
         } else {
             send_error(session.m_id, error_code::k_bad_message, "unknown queue command", seq);
+        }
+    }
+
+    static uint64_t seed_from_hex(std::string_view hex) {
+        uint64_t seed = 0;
+        for (const char c : hex) {
+            const int digit = c >= '0' && c <= '9' ? c - '0' : (c >= 'a' && c <= 'f' ? c - 'a' + 10 : 0);
+            seed = seed * 16 + static_cast<uint64_t>(digit);
+        }
+        return seed;
+    }
+
+    // Сведения об элементе, добавленном до их получения (заголовок, длительность и т. п.).
+    // Обновить можно только свои элементы: остальным участникам это не нужно.
+    void on_queue_update(session_t& session, room_t& room, member_rec_t& member, field_reader_t& r,
+                         std::optional<int64_t> seq) {
+        const json_t* entry = r.object("item");
+        if (!r.ok() || !entry) {
+            send_error(session.m_id, error_code::k_bad_message, r.error(), seq);
+            return;
+        }
+        auto update = parse_media_item(*entry);
+        if (!update) {
+            send_error(session.m_id, error_code::k_bad_message, update.error().m_message, seq);
+            return;
+        }
+        bool changed = false;
+        bool current_live_changed = false;
+        for (auto& item : room.m_queue.m_items) {
+            if (item.m_source != update->m_source || item.m_locator != update->m_locator ||
+                item.m_added_by != member.m_info.m_id) {
+                continue;
+            }
+            if (!update->m_title.empty()) {
+                item.m_title = str::truncate_utf8(update->m_title, limits::k_max_title);
+            }
+            item.m_author = update->m_author;
+            item.m_thumbnail = update->m_thumbnail;
+            item.m_duration = update->m_duration;
+            if (item.m_is_live != update->m_is_live && item.m_id == room.m_playback.m_timeline.m_item_id) {
+                current_live_changed = true;
+            }
+            item.m_is_live = update->m_is_live;
+            changed = true;
+        }
+        if (!changed) {
+            send_error(session.m_id, error_code::k_not_found, "item not found", seq);
+            return;
+        }
+        ++room.m_queue.m_revision;
+        broadcast_queue(room);
+        if (current_live_changed) {
+            room.m_playback.m_is_live = update->m_is_live;
+            bump_playback(room);
+            broadcast_playback(room);
+        }
+    }
+
+    void on_set_repeat(session_t& session, room_t& room, member_rec_t& member, const json_t& j,
+                       std::optional<int64_t> seq) {
+        if (!can(member, &permissions_t::m_control)) {
+            send_error(session.m_id, error_code::k_permission_denied, "no control permission", seq);
+            return;
+        }
+        field_reader_t r(j);
+        const auto mode = parse_repeat(r.string("mode", 8));
+        if (!r.ok() || !mode) {
+            send_error(session.m_id, error_code::k_bad_message, r.ok() ? "bad repeat mode" : r.error(), seq);
+            return;
+        }
+        if (room.m_settings.m_repeat != *mode) {
+            room.m_settings.m_repeat = *mode;
+            broadcast_settings(room);
         }
     }
 
@@ -957,6 +1061,7 @@ struct service_t::impl_t {
             const auto password = r.optional_string("password", limits::k_max_password);
             const auto policy = r.optional_string("buffering", 24);
             const auto auto_advance = r.optional_boolean("auto_advance");
+            const auto skip_sponsors = r.optional_boolean("skip_sponsors");
             const json_t* default_perms = r.object("default_perms", false);
             const json_t* background_json = r.object("background", false);
             const auto owner_key = r.optional_string("owner_key", limits::k_max_password);
@@ -987,6 +1092,9 @@ struct service_t::impl_t {
             if (password) {
                 room.m_password_hash = password->empty() ? std::string() : m_crypto.m_hash_password(*password);
                 s.m_has_password = !password->empty();
+            }
+            if (skip_sponsors) {
+                s.m_skip_sponsors = *skip_sponsors;
             }
             if (auto_advance) {
                 s.m_auto_advance = *auto_advance;

@@ -10,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ph::client {
@@ -84,6 +85,12 @@ public:
     void queue_play(const std::string& item_id);
     void queue_next();
     void queue_clear();
+    // Сведения о своём элементе, добавленном до их получения (по source + locator).
+    void queue_update(const media_item_t& item);
+    void queue_shuffle();
+    void set_repeat(protocol::repeat_t mode);
+    // Совместимое расширение протокола, которое назвал сервер в welcome ("queue_update", ...).
+    bool server_supports(std::string_view feature) const;
 
     void update_settings(const protocol::json_t& changes);
     void set_permissions(const std::string& member_id, const protocol::permissions_t& perms);
@@ -118,6 +125,7 @@ public:
     void handle_message(const std::string& text);
 
 private:
+    std::vector<std::string> m_server_features;
     void open_transport();
     void on_open();
     void on_close(const std::string& reason);

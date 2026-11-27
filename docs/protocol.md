@@ -46,7 +46,10 @@
 | `queue_play` | `item` | включить элемент; права `queue` и `control` |
 | `queue_next` | `from` | следующий элемент, если текущий всё ещё `from` |
 | `queue_clear` | — | очистка |
-| `update_settings` | любые из: `name`, `visibility`, `password`, `owner_key`, `buffering`, `auto_advance`, `default_perms`, `background` | только владелец |
+| `queue_update` | `item`: media_item | сведения о своих элементах с теми же `source` и `locator` (см. ниже); право `queue` |
+| `queue_shuffle` | — | текущий элемент — первым, остальные — в случайном порядке; право `queue` |
+| `set_repeat` | `mode` (`off`/`all`/`one`) | повтор очереди или текущего элемента; право `control` |
+| `update_settings` | любые из: `name`, `visibility`, `password`, `owner_key`, `buffering`, `auto_advance`, `skip_sponsors`, `default_perms`, `background` | только владелец |
 | `set_permissions` | `member`, `perms`: {`control`, `queue`} | только владелец |
 | `transfer_owner` | `member` | только владелец |
 | `kick` | `member` | только владелец |
@@ -66,6 +69,35 @@ PBKDF2-SHA256 и сообщает участникам лишь факт нал�
 неверный ключ — `wrong_password` («wrong owner key»), больше 5 попыток в минуту — `rate_limited`.
 Для постоянных комнат хеш сохраняется в каталоге данных сервера и переживает перезапуск.
 
+### Совместимые расширения
+
+`welcome.features` — список расширений протокола 1, которые знает сервер. Клиент пользуется расширением,
+только если сервер его назвал; со старым сервером (поля нет) работает как прежде.
+
+| расширение | что добавляет |
+|---|---|
+| `queue_update` | сообщение `queue_update` — мгновенное добавление |
+| `queue_shuffle` | сообщение `queue_shuffle` |
+| `repeat` | сообщение `set_repeat` и поле `repeat` в `settings` |
+| `skip_sponsors` | поле `skip_sponsors` в `update_settings` и `settings` |
+
+**Мгновенное добавление.** Получение сведений о видео (yt-dlp) занимает секунды, поэтому клиент сразу
+отправляет `queue_add` с заготовкой: `source`, `locator` и, если можно, `thumbnail`, без заголовка (сервер
+подставит адрес). Когда сведения получены, клиент отправляет `queue_update` с тем же `source` и `locator`.
+Сервер обновляет заголовок (пустой не меняет), автора, превью, длительность и признак эфира у **своих**
+(`added_by` — отправитель) элементов с этим адресом и рассылает `queue`; если текущий элемент стал эфиром —
+ещё и `playback`. Нет таких элементов — ошибка `not_found`. Если сведения получить не удалось, клиент удаляет
+свою заготовку через `queue_remove`.
+
+**Повтор.** `all`: после последнего элемента (`item_ended` или `queue_next`) снова включается первый.
+`one`: `item_ended` текущего элемента перезапускает его с начала (шкала `pos = 0`, старт с упреждением);
+`queue_next` по-прежнему переходит к следующему.
+
+**Пропуск вставок.** `skip_sponsors` — настройка комнаты. Отрезки клиенты получают сами у источника
+(для YouTube — SponsorBlock), сервер о них не знает. Перематывает (`seek` на конец отрезка) один участник:
+подключённый, с правом `control` и наименьшим `id`, — чтобы комната не перематывалась несколько раз.
+Отрезок пропускается один раз: если вернуться в него перемоткой, он досматривается.
+
 ### Элемент очереди
 
 `media_item` от клиента: `source`, `locator`, `title`, `author`?, `thumbnail`? (только http/https),
@@ -76,7 +108,7 @@ PBKDF2-SHA256 и сообщает участникам лишь факт нал�
 
 | type | поля |
 |---|---|
-| `welcome` | `protocol`, `server_time_us`, `limits` |
+| `welcome` | `protocol`, `server_time_us`, `limits`, `features`? |
 | `pong` | `t0`, `server_us` |
 | `error` | `code`, `message`, `seq`? |
 | `room_list` | `rooms`: [{`id`, `name`, `members`, `has_password`, `now_playing`}] |
@@ -86,7 +118,7 @@ PBKDF2-SHA256 и сообщает участникам лишь факт нал�
 | `queue` | `queue`: {`items`, `rev`} |
 | `members` | `members`: [{`id`, `name`, `role`, `perms`, `connected`}] |
 | `member_status` | `status` (как в `status` клиента + `member`) |
-| `settings` | `settings`: {`name`, `visibility`, `has_password`, `has_owner_key`, `buffering`, `default_perms`, `auto_advance`, `background`} |
+| `settings` | `settings`: {`name`, `visibility`, `has_password`, `has_owner_key`, `buffering`, `default_perms`, `auto_advance`, `repeat`?, `skip_sponsors`?, `background`} |
 
 `snapshot` = {`room`, `settings`, `members`, `statuses`, `queue`, `playback`}.
 

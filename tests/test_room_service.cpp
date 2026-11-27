@@ -596,3 +596,146 @@ TEST_CASE("saved owner key of a persistent room is restored") {
     h.send(2, {{"type", "claim_owner"}, {"key", "k"}});
     CHECK((*h.last(2, "members"))["members"][1]["role"] == "owner");
 }
+
+TEST_CASE("welcome lists compatible protocol extensions") {
+    harness_t h;
+    h.connect(1);
+    const json_t* welcome = h.last(1, "welcome");
+    REQUIRE(welcome);
+    const auto features = (*welcome)["features"].get<std::vector<std::string>>();
+    for (const char* name : {"queue_update", "queue_shuffle", "repeat", "skip_sponsors"}) {
+        CHECK(std::ranges::find(features, name) != features.end());
+    }
+}
+
+TEST_CASE("queue_update fills in metadata of own placeholder items only") {
+    harness_t h;
+    h.connect(1);
+    h.connect(2);
+    const auto room = h.create_room(1);
+    h.join(2, room);
+    // Заготовка без заголовка: сервер подставляет адрес.
+    const json_t placeholder = {{"source", "youtube"}, {"locator", "https://www.youtube.com/watch?v=abcdefghijk"}};
+    h.send(1, {{"type", "queue_add"}, {"items", json_t::array({placeholder})}});
+    h.send(2, {{"type", "queue_add"}, {"items", json_t::array({placeholder})}});
+    auto q = h.queue(1);
+    REQUIRE(q.m_items.size() == 2);
+    CHECK(q.m_items[0].m_title == q.m_items[0].m_locator);
+
+    json_t update = placeholder;
+    update["title"] = "Настоящее название";
+    update["author"] = "Канал";
+    update["duration"] = 212.5;
+    update["thumbnail"] = "https://i.ytimg.com/vi/abcdefghijk/mqdefault.jpg";
+    h.send(1, {{"type", "queue_update"}, {"item", update}});
+    q = h.queue(2);
+    CHECK(q.m_items[0].m_title == "Настоящее название");
+    CHECK(q.m_items[0].m_author == "Канал");
+    CHECK(q.m_items[0].m_duration == doctest::Approx(212.5));
+    // Элемент другого участника с тем же адресом не меняется.
+    CHECK(q.m_items[1].m_title == q.m_items[1].m_locator);
+
+    json_t other = update;
+    other["locator"] = "https://www.youtube.com/watch?v=zzzzzzzzzzz";
+    h.send(1, {{"type", "queue_update"}, {"item", other}});
+    CHECK((*h.last(1, "error"))["code"] == "not_found");
+
+    json_t bad = update;
+    bad["thumbnail"] = "file:///etc/passwd";
+    h.send(1, {{"type", "queue_update"}, {"item", bad}});
+    CHECK((*h.last(1, "error"))["code"] == "bad_message");
+}
+
+TEST_CASE("queue_update of the current item can turn it into a live stream") {
+    harness_t h;
+    h.connect(1);
+    h.create_room(1);
+    const json_t placeholder = {{"source", "twitch"}, {"locator", "https://www.twitch.tv/channel"}};
+    h.send(1, {{"type", "queue_add"}, {"items", json_t::array({placeholder})}});
+    CHECK_FALSE(h.playback(1).m_is_live);
+    json_t update = placeholder;
+    update["title"] = "Эфир";
+    update["live"] = true;
+    h.send(1, {{"type", "queue_update"}, {"item", update}});
+    CHECK(h.playback(1).m_is_live);
+}
+
+TEST_CASE("queue_shuffle keeps every item and puts the current one first") {
+    harness_t h;
+    h.connect(1);
+    h.create_room(1);
+    json_t items = json_t::array();
+    for (int i = 0; i < 12; ++i) {
+        items.push_back(harness_t::item(std::format("v{}", i)));
+    }
+    h.send(1, {{"type", "queue_add"}, {"items", items}});
+    h.send(1, {{"type", "queue_play"}, {"item", "i5"}});
+    h.send(1, {{"type", "queue_shuffle"}});
+    const auto q = h.queue(1);
+    REQUIRE(q.m_items.size() == 12);
+    CHECK(q.m_items[0].m_id == "i5");
+    std::set<std::string> ids;
+    for (const auto& item : q.m_items) {
+        ids.insert(item.m_id);
+    }
+    CHECK(ids.size() == 12);
+    CHECK(h.playback(1).m_timeline.m_item_id == "i5");
+}
+
+TEST_CASE("repeat: control permission, whole queue wraps, single item restarts") {
+    harness_t h;
+    h.connect(1);
+    h.connect(2);
+    const auto room = h.create_room(1, {{"buffering", "continue"}, {"everyone_controls", false}});
+    h.join(2, room);
+    h.send(2, {{"type", "set_repeat"}, {"mode", "all"}});
+    CHECK((*h.last(2, "error"))["code"] == "permission_denied");
+    h.send(1, {{"type", "set_repeat"}, {"mode", "sometimes"}});
+    CHECK((*h.last(1, "error"))["code"] == "bad_message");
+
+    h.send(1, {{"type", "set_repeat"}, {"mode", "all"}});
+    REQUIRE(h.last(2, "settings"));
+    CHECK((*h.last(2, "settings"))["settings"]["repeat"] == "all");
+
+    h.send(1, {{"type", "queue_add"}, {"items", json_t::array({harness_t::item("a", 10), harness_t::item("b", 10)})}});
+    auto pb = h.playback(1);
+    h.report(1, "ready", pb);
+    h.report(2, "ready", pb);
+    h.send(1, {{"type", "queue_next"}, {"from", "i1"}});
+    pb = h.playback(1);
+    CHECK(pb.m_timeline.m_item_id == "i2");
+    h.report(1, "ready", pb);
+    h.report(2, "ready", pb);
+    h.advance_ms(11'000);
+    h.send(1, {{"type", "item_ended"}, {"item", "i2"}});
+    CHECK(h.playback(1).m_timeline.m_item_id == "i1"); // после последнего — снова первый
+
+    h.send(1, {{"type", "set_repeat"}, {"mode", "one"}});
+    pb = h.playback(1);
+    h.report(1, "ready", pb);
+    h.report(2, "ready", pb);
+    h.advance_ms(11'000);
+    h.send(1, {{"type", "item_ended"}, {"item", "i1"}});
+    pb = h.playback(1);
+    CHECK(pb.m_timeline.m_item_id == "i1");
+    CHECK_FALSE(pb.m_timeline.m_paused);
+    CHECK(pb.m_timeline.m_position == doctest::Approx(0.0));
+    // Ручное «следующее» при повторе одного элемента всё равно переходит дальше.
+    h.send(1, {{"type", "queue_next"}, {"from", "i1"}});
+    CHECK(h.playback(1).m_timeline.m_item_id == "i2");
+}
+
+TEST_CASE("owner toggles sponsor skipping for the room") {
+    harness_t h;
+    h.connect(1);
+    h.connect(2);
+    const auto room = h.create_room(1);
+    h.join(2, room);
+    h.send(2, {{"type", "update_settings"}, {"skip_sponsors", true}});
+    CHECK((*h.last(2, "error"))["code"] == "permission_denied");
+    h.send(1, {{"type", "update_settings"}, {"skip_sponsors", true}});
+    REQUIRE(h.last(2, "settings"));
+    auto settings = parse_room_settings((*h.last(2, "settings"))["settings"]);
+    REQUIRE(settings);
+    CHECK(settings->m_skip_sponsors);
+}

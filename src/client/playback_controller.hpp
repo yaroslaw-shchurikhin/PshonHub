@@ -37,6 +37,7 @@ struct controller_hooks_t {
     std::function<media::playback_preferences_t()> m_preferences;
     std::function<std::string(const media_item_t&)> m_http_proxy_for; // URL HTTP-моста или пусто
     std::function<void(const std::string& message)> m_on_error;
+    std::function<void(const std::string& message)> m_on_notice; // необязательно
 };
 
 // Клиентская сторона синхронизации. Связывает зеркало состояния комнаты, модуль-источник
@@ -79,6 +80,9 @@ public:
     double display_position(int64_t now_us) const;
     double duration() const;
     bool room_playing() const;
+    // Отрезки, которые комната пропускает (если это включено в комнате), и главы текущего видео.
+    const std::vector<media::skip_segment_t>& skip_segments() const;
+    const std::vector<media::chapter_t>& chapters() const;
 
 private:
     void start_item(const media_item_t& item, int64_t now_us);
@@ -92,6 +96,8 @@ private:
     bool desired_paused(int64_t server_ms) const;
     void schedule_retry(int64_t now_us, const std::string& reason);
     void prefetch_next();
+    void update_skip_segments(int64_t server_ms);
+    bool is_skip_leader() const;
 
     room_client_t& m_room;
     player::player_t& m_player;
@@ -107,6 +113,11 @@ private:
     // чтобы переход к нему начинался сразу. Результат остаётся в кэше источника.
     std::shared_ptr<cancel_source_t> m_prefetch_cancel;
     std::string m_prefetched_id;
+    // Отрезки для пропуска текущего элемента (запрашиваются, только если пропуск включён в комнате).
+    std::shared_ptr<cancel_source_t> m_segments_cancel;
+    std::string m_segments_item;              // для какого элемента запрошены
+    std::vector<media::skip_segment_t> m_segments;
+    std::vector<bool> m_segment_skipped;      // уже пропущен (повторно не перематываем)
     uint64_t m_load_generation = 0;
     int64_t m_resolve_started_ms = 0;
     local_phase_t m_phase = local_phase_t::idle;
@@ -131,6 +142,7 @@ private:
     int64_t m_buffering_since_us = 0;
     int64_t m_paused_since_us = 0;
     bool m_ended_reported = false;
+    int64_t m_ended_revision = -1; // ревизия шкалы, при которой отправлен item_ended
     int m_retries = 0;
     int64_t m_retry_at_us = 0;
     double m_retry_position = 0;

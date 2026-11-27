@@ -1,10 +1,12 @@
 #pragma once
 
+#include "media/source.hpp"
 #include "ui/theme.hpp"
 
 #include <imgui.h>
 
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -13,7 +15,7 @@ namespace ph::ui {
 enum class icon_t {
     play, pause, next, back10, forward10, volume, mute, pip, fullscreen, exit_fullscreen, settings, queue, search,
     users, link, plus, close, trash, copy, refresh, live, lock, crown, chevron_down, expand_main, drag, play_next,
-    info, warning
+    info, warning, repeat, repeat_one, shuffle, history
 };
 
 // Векторная иконка внутри квадрата (min — левый верхний угол).
@@ -35,8 +37,13 @@ struct seek_bar_state_t {
     bool m_dragging = false;
     double m_drag_value = 0;
 };
+// Разметка полосы: главы (разрывы и название в подсказке) и отрезки, которые комната пропускает.
+struct seek_marks_t {
+    std::span<const media::chapter_t> m_chapters;
+    std::span<const media::skip_segment_t> m_segments;
+};
 std::optional<double> seek_bar(const char* id, seek_bar_state_t& state, double position, double duration,
-                               double buffered_until, bool enabled, float height);
+                               double buffered_until, bool enabled, float height, const seek_marks_t& marks = {});
 
 bool toggle(const char* id, bool* value);
 void spinner(const char* id, float radius, ImU32 col);

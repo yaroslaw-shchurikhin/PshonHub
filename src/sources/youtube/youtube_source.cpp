@@ -2,9 +2,13 @@
 
 #include "core/strings.hpp"
 #include "core/time.hpp"
+#include "net/sha256.hpp"
 #include "sources/ytdlp_formats.hpp"
 
 #include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
 #include <format>
 
 namespace ph::sources {
@@ -63,13 +67,20 @@ std::string thumbnail_for(std::string_view id) {
 
 } // namespace
 
-youtube_source_t::youtube_source_t(std::shared_ptr<tools::ytdlp_t> ytdlp) : m_ytdlp(std::move(ytdlp)) {
+youtube_source_t::youtube_source_t(std::shared_ptr<tools::ytdlp_t> ytdlp, net::http_client_t* http)
+    : m_ytdlp(std::move(ytdlp)), m_http(http) {
     m_info.m_id = "youtube";
     m_info.m_display_name = "YouTube";
     m_info.m_caps = {capability_t::search,       capability_t::metadata, capability_t::playlists,
                      capability_t::live,         capability_t::seek,     capability_t::quality,
                      capability_t::audio_tracks, capability_t::subtitles, capability_t::network,
                      capability_t::auth};
+    if (m_http) {
+        m_info.m_caps = {capability_t::search,       capability_t::metadata,  capability_t::playlists,
+                         capability_t::live,         capability_t::seek,      capability_t::quality,
+                         capability_t::audio_tracks, capability_t::subtitles, capability_t::network,
+                         capability_t::auth,         capability_t::skip_segments};
+    }
     m_info.m_input_hint = "https://www.youtube.com/watch?v=…";
 }
 
@@ -231,6 +242,18 @@ result_t<std::vector<media_item_t>> youtube_source_t::resolve_input(std::string_
     return items;
 }
 
+std::optional<media_item_t> youtube_source_t::quick_item(std::string_view input) const {
+    const auto vid = video_id(input);
+    if (!vid) {
+        return std::nullopt;
+    }
+    media_item_t item;
+    item.m_source = m_info.m_id;
+    item.m_locator = canonical_url(*vid);
+    item.m_thumbnail = thumbnail_for(*vid);
+    return item;
+}
+
 result_t<std::vector<media_item_t>> youtube_source_t::search(std::string_view query, size_t limit,
                                                              const source_context_t& ctx) {
     const std::string q(str::trim(query));
@@ -289,6 +312,86 @@ void youtube_source_t::invalidate(const media_item_t& item) {
         // Все варианты: без входа и с входом из любого браузера.
         std::erase_if(m_cache, [&](const auto& entry) { return entry.first == *id || entry.first.starts_with(*id + "@"); });
     }
+}
+
+std::vector<skip_segment_t> youtube_source_t::parse_sponsorblock(std::string_view body, std::string_view video_id) {
+    static constexpr std::array k_categories = {"sponsor", "selfpromo", "interaction"};
+    std::vector<skip_segment_t> segments;
+    const auto root = nlohmann::json::parse(body, nullptr, false);
+    if (!root.is_array()) {
+        return segments;
+    }
+    for (const auto& video : root) {
+        if (!video.is_object() || json_string(video, "videoID") != video_id) {
+            continue;
+        }
+        const auto list = video.find("segments");
+        if (list == video.end() || !list->is_array()) {
+            continue;
+        }
+        for (const auto& s : *list) {
+            if (!s.is_object() || segments.size() >= 50) {
+                continue;
+            }
+            const std::string category = json_string(s, "category");
+            const auto range = s.find("segment");
+            if (std::ranges::find(k_categories, category) == k_categories.end() ||
+                json_string(s, "actionType") != "skip" || range == s.end() || !range->is_array() || range->size() != 2 ||
+                !(*range)[0].is_number() || !(*range)[1].is_number()) {
+                continue;
+            }
+            const double start = (*range)[0].get<double>();
+            const double end = (*range)[1].get<double>();
+            // Слишком короткие отрезки не стоят перемотки у всей комнаты.
+            if (!std::isfinite(start) || !std::isfinite(end) || start < 0 || end - start < 1.0) {
+                continue;
+            }
+            segments.push_back({start, end, category});
+        }
+    }
+    std::ranges::sort(segments, {}, &skip_segment_t::m_start);
+    return segments;
+}
+
+result_t<std::vector<skip_segment_t>> youtube_source_t::skip_segments(const media_item_t& item,
+                                                                      const source_context_t& ctx) {
+    if (!m_http) {
+        return make_error(errc_t::unsupported, "SponsorBlock недоступен");
+    }
+    const auto id = video_id(item.m_locator);
+    if (!id) {
+        return make_error(errc_t::invalid_argument, "некорректный локатор YouTube");
+    }
+    const int64_t now = time::system_ms();
+    {
+        std::lock_guard lock(m_mutex);
+        if (const auto it = m_segments_cache.find(*id); it != m_segments_cache.end() && it->second.m_valid_until_ms > now) {
+            return it->second.m_segments;
+        }
+    }
+    net::http_request_t request;
+    request.m_url = std::format("https://sponsor.ajay.app/api/skipSegments/{}"
+                                "?categories=%5B%22sponsor%22,%22selfpromo%22,%22interaction%22%5D&actionType=skip",
+                                net::sha256_hex(*id).substr(0, 4));
+    request.m_proxy = ctx.m_proxy;
+    request.m_timeout = std::chrono::milliseconds(8000);
+    request.m_max_body = 2 * 1024 * 1024;
+    auto response = m_http->get_blocking(std::move(request), ctx.m_cancel);
+    if (!response) {
+        return response.error();
+    }
+    std::vector<skip_segment_t> segments;
+    if (response->m_status == 200) {
+        segments = parse_sponsorblock(response->m_body, *id);
+    } else if (response->m_status != 404) { // 404 — для этих видео отрезков нет
+        return make_error(errc_t::network, std::format("SponsorBlock ответил HTTP {}", response->m_status));
+    }
+    std::lock_guard lock(m_mutex);
+    if (m_segments_cache.size() >= 200) {
+        m_segments_cache.clear();
+    }
+    m_segments_cache[*id] = cached_segments_t{segments, now + 60 * 60 * 1000};
+    return segments;
 }
 
 } // namespace ph::sources

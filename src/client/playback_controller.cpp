@@ -38,6 +38,9 @@ playback_controller_t::~playback_controller_t() {
     if (m_prefetch_cancel) {
         m_prefetch_cancel->cancel();
     }
+    if (m_segments_cancel) {
+        m_segments_cancel->cancel();
+    }
 }
 
 int64_t playback_controller_t::resolving_ms() const {
@@ -137,6 +140,12 @@ void playback_controller_t::start_item(const media_item_t& item, int64_t now_us)
     m_audio_override.clear();
     m_subtitle_id.clear();
     m_ended_reported = false;
+    if (m_segments_cancel) {
+        m_segments_cancel->cancel();
+    }
+    m_segments_item.clear();
+    m_segments.clear();
+    m_segment_skipped.clear();
     m_retries = 0;
     m_retry_at_us = 0;
     m_fast_retries = 0;
@@ -262,6 +271,7 @@ void playback_controller_t::handle_player_events(int64_t now_us) {
         case player::player_event_kind_t::ended:
             if (!m_ended_reported && m_room.in_room() && room_playing()) {
                 m_ended_reported = true;
+                m_ended_revision = m_room.room().m_playback.m_revision;
                 m_room.item_ended(m_item_id);
             }
             break;
@@ -349,6 +359,7 @@ void playback_controller_t::update(int64_t now_us) {
     if (m_phase == local_phase_t::ready) {
         prefetch_next();
     }
+    update_skip_segments(server_ms);
 
     const auto& st = m_player.status();
     m_diag.m_phase = m_phase;
@@ -367,12 +378,89 @@ void playback_controller_t::update(int64_t now_us) {
     report_status(now_us, false);
 }
 
+const std::vector<media::skip_segment_t>& playback_controller_t::skip_segments() const {
+    static const std::vector<media::skip_segment_t> k_none;
+    return m_room.room().m_settings.m_skip_sponsors && m_segments_item == m_item_id ? m_segments : k_none;
+}
+
+const std::vector<media::chapter_t>& playback_controller_t::chapters() const {
+    static const std::vector<media::chapter_t> k_none;
+    return m_request ? m_request->m_chapters : k_none;
+}
+
+// Перематывает один участник: с правом управления и наименьшим id среди подключённых.
+// Иначе каждый клиент отправил бы свою перемотку, и комната буферизовалась бы несколько раз.
+bool playback_controller_t::is_skip_leader() const {
+    const std::string* leader = nullptr;
+    for (const auto& member : m_room.room().m_members) {
+        const bool controls = member.m_role == protocol::role_t::owner || member.m_perms.m_control;
+        if (member.m_connected && controls && (!leader || member.m_id < *leader)) {
+            leader = &member.m_id;
+        }
+    }
+    return leader && *leader == m_room.member_id();
+}
+
+void playback_controller_t::update_skip_segments(int64_t server_ms) {
+    if (!m_room.room().m_settings.m_skip_sponsors || !m_item || is_live()) {
+        return;
+    }
+    if (m_segments_item != m_item_id) {
+        m_segments_item = m_item_id;
+        m_segments.clear();
+        m_segment_skipped.clear();
+        if (!m_media.registry().find(m_item->m_source) ||
+            !m_media.registry().find(m_item->m_source)->info().m_caps.has(media::capability_t::skip_segments)) {
+            return;
+        }
+        const std::string item_id = m_item_id;
+        m_segments_cancel = m_media.skip_segments(*m_item, [this, item_id](result_t<std::vector<media::skip_segment_t>> result) {
+            if (item_id != m_item_id) {
+                return;
+            }
+            if (!result) {
+                log::info(k_log, "skip segments for {}: {}", item_id, result.error().m_message);
+                return;
+            }
+            m_segments = std::move(*result);
+            m_segment_skipped.assign(m_segments.size(), false);
+        });
+        return;
+    }
+    if (m_segments.empty() || m_phase != local_phase_t::ready || desired_paused(server_ms) || !can_seek() ||
+        !m_room.can_control() || !is_skip_leader()) {
+        return;
+    }
+    const double position = expected_position(server_ms);
+    for (size_t i = 0; i < m_segments.size(); ++i) {
+        const auto& segment = m_segments[i];
+        if (m_segment_skipped[i] || position < segment.m_start || position >= segment.m_end - 0.5) {
+            continue;
+        }
+        m_segment_skipped[i] = true;
+        log::info(k_log, "skipping {} segment {:.1f}..{:.1f}", segment.m_category, segment.m_start, segment.m_end);
+        seek(segment.m_end);
+        if (m_hooks.m_on_notice) {
+            const char* what = segment.m_category == "sponsor"     ? "рекламная вставка"
+                             : segment.m_category == "selfpromo"   ? "самореклама"
+                                                                   : "просьба подписаться";
+            m_hooks.m_on_notice(std::format("Пропущено: {}", what));
+        }
+        break;
+    }
+}
+
 void playback_controller_t::apply_playback(int64_t now_us, int64_t server_ms) {
     const auto& st = m_player.status();
     if (!st.m_has_media) {
         return;
     }
     const auto& pb = m_room.room().m_playback;
+    // Шкала изменилась после отчёта о конце (повтор элемента, перемотка назад) — следующий
+    // конец снова нужно сообщить.
+    if (m_ended_reported && pb.m_revision != m_ended_revision) {
+        m_ended_reported = false;
+    }
     const bool paused = desired_paused(server_ms);
     const double expected = expected_position(server_ms);
     const bool live = is_live();

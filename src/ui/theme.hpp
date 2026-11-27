@@ -138,6 +138,7 @@ inline constexpr float seek_h_compact = 14.0f;
 inline constexpr float seek_track = 4.0f;
 inline constexpr float seek_track_active = 6.0f;
 inline constexpr float seek_knob = 7.0f;
+inline constexpr float seek_chapter_gap = 2.0f; // разрыв полосы между главами
 
 // PiP
 inline constexpr float pip_bar_h = 78.0f;
