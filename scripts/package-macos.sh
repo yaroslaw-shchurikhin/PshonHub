@@ -19,15 +19,15 @@ cp "$build_dir/src/app/pshonhub" "$app/Contents/MacOS/PshonHub"
 cp "$build_dir/src/app/pshonhub-probe" "$app/Contents/MacOS/"
 cp -R "$root/assets/fonts" "$root/assets/icons" "$app/Contents/Resources/"
 
-# Иконка .icns из PNG.
+# Иконка .icns из PNG 1024×1024 по сетке Apple (с прозрачными полями, scripts/make-icons.py).
+icon_src="$root/assets/icons/pshonhub-macos.png"
 iconset=$(mktemp -d)/PshonHub.iconset
 mkdir -p "$iconset"
 for size in 16 32 128 256 512; do
-  sips -z $size $size "$root/assets/icons/pshonhub.png" --out "$iconset/icon_${size}x${size}.png" >/dev/null
+  sips -z $size $size "$icon_src" --out "$iconset/icon_${size}x${size}.png" >/dev/null
   double=$((size * 2))
-  [ $double -le 512 ] && sips -z $double $double "$root/assets/icons/pshonhub.png" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+  sips -z $double $double "$icon_src" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
 done
-cp "$root/assets/icons/pshonhub.png" "$iconset/icon_512x512@2x.png"
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/PshonHub.icns"
 
 # Перенос зависимостей в Frameworks и переписывание install names.

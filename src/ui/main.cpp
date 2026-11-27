@@ -134,6 +134,9 @@ SDL_WindowID event_window(const SDL_Event& e) {
 
 // Иконка окна (панель задач, переключатель окон) из ресурсов приложения.
 void set_window_icon(SDL_Window* window, const std::filesystem::path& resources) {
+    if (platform::app_icon_from_bundle()) {
+        return;
+    }
     std::ifstream in(resources / "icons" / "pshonhub.png", std::ios::binary);
     const std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     auto image = image::decode(as_bytes(data), image_limits_t{});

@@ -51,6 +51,10 @@ const char* hotkey_label(hotkey_t key);
 // приложений. Пустая строка — ограничений нет. open_browser_data_access_settings открывает нужный
 // раздел системных настроек (false — на этой платформе такого раздела нет).
 const char* browser_data_access_hint();
+
+// Иконку приложения задаёт система по бандлу (macOS: .icns с полями по сетке Apple) — тогда
+// окну её не назначаем: SDL на macOS подменил бы ею иконку в Dock.
+bool app_icon_from_bundle();
 bool open_browser_data_access_settings();
 
 } // namespace ph::platform

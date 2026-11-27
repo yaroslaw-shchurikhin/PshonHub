@@ -4,6 +4,7 @@
 Чёрный скруглённый квадрат, квадратная оранжевая плашка (как «Hub» в логотипе) и два
 смещённых треугольника воспроизведения — «смотрим синхронно». Сглаживание — суперсэмплингом.
 Использование: scripts/make-icons.py assets/icons
+Пишет pshonhub.png (окна Windows/Linux), pshonhub.ico (Windows) и pshonhub-macos.png (бандл macOS).
 """
 import struct
 import sys
@@ -32,8 +33,10 @@ def inside_triangle(x, y, a, b, c):
     return not (neg and pos)
 
 
-def render(size):
+def render(size, inset=0.0, radius=0.18):
+    """inset — прозрачное поле с каждой стороны (доля холста), radius — скругление тела (доля тела)."""
     s = size
+    body = 1.0 - 2.0 * inset
     rows = []
     for py in range(s):
         row = bytearray()
@@ -41,9 +44,9 @@ def render(size):
             acc = [0, 0, 0, 0]
             for sy in range(SS):
                 for sx in range(SS):
-                    x = (px + (sx + 0.5) / SS) / s
-                    y = (py + (sy + 0.5) / SS) / s
-                    if not inside_rounded(x, y, 0.0, 0.0, 1.0, 1.0, 0.18):
+                    x = ((px + (sx + 0.5) / SS) / s - inset) / body
+                    y = ((py + (sy + 0.5) / SS) / s - inset) / body
+                    if not inside_rounded(x, y, 0.0, 0.0, 1.0, 1.0, radius):
                         continue
                     color = BLACK
                     if inside_rounded(x, y, 0.18, 0.18, 0.82, 0.82, 0.08):
@@ -73,8 +76,8 @@ def render(size):
     return rows
 
 
-def png_bytes(size):
-    rows = render(size)
+def png_bytes(size, inset=0.0, radius=0.18):
+    rows = render(size, inset, radius)
     raw = b"".join(b"\0" + r for r in rows)
 
     def chunk(tag, data):
@@ -103,6 +106,9 @@ def main():
     (out / "pshonhub.png").write_bytes(png_bytes(512))
     ico_sizes = [256, 48, 32, 16]
     (out / "pshonhub.ico").write_bytes(ico_bytes([(s, png_bytes(s)) for s in ico_sizes]))
+    # macOS: сетка Apple — тело 824×824 на холсте 1024×1024 (поле 100 px) со скруглением ~22.5 %,
+    # иначе иконка в Dock выглядит крупнее соседних.
+    (out / "pshonhub-macos.png").write_bytes(png_bytes(1024, inset=100 / 1024, radius=0.225))
     print(f"icons written to {out}")
 
 

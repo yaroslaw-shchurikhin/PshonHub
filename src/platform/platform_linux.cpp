@@ -155,4 +155,8 @@ bool open_browser_data_access_settings() {
     return false;
 }
 
+bool app_icon_from_bundle() {
+    return false;
+}
+
 } // namespace ph::platform
