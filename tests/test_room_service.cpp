@@ -597,6 +597,104 @@ TEST_CASE("saved owner key of a persistent room is restored") {
     CHECK((*h.last(2, "members"))["members"][1]["role"] == "owner");
 }
 
+TEST_CASE("settings of a persistent room are reported for saving and restored") {
+    const std::string asset(64, 'a');
+    service_config_t config;
+    config.m_persistent_rooms = {{"laundry", "Прачечная", {}}};
+    persistent_state_t saved;
+    int saves = 0;
+    {
+        harness_t h(config);
+        h.m_service.set_asset_lookup([&](std::string_view id) -> std::optional<asset_meta_t> {
+            return id == asset ? std::optional<asset_meta_t>(asset_meta_t{1920, 1080}) : std::nullopt;
+        });
+        h.m_service.set_state_listener([&](const std::string& room, const persistent_state_t& state) {
+            CHECK(room == "laundry");
+            saved = state;
+            ++saves;
+        });
+        h.connect(1);
+        h.join(1, "laundry");
+        h.send(1, {{"type", "update_settings"},
+                   {"background", {{"kind", "image"}, {"asset", asset}, {"dim", 0.4}, {"blur", 0.2}}},
+                   {"skip_sponsors", true},
+                   {"password", "pw"}});
+        h.send(1, {{"type", "set_repeat"}, {"mode", "all"}});
+        // Обычные комнаты не сохраняются.
+        h.connect(2);
+        const auto other = h.create_room(2);
+        h.send(2, {{"type", "update_settings"}, {"skip_sponsors", true}});
+        CHECK(other != "laundry");
+    }
+    CHECK(saves == 2);
+    CHECK(saved.m_settings.m_background.m_asset == asset);
+    CHECK(saved.m_settings.m_background.m_width == 1920);
+    CHECK(saved.m_settings.m_repeat == repeat_t::all);
+    CHECK(saved.m_settings.m_skip_sponsors);
+    CHECK(saved.m_password_hash == "h:pw");
+    CHECK(saved.m_configured_name == "Прачечная");
+
+    // Через JSON (как на диске) и обратно — без потерь.
+    const auto reparsed = parse_persistent_state(json_t::parse(to_json(saved).dump()));
+    REQUIRE(reparsed);
+    CHECK(*reparsed == saved);
+
+    config.m_persistent_rooms[0].m_saved_state = *reparsed;
+    harness_t h(config);
+    h.m_service.set_asset_lookup([&](std::string_view id) -> std::optional<asset_meta_t> {
+        return id == asset ? std::optional<asset_meta_t>(asset_meta_t{1920, 1080}) : std::nullopt;
+    });
+    h.connect(1);
+    h.join(1, "laundry", "pw"); // пароль тоже восстановлен
+    const auto settings = parse_room_settings((*h.last(1, "joined"))["snapshot"]["settings"]);
+    REQUIRE(settings);
+    CHECK(settings->m_background.m_asset == asset);
+    CHECK(settings->m_background.m_dim == doctest::Approx(0.4));
+    CHECK(settings->m_repeat == repeat_t::all);
+    CHECK(settings->m_skip_sponsors);
+    CHECK(settings->m_has_password);
+    CHECK(h.m_service.referenced_assets().contains(asset)); // файл фона не удаляется как ненужный
+}
+
+TEST_CASE("restored persistent room: --room name wins when changed, missing background is reset") {
+    persistent_state_t state;
+    state.m_settings.m_name = "Переименовали";
+    state.m_configured_name = "Прачечная";
+    state.m_settings.m_background.m_kind = background_kind_t::image;
+    state.m_settings.m_background.m_asset = std::string(64, 'b');
+    state.m_settings.m_has_password = true; // без хеша пароль не включается
+    {
+        service_config_t config;
+        config.m_persistent_rooms = {{"laundry", "Прачечная", {}, state}};
+        harness_t h(config);
+        h.m_service.set_asset_lookup([](std::string_view) { return std::optional<asset_meta_t>(); });
+        h.connect(1);
+        h.join(1, "laundry");
+        const auto settings = parse_room_settings((*h.last(1, "joined"))["snapshot"]["settings"]);
+        REQUIRE(settings);
+        CHECK(settings->m_name == "Переименовали");
+        CHECK(settings->m_background.m_kind == background_kind_t::none);
+        CHECK_FALSE(settings->m_has_password);
+        CHECK(h.m_service.referenced_assets().empty());
+    }
+    service_config_t config;
+    config.m_persistent_rooms = {{"laundry", "Кино", {}, state}};
+    harness_t h(config);
+    h.connect(1);
+    h.join(1, "laundry");
+    CHECK((*h.last(1, "joined"))["snapshot"]["settings"]["name"] == "Кино");
+}
+
+TEST_CASE("damaged persistent state is rejected") {
+    CHECK_FALSE(parse_persistent_state(json_t()));
+    CHECK_FALSE(parse_persistent_state(json_t::parse(R"({"version":1})")));
+    CHECK_FALSE(parse_persistent_state(json_t::parse(R"({"settings":{"name":"x"}})")));
+    CHECK_FALSE(parse_persistent_state(json_t::parse(
+        R"({"settings":{"name":"x","visibility":"private","buffering":"pause_all","default_perms":{"control":true,"queue":true},"background":{"kind":"image","asset":"../../etc"}}})")));
+    CHECK_FALSE(parse_persistent_state(json_t::parse(
+        R"({"settings":{"name":"x","visibility":"private","buffering":"pause_all","default_perms":{"control":true,"queue":true}},"password_hash":7})")));
+}
+
 TEST_CASE("welcome lists compatible protocol extensions") {
     harness_t h;
     h.connect(1);

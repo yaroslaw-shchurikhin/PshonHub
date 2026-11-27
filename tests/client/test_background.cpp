@@ -368,3 +368,106 @@ TEST_CASE("owner key of a persistent room is saved by the server and survives a 
     stop();
     fs::remove_all(data);
 }
+
+TEST_CASE("background and settings of a persistent room survive a server restart") {
+    const fs::path data = fs::temp_directory_path() / "pshonhub_room_state_test";
+    fs::remove_all(data);
+    io_thread_t server_io;
+    io_thread_t client_io;
+    net::http_client_t http(client_io.io());
+    worker_pool_t pool(2);
+    server::server_config_t config;
+    config.m_listen_address = "127.0.0.1";
+    config.m_port = 0;
+    config.m_data_dir = data;
+    config.m_service.m_persistent_rooms = {{"laundry", "Прачечная", {}}};
+    std::unique_ptr<server::ws_server_t> server;
+    std::string url;
+    const auto start = [&] {
+        uint16_t port = 0;
+        server_io.run_sync([&] {
+            server = std::make_unique<server::ws_server_t>(server_io.io(), config);
+            port = server->start();
+        });
+        url = "ws://127.0.0.1:" + std::to_string(port) + "/ws";
+    };
+    const auto stop = [&] {
+        server_io.run_sync([&] { server->stop(); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        server_io.run_sync([&] { server.reset(); });
+    };
+    task_queue_t main;
+    const auto enter = [&](member_t& m) {
+        const auto tick = [&] { m.m_room.tick(time::steady_us()); };
+        m.m_room.connect(url, [&](client::transport_t::callbacks_t cb) {
+            return client::make_ws_transport(client_io.io(), main, url, std::nullopt, std::move(cb));
+        }, "x");
+        m.m_room.join_room("laundry", {});
+        REQUIRE(pump_until(main, [&] { return m.m_room.in_room(); }, std::chrono::seconds(5), tick));
+        m.sync_endpoint();
+    };
+
+    start();
+    const std::string png = make_png(200, 100);
+    std::string asset_id;
+    {
+        member_t owner(http, pool, main, "state_owner");
+        enter(owner);
+        const auto tick = [&] { owner.m_room.tick(time::steady_us()); };
+        const fs::path file = fs::temp_directory_path() / "pshonhub_state_bg.png";
+        std::ofstream(file, std::ios::binary) << png;
+        using ref_result = result_t<client::asset_ref_t>;
+        auto uploaded = wait_result<ref_result>(main, [&](auto done) { owner.m_assets->upload_file(file, done); }, tick);
+        fs::remove(file);
+        REQUIRE(uploaded);
+        REQUIRE(*uploaded);
+        asset_id = (*uploaded)->m_id;
+        protocol::background_t bg;
+        bg.m_kind = protocol::background_kind_t::image;
+        bg.m_asset = asset_id;
+        bg.m_blur = 0.3;
+        owner.m_room.update_settings({{"background", protocol::to_json(bg)}, {"password", "пароль"}});
+        owner.m_room.set_repeat(protocol::repeat_t::one);
+        REQUIRE(pump_until(main, [&] {
+            const auto& s = owner.m_room.room().m_settings;
+            return s.m_background.m_asset == asset_id && s.m_repeat == protocol::repeat_t::one && s.m_has_password;
+        }, std::chrono::seconds(5), tick));
+        owner.m_room.disconnect();
+        main.drain();
+    }
+    const fs::path state_file = data / "rooms" / "laundry.state.json";
+    REQUIRE(fs::exists(state_file));
+    {
+        std::ifstream in(state_file);
+        const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        CHECK(text.find(asset_id) != std::string::npos);
+        CHECK(text.find("пароль") == std::string::npos); // на диске только хеш пароля
+    }
+
+    stop();
+    start(); // перезапуск: настройки и фон загружаются с диска, файл фона не удалён
+    {
+        member_t guest(http, pool, main, "state_guest");
+        guest.m_room.connect(url, [&](client::transport_t::callbacks_t cb) {
+            return client::make_ws_transport(client_io.io(), main, url, std::nullopt, std::move(cb));
+        }, "x");
+        guest.m_room.join_room("laundry", "пароль");
+        const auto tick = [&] { guest.m_room.tick(time::steady_us()); };
+        REQUIRE(pump_until(main, [&] { return guest.m_room.in_room(); }, std::chrono::seconds(5), tick));
+        guest.sync_endpoint();
+        const auto& s = guest.m_room.room().m_settings;
+        CHECK(s.m_background.m_asset == asset_id);
+        CHECK(s.m_background.m_width == 200);
+        CHECK(s.m_background.m_blur == doctest::Approx(0.3));
+        CHECK(s.m_repeat == protocol::repeat_t::one);
+        CHECK(s.m_has_password);
+        using path_result = result_t<fs::path>;
+        auto fetched = wait_result<path_result>(main, [&](auto done) { guest.m_assets->fetch(asset_id, done); }, tick);
+        REQUIRE(fetched);
+        CHECK(*fetched);
+        guest.m_room.disconnect();
+        main.drain();
+    }
+    stop();
+    fs::remove_all(data);
+}

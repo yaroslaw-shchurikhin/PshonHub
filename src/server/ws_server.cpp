@@ -53,36 +53,78 @@ std::filesystem::path owner_key_path(const std::filesystem::path& data_dir, cons
     return data_dir / "rooms" / (room_id + ".owner-key");
 }
 
-server_config_t with_saved_owner_keys(server_config_t config) {
+// Настройки постоянных комнат (фон, повтор и т. д., хеш пароля): <data>/rooms/<id>.state.json.
+std::filesystem::path state_path(const std::filesystem::path& data_dir, const std::string& room_id) {
+    return data_dir / "rooms" / (room_id + ".state.json");
+}
+
+constexpr std::streamsize k_max_state_file = 64 * 1024;
+
+std::optional<room::persistent_state_t> load_state(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        return std::nullopt;
+    }
+    std::string text(static_cast<size_t>(k_max_state_file) + 1, '\0');
+    in.read(text.data(), k_max_state_file + 1);
+    if (in.gcount() > k_max_state_file) {
+        log::warn(k_log, "{} is too large, ignored", path.string());
+        return std::nullopt;
+    }
+    text.resize(static_cast<size_t>(in.gcount()));
+    auto state = room::parse_persistent_state(protocol::json_t::parse(text, nullptr, false));
+    if (!state) {
+        log::warn(k_log, "{} is damaged, ignored", path.string());
+    }
+    return state;
+}
+
+server_config_t with_saved_rooms(server_config_t config) {
     for (auto& room : config.m_service.m_persistent_rooms) {
         std::ifstream in(owner_key_path(config.m_data_dir, room.m_id));
         std::string hash;
         if (in && std::getline(in, hash) && hash.starts_with("pbkdf2-sha256$")) {
             room.m_owner_key_hash = hash;
         }
+        room.m_saved_state = load_state(state_path(config.m_data_dir, room.m_id));
     }
     return config;
 }
 
-void save_owner_key(const std::filesystem::path& data_dir, const std::string& room_id, const std::string& hash) {
+// Атомарная запись (временный файл + переименование), только для владельца процесса: в файлах — хеши.
+void save_private_file(const std::filesystem::path& path, std::string_view text, std::string_view what,
+                       const std::string& room_id) {
     std::error_code ec;
-    const auto path = owner_key_path(data_dir, room_id);
-    if (hash.empty()) {
-        std::filesystem::remove(path, ec);
-        return;
-    }
     std::filesystem::create_directories(path.parent_path(), ec);
     const auto temp = path.string() + ".tmp";
     {
-        std::ofstream out(temp, std::ios::trunc);
-        out << hash << "\n";
+        std::ofstream out(temp, std::ios::trunc | std::ios::binary);
+        out << text;
         if (!out) {
-            log::error(k_log, "cannot save owner key of room {}", room_id);
+            log::error(k_log, "cannot save {} of room {}", what, room_id);
             return;
         }
     }
     std::filesystem::permissions(temp, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write, ec);
     std::filesystem::rename(temp, path, ec);
+    if (ec) {
+        log::error(k_log, "cannot save {} of room {}: {}", what, room_id, ec.message());
+    }
+}
+
+void save_owner_key(const std::filesystem::path& data_dir, const std::string& room_id, const std::string& hash) {
+    const auto path = owner_key_path(data_dir, room_id);
+    if (hash.empty()) {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        return;
+    }
+    save_private_file(path, hash + "\n", "owner key", room_id);
+}
+
+void save_state(const std::filesystem::path& data_dir, const std::string& room_id,
+                const room::persistent_state_t& state) {
+    save_private_file(state_path(data_dir, room_id), room::to_json(state).dump(2) + "\n", "settings", room_id);
 }
 
 } // namespace
@@ -112,6 +154,9 @@ struct ws_server_t::impl_t : std::enable_shared_from_this<impl_t> {
         m_http = std::make_unique<net::http_client_t>(io);
         m_service.set_owner_key_listener([this](const std::string& room_id, const std::string& hash) {
             save_owner_key(m_config.m_data_dir, room_id, hash);
+        });
+        m_service.set_state_listener([this](const std::string& room_id, const room::persistent_state_t& state) {
+            save_state(m_config.m_data_dir, room_id, state);
         });
         m_service.set_asset_lookup([this](std::string_view id) -> std::optional<room::asset_meta_t> {
             if (auto asset = m_assets->get(id)) {
@@ -518,7 +563,7 @@ struct ws_server_t::impl_t : std::enable_shared_from_this<impl_t> {
 };
 
 ws_server_t::ws_server_t(asio::io_context& io, server_config_t config)
-    : m_impl(std::make_shared<impl_t>(io, with_saved_owner_keys(std::move(config)))) {}
+    : m_impl(std::make_shared<impl_t>(io, with_saved_rooms(std::move(config)))) {}
 
 ws_server_t::~ws_server_t() {
     stop();

@@ -61,6 +61,7 @@ struct room_t {
     uint64_t m_next_item = 1;
     uint64_t m_next_member = 1;
     bool m_persistent = false; // не истекает, когда пустеет
+    std::string m_configured_name; // название из --room (для постоянных комнат)
 };
 
 std::string sanitize_name(std::string_view raw, std::string_view fallback, size_t max_bytes) {
@@ -98,6 +99,7 @@ struct service_t::impl_t {
     int64_t m_now_us = 0;
     asset_lookup_t m_asset_lookup;
     owner_key_listener_t m_owner_key_listener;
+    state_listener_t m_state_listener;
 
     impl_t(service_config_t config, crypto_t crypto) : m_config(config), m_crypto(std::move(crypto)) {}
 
@@ -144,6 +146,9 @@ struct service_t::impl_t {
         json_t j = make_message(msg::k_settings);
         j["settings"] = to_json(room.m_settings);
         broadcast(room, j);
+        if (room.m_persistent && m_state_listener) {
+            m_state_listener(room.m_id, persistent_state_t{room.m_settings, room.m_password_hash, room.m_configured_name});
+        }
     }
 
     json_t members_json(const room_t& room) const {
@@ -1305,13 +1310,55 @@ service_t::service_t(service_config_t config, crypto_t crypto)
     for (const auto& persistent : config.m_persistent_rooms) {
         room_t room;
         room.m_id = persistent.m_id;
-        room.m_settings.m_name = sanitize_name(persistent.m_name, persistent.m_id, limits::k_max_room_name);
+        const std::string configured_name = sanitize_name(persistent.m_name, persistent.m_id, limits::k_max_room_name);
+        if (const auto& saved = persistent.m_saved_state) {
+            room.m_settings = saved->m_settings;
+            room.m_password_hash = saved->m_password_hash;
+            if (saved->m_configured_name != configured_name || room.m_settings.m_name.empty()) {
+                room.m_settings.m_name = configured_name;
+            }
+        } else {
+            room.m_settings.m_name = configured_name;
+        }
+        room.m_settings.m_has_password = !room.m_password_hash.empty();
+        room.m_configured_name = configured_name;
         room.m_persistent = true;
         room.m_owner_key_hash = persistent.m_owner_key_hash;
         room.m_settings.m_has_owner_key = !persistent.m_owner_key_hash.empty();
+        log::info(k_log, "persistent room {} ({}){}", persistent.m_id, room.m_settings.m_name,
+                  persistent.m_saved_state ? ", settings restored" : "");
         m_impl->m_rooms.emplace(room.m_id, std::move(room));
-        log::info(k_log, "persistent room {} ({})", persistent.m_id, persistent.m_name);
     }
+}
+
+json_t to_json(const persistent_state_t& state) {
+    return {{"version", 1},
+            {"settings", to_json(state.m_settings)},
+            {"password_hash", state.m_password_hash},
+            {"configured_name", state.m_configured_name}};
+}
+
+std::optional<persistent_state_t> parse_persistent_state(const json_t& value) {
+    if (!value.is_object()) {
+        return std::nullopt;
+    }
+    field_reader_t r(value);
+    const json_t* settings_json = r.object("settings");
+    persistent_state_t state;
+    state.m_password_hash = r.string("password_hash", 512, false);
+    state.m_configured_name = r.string("configured_name", limits::k_max_room_name * 4, false);
+    if (!r.ok() || !settings_json) {
+        return std::nullopt;
+    }
+    auto settings = parse_room_settings(*settings_json);
+    if (!settings) {
+        return std::nullopt;
+    }
+    state.m_settings = std::move(*settings);
+    state.m_settings.m_name = sanitize_name(state.m_settings.m_name, "", limits::k_max_room_name);
+    state.m_settings.m_background.m_origin =
+        sanitize_name(state.m_settings.m_background.m_origin, "", limits::k_max_origin);
+    return state;
 }
 
 std::optional<persistent_room_t> parse_persistent_room(std::string_view text) {
@@ -1395,6 +1442,25 @@ void service_t::set_owner_key_listener(owner_key_listener_t listener) {
 
 void service_t::set_asset_lookup(asset_lookup_t lookup) {
     m_impl->m_asset_lookup = std::move(lookup);
+    for (auto& [id, room] : m_impl->m_rooms) {
+        auto& background = room.m_settings.m_background;
+        if (!room.m_persistent || background.m_kind != background_kind_t::image) {
+            continue;
+        }
+        const auto meta = m_impl->m_asset_lookup ? m_impl->m_asset_lookup(background.m_asset) : std::nullopt;
+        if (!meta) {
+            log::warn(k_log, "room {}: saved background {} is gone, reset", id, background.m_asset);
+            background = background_t{};
+            continue;
+        }
+        // Размеры — из файла хранилища, как и при установке фона.
+        background.m_width = meta->m_width;
+        background.m_height = meta->m_height;
+    }
+}
+
+void service_t::set_state_listener(state_listener_t listener) {
+    m_impl->m_state_listener = std::move(listener);
 }
 
 auth_result_t service_t::authorize_owner(std::string_view room_id, std::string_view member_id,
