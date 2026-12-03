@@ -212,6 +212,8 @@ private:
     void shutdown();
     void process_event(const SDL_Event& e);
     void frame();
+    void live_resize_frame(SDL_WindowID id);
+    static bool SDLCALL event_watch(void* user, SDL_Event* e);
     void render_window(window_t& w, bool pip, const ui::video_frame_t& video);
     void handle_requests(const ui::window_requests_t& requests);
     void open_pip();
@@ -256,6 +258,7 @@ private:
     std::unique_ptr<platform::global_hotkeys_t> m_hotkeys;
     std::optional<platform::hotkey_t> m_pending_hotkey;
     bool m_running = true;
+    bool m_in_frame = false;
     int m_last_video_w = 0;
     int m_last_video_h = 0;
 };
@@ -340,6 +343,7 @@ bool application_t::init() {
     apply_hotkeys();
     m_app->check_dependencies();
     g_pip_state = &m_pip_state;
+    SDL_AddEventWatch(event_watch, this);
     return true;
 }
 
@@ -626,7 +630,35 @@ void application_t::render_window(window_t& w, bool pip, const ui::video_frame_t
     handle_requests(requests);
 }
 
+bool SDLCALL application_t::event_watch(void* user, SDL_Event* e) {
+    // Пока пользователь тянет край окна, macOS и Windows крутят собственный модальный цикл и run()
+    // стоит: без этого видео замирает, синхронизация не тикает, а новая область окна — мусор.
+    // SDL присылает EXPOSED с data1 = 1 из главного потока именно для перерисовки отсюда.
+    if (e->type == SDL_EVENT_WINDOW_EXPOSED && e->window.data1 == 1) {
+        static_cast<application_t*>(user)->live_resize_frame(e->window.windowID);
+    }
+    return true;
+}
+
+void application_t::live_resize_frame(SDL_WindowID id) {
+    if (m_in_frame || !m_running) {
+        return;
+    }
+    const int64_t now_ms = time::steady_ms();
+    if (id == m_main.id()) {
+        m_main.touch(now_ms);
+    } else if (m_pip.m_window && id == m_pip.id()) {
+        m_pip.touch(now_ms);
+    }
+    frame();
+}
+
 void application_t::frame() {
+    m_in_frame = true;
+    struct in_frame_reset_t {
+        bool& m_flag;
+        ~in_frame_reset_t() { m_flag = false; }
+    } in_frame_reset{m_in_frame};
     const int64_t now_us = time::steady_us();
     const int64_t now_ms = now_us / 1000;
     if (m_app->queue().drain() > 0) {
@@ -1028,6 +1060,7 @@ void application_t::selftest_step(int64_t now_ms) {
 }
 
 void application_t::shutdown() {
+    SDL_RemoveEventWatch(event_watch, this);
     g_pip_state = nullptr;
     if (m_app) {
         save_geometry();

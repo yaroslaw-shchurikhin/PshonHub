@@ -44,7 +44,9 @@ void draw_pip_window(app_t& app, pip_ui_state_t& state, const video_frame_t& fra
     // Показ элементов управления при движении мыши внутри окна.
     const ImGuiIO& io = ImGui::GetIO();
     const int64_t now_ms = time::steady_ms();
-    const bool inside = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
+    // ChildWindows обязателен: над нижней панелью (дочернее окно) родитель иначе «не под мышью»,
+    // и панель пряталась бы и появлялась через кадр.
+    const bool inside = ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
                         io.MousePos.x >= min.x && io.MousePos.y >= min.y && io.MousePos.x < max.x && io.MousePos.y < max.y;
     if (inside && (io.MousePos.x != state.m_last_mouse.x || io.MousePos.y != state.m_last_mouse.y)) {
         state.m_controls_until_ms = now_ms + k_hide_after_ms;
@@ -122,17 +124,16 @@ void draw_pip_window(app_t& app, pip_ui_state_t& state, const video_frame_t& fra
         ImGui::SameLine();
         o.m_disabled = false;
         auto& settings = app.settings();
-        if (icon_button("##pip_mute", settings.m_muted ? icon_t::mute : icon_t::volume, o)) {
+        // В узком окне — только кнопка динамика, ползунок не выдвигается.
+        const auto vol = volume_control("##pip_volume", settings.m_volume,
+                                        {.m_max = 130.0, .m_muted = settings.m_muted, .m_on_overlay = true,
+                                         .m_button_size = tok::icon_lg,
+                                         .m_slider_width = size.x > scaled(tok::pip_volume_min_w) ? tok::pip_volume_w : 0.0f});
+        if (vol.m_toggle_mute) {
             app.toggle_mute();
         }
-        if (size.x > scaled(tok::pip_volume_min_w)) {
-            ImGui::SameLine();
-            ImGui::SetNextItemWidth(scaled(tok::pip_volume_w));
-            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (scaled(tok::icon_lg) - ImGui::GetFrameHeight()) * 0.5f);
-            float volume = static_cast<float>(settings.m_volume);
-            if (ImGui::SliderFloat("##pip_volume", &volume, 0.0f, 130.0f, "")) {
-                app.set_volume(volume);
-            }
+        if (vol.m_volume) {
+            app.set_volume(*vol.m_volume);
         }
         if (!live && size.x > scaled(tok::pip_time_min_w)) {
             ImGui::SameLine();

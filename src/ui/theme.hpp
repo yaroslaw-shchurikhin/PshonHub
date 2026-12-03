@@ -140,6 +140,13 @@ inline constexpr float seek_track_active = 6.0f;
 inline constexpr float seek_knob = 7.0f;
 inline constexpr float seek_chapter_gap = 2.0f; // разрыв полосы между главами
 
+// Громкость
+inline constexpr float volume_w = 76.0f;
+inline constexpr float volume_track = 3.0f;
+inline constexpr float volume_knob = 5.0f;
+inline constexpr float volume_knob_active = 6.5f;
+inline constexpr float volume_expand_seconds = 0.15f;
+
 // PiP
 inline constexpr float pip_bar_h = 78.0f;
 inline constexpr float pip_top_h = 44.0f;

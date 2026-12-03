@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <format>
 #include <numbers>
 
 namespace ph::ui {
@@ -349,6 +350,75 @@ std::optional<double> seek_bar(const char* id, seek_bar_state_t& state, double p
             ImGui::SetTooltip("%s", label.c_str());
         }
     }
+    return result;
+}
+
+volume_control_result_t volume_control(const char* id, double volume, const volume_control_options_t& o) {
+    volume_control_result_t result;
+    ImGui::PushID(id);
+    ImGuiStorage* storage = ImGui::GetStateStorage();
+    const ImGuiID expand_id = ImGui::GetID("##expand");
+    float expand = storage->GetFloat(expand_id, 0.0f);
+
+    const bool silent = o.m_muted || volume <= 0;
+    ImGui::BeginGroup();
+    icon_button_options_t button{.m_size = o.m_button_size, .m_tooltip = o.m_tooltip, .m_on_overlay = o.m_on_overlay};
+    if (icon_button("##mute", silent ? icon_t::mute : icon_t::volume, button)) {
+        result.m_toggle_mute = true;
+    }
+    const float h = scaled(o.m_button_size);
+    const float full_w = scaled(o.m_slider_width);
+    // Плавное выдвижение: ширина элемента растёт, а сам ползунок проявляется слева направо.
+    const float shown_w = std::round(full_w * expand);
+    bool slider_active = false;
+    if (shown_w >= 1.0f) {
+        ImGui::SameLine(0, 0);
+        const ImVec2 pos = ImGui::GetCursorScreenPos();
+        ImGui::InvisibleButton("##slider", ImVec2(shown_w, h));
+        const bool hovered = ImGui::IsItemHovered();
+        slider_active = ImGui::IsItemActive();
+        // Кружок не должен вылезать за область элемента: дорожка короче на радиус с каждой стороны.
+        const float pad = scaled(tok::volume_knob_active);
+        const float x0 = pos.x + pad;
+        const float track_w = std::max(full_w - pad * 2, 1.0f);
+        if (slider_active) {
+            const float t = std::clamp((ImGui::GetIO().MousePos.x - x0) / track_w, 0.0f, 1.0f);
+            const double value = std::round(t * o.m_max);
+            if (value != volume) {
+                result.m_volume = value;
+            }
+        }
+        const double shown_value = result.m_volume.value_or(volume);
+        const palette_t& p = palette();
+        const ImVec4 fg = o.m_on_overlay ? ImVec4(1, 1, 1, 1) : p.m_text;
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->PushClipRect(pos, ImVec2(pos.x + shown_w, pos.y + h), true);
+        const float track_h = scaled(tok::volume_track);
+        const float cy = pos.y + h * 0.5f;
+        const float frac = o.m_muted ? 0.0f : static_cast<float>(std::clamp(shown_value / o.m_max, 0.0, 1.0));
+        const float x = x0 + track_w * frac;
+        dl->AddRectFilled(ImVec2(x0, cy - track_h * 0.5f), ImVec2(x0 + track_w, cy + track_h * 0.5f), color(fg, 0.25f), track_h);
+        dl->AddRectFilled(ImVec2(x0, cy - track_h * 0.5f), ImVec2(x, cy + track_h * 0.5f), color(fg), track_h);
+        dl->AddCircleFilled(ImVec2(x, cy), scaled(hovered || slider_active ? tok::volume_knob_active : tok::volume_knob),
+                            color(fg), 20);
+        dl->PopClipRect();
+        if (hovered || slider_active) {
+            ImGui::SetTooltip("%s", o.m_muted ? "Без звука" : std::format("{:.0f}%", shown_value).c_str());
+        }
+    }
+    ImGui::EndGroup();
+
+    const bool group_hovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
+                               ImGui::IsMouseHoveringRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+    if (group_hovered && !slider_active && ImGui::GetIO().MouseWheel != 0.0f) {
+        const double step = ImGui::GetIO().MouseWheel > 0 ? o.m_wheel_step : -o.m_wheel_step;
+        result.m_volume = std::clamp(volume + step, 0.0, o.m_max);
+    }
+    const float target = group_hovered || slider_active ? 1.0f : 0.0f;
+    const float step = ImGui::GetIO().DeltaTime / tok::volume_expand_seconds;
+    expand = target > expand ? std::min(target, expand + step) : std::max(target, expand - step);
+    storage->SetFloat(expand_id, expand);
+    ImGui::PopID();
     return result;
 }
 

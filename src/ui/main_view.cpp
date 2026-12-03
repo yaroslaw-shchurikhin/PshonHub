@@ -478,6 +478,19 @@ void draw_controls(app_t& app, main_ui_state_t& state, window_requests_t& reques
         pb.next();
     }
     ImGui::SameLine();
+    // Громкость — рядом с остальными кнопками, как на YouTube: ползунок выдвигается при наведении
+    // и сдвигает время вправо, не задевая правый блок.
+    auto& settings = app.settings();
+    const auto vol = volume_control("##volume", settings.m_volume,
+                                    {.m_max = 130.0, .m_muted = settings.m_muted, .m_on_overlay = overlay,
+                                     .m_button_size = tok::icon_control, .m_tooltip = "Звук (M)"});
+    if (vol.m_toggle_mute) {
+        app.toggle_mute();
+    }
+    if (vol.m_volume) {
+        app.set_volume(*vol.m_volume);
+    }
+    ImGui::SameLine(0, ImGui::GetStyle().ItemSpacing.x + scaled(tok::space_xs));
     const float text_y = ImGui::GetCursorPosY() + (scaled(tok::icon_control) - ImGui::GetTextLineHeight()) * 0.5f;
     ImGui::SetCursorPosY(text_y);
     if (live) {
@@ -495,23 +508,10 @@ void draw_controls(app_t& app, main_ui_state_t& state, window_requests_t& reques
     }
 
     // Правый блок
-    const float right_w = scaled(tok::icon_control) * 6 + ImGui::GetStyle().ItemSpacing.x * 6 + scaled(tok::field_xs);
+    const float right_w = scaled(tok::icon_control) * 3 + ImGui::GetStyle().ItemSpacing.x * 2;
     // Правый блок прижат к краю, но не наезжает на время при узком окне.
     const float after_time = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x + scaled(tok::space_xl);
     ImGui::SameLine(std::max(after_time, ImGui::GetWindowWidth() - right_w - ImGui::GetStyle().WindowPadding.x));
-    auto& settings = app.settings();
-    if (icon_button("##mute", settings.m_muted || settings.m_volume <= 0 ? icon_t::mute : icon_t::volume,
-                    opts("Звук (M)"))) {
-        app.toggle_mute();
-    }
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(scaled(tok::field_xs));
-    float volume = static_cast<float>(settings.m_volume);
-    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (scaled(tok::icon_control) - ImGui::GetFrameHeight()) * 0.5f);
-    if (ImGui::SliderFloat("##volume", &volume, 0.0f, 130.0f, "%.0f")) {
-        app.set_volume(volume);
-    }
-    ImGui::SameLine();
 
     // Настройки потока: скорость, качество, аудио, субтитры.
     if (icon_button("##stream_menu", icon_t::chevron_down, opts("Качество, скорость, субтитры", !has_item))) {

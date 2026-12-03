@@ -45,6 +45,23 @@ struct seek_marks_t {
 std::optional<double> seek_bar(const char* id, seek_bar_state_t& state, double position, double duration,
                                double buffered_until, bool enabled, float height, const seek_marks_t& marks = {});
 
+// Громкость в духе YouTube: кнопка динамика, справа от неё при наведении выдвигается тонкий
+// ползунок (значение — в подсказке). Колесо мыши над элементом меняет громкость на шаг.
+struct volume_control_options_t {
+    double m_max = 100.0;
+    double m_wheel_step = 5.0;
+    bool m_muted = false;
+    bool m_on_overlay = false;           // поверх видео: светлые иконка и ползунок независимо от темы
+    float m_button_size = tok::icon_lg;  // до масштабирования
+    float m_slider_width = tok::volume_w;
+    const char* m_tooltip = nullptr;     // подсказка кнопки динамика
+};
+struct volume_control_result_t {
+    bool m_toggle_mute = false;
+    std::optional<double> m_volume;      // новое значение, если пользователь его изменил
+};
+volume_control_result_t volume_control(const char* id, double volume, const volume_control_options_t& options = {});
+
 bool toggle(const char* id, bool* value);
 void spinner(const char* id, float radius, ImU32 col);
 bool accent_button(const char* label, ImVec2 size = ImVec2(0, 0), bool enabled = true);
