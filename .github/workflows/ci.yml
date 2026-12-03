@@ -98,7 +98,10 @@ jobs:
         run: |
           tar -xzf PshonHub-*-linux-x86_64.tar.gz
           cd PshonHub-*-linux-x86_64
-          for b in bin/*; do ! LD_LIBRARY_PATH=$PWD/lib ldd "$b" | grep "not found"; done
+          # «!» перед командой не срабатывает на set -e — нужна явная проверка.
+          for b in bin/*; do
+            if LD_LIBRARY_PATH=$PWD/lib ldd "$b" | grep "not found"; then echo "::error::$b: missing libraries"; exit 1; fi
+          done
           ./share/pshonhub/tools/ytdlp/yt-dlp_linux --version
           ./share/pshonhub/tools/deno --version
           ./pshonhub-probe "$SMOKE_URL" --seconds 3
@@ -167,7 +170,9 @@ jobs:
             codesign --display --requirements - $app 2>&1 | grep -i 'identifier "app.pshonhub.client" and certificate root = H"2a8c6364ae3baa3360f8c9307e495b047ace124e"'
           fi
           # Пакет не должен ссылаться на библиотеки Homebrew.
-          ! otool -L $app/Contents/MacOS/PshonHub $app/Contents/Frameworks/*.dylib | grep -E "/opt/homebrew|/usr/local/opt"
+          if otool -L $app/Contents/MacOS/PshonHub $app/Contents/Frameworks/*.dylib | grep -E "/opt/homebrew|/usr/local/opt"; then
+            echo "::error::the bundle links Homebrew libraries"; exit 1
+          fi
           $app/Contents/Resources/tools/ytdlp/yt-dlp_macos --version
           $app/Contents/Resources/tools/deno --version
           $app/Contents/MacOS/pshonhub-probe "$SMOKE_URL" --seconds 3
