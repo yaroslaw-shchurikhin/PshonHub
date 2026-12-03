@@ -23,14 +23,14 @@ Discord Watch Together и Rave. Каждый участник сам получ�
 
 ## Состояние
 
-Версия **0.3.1**. Готовые сборки — на странице
+Версия **0.3.2**. Готовые сборки — на странице
 [Releases](https://github.com/yaroslaw-shchurikhin/PshonHub/releases).
 
 | Платформа | Пакет | Требования |
 |---|---|---|
-| macOS (Apple Silicon) | `PshonHub-0.3.1-macos-arm64.zip` | macOS 15 и новее |
-| Windows x86_64 | `PshonHub-0.3.1-windows-x86_64.zip` (переносимый, без установки) | Windows 10/11, OpenGL 3.3 |
-| Linux x86_64 | `PshonHub-0.3.1-linux-x86_64.tar.gz` (переносимый) | glibc 2.43+ (например, Ubuntu 26.04 или Arch), OpenGL 3.3, X11 или Wayland |
+| macOS (Apple Silicon) | `PshonHub-0.3.2-macos-arm64.zip` | macOS 15 и новее |
+| Windows x86_64 | `PshonHub-0.3.2-windows-x86_64.zip` (переносимый, без установки) | Windows 10/11, OpenGL 3.3 |
+| Linux x86_64 | `PshonHub-0.3.2-linux-x86_64.tar.gz` (переносимый) | glibc 2.43+ (например, Ubuntu 26.04 или Arch), OpenGL 3.3, X11 или Wayland |
 | Сервер | Docker-образ из `Dockerfile.server`, `pshonhub-server` в архивах Windows и Linux | любой Linux с Docker |
 
 В пакеты клиента входят libmpv, FFmpeg, SDL3, yt-dlp и Deno — дополнительно ничего ставить не нужно.
@@ -92,7 +92,7 @@ PSHONHUB_DOMAIN=watch.example.com docker compose -f deploy/docker-compose.tls.ym
    yt-dlp берёт cookies из выбранного браузера только на этом компьютере; на сервер и другим участникам
    они не передаются (у каждого зрителя должен быть свой вход). На macOS данные браузеров защищены
    системой: выдайте PshonHub «Полный доступ к диску» (Системные настройки → Конфиденциальность и
-   безопасность) и перезапустите приложение. Начиная со следующей после 0.3.1 версии сборки подписаны
+   безопасность) и перезапустите приложение. Начиная с версии 0.3.2 сборки подписаны
    постоянным сертификатом проекта, и доступ сохраняется между обновлениями; при переходе с 0.3.1 и более
    ранних один раз удалите PshonHub из списка кнопкой «−» и добавьте заново.
 
