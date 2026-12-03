@@ -26,24 +26,27 @@ void speaker(ImDrawList* dl, ImVec2 m, float s, ImU32 col) {
     dl->AddConvexPolyFilled(pts, 6, col);
 }
 
-void circular_arrow(ImDrawList* dl, ImVec2 m, float s, ImU32 col, bool forward, float thickness) {
-    const ImVec2 c = at(m, s, 0.5f, 0.52f);
-    const float r = s * 0.32f;
-    const float a0 = forward ? -k_pi * 0.35f : -k_pi * 0.65f;
-    const float a1 = forward ? k_pi * 1.15f : -k_pi * 2.15f;
-    dl->PathArcTo(c, r, a0, a1, 24);
-    dl->PathStroke(col, thickness);
-    const ImVec2 tip(c.x + std::cos(a0) * r, c.y + std::sin(a0) * r);
-    const float d = s * 0.12f;
-    const float dir = forward ? 1.0f : -1.0f;
-    dl->AddTriangleFilled(ImVec2(tip.x + dir * d, tip.y), ImVec2(tip.x - dir * d * 0.6f, tip.y - d), ImVec2(tip.x - dir * d * 0.6f, tip.y + d), col);
-}
-
 // Наконечник стрелки в точке tip, направленный по (dx, dy) — единичному вектору.
 void arrow_head(ImDrawList* dl, ImVec2 tip, float dx, float dy, float size, ImU32 col) {
     const ImVec2 back(tip.x - dx * size, tip.y - dy * size);
     dl->AddTriangleFilled(tip, ImVec2(back.x - dy * size * 0.7f, back.y + dx * size * 0.7f),
                           ImVec2(back.x + dy * size * 0.7f, back.y - dx * size * 0.7f), col);
+}
+
+// Круговая стрелка перемотки: дуга почти во весь круг заканчивается наверху наконечником,
+// который смотрит по ходу движения (вперёд — по часовой стрелке, назад — против), а разрыв
+// дуги остаётся перед ним. Так направление читается сразу и обе иконки зеркальны.
+void circular_arrow(ImDrawList* dl, ImVec2 m, float s, ImU32 col, bool forward, float thickness) {
+    const ImVec2 c = at(m, s, 0.5f, 0.54f);
+    const float r = s * 0.31f;
+    const float top = -k_pi * 0.5f;
+    const float sweep = k_pi * 1.62f;
+    const float dir = forward ? 1.0f : -1.0f;
+    // В экранных координатах угол растёт по часовой стрелке.
+    dl->PathArcTo(c, r, top - dir * sweep, top, 32);
+    dl->PathStroke(col, thickness);
+    const float head = s * 0.17f;
+    arrow_head(dl, ImVec2(c.x + dir * head, c.y - r), dir, 0.0f, head, col);
 }
 
 void repeat_loop(ImDrawList* dl, ImVec2 m, float s, ImU32 col, float t) {
@@ -82,7 +85,8 @@ void draw_icon(ImDrawList* dl, icon_t icon, ImVec2 m, float s, ImU32 col) {
     case icon_t::forward10: {
         circular_arrow(dl, m, s, col, icon == icon_t::forward10, t);
         const char* label = "10";
-        ImFont* font = ImGui::GetFont();
+        // Полужирный — чтобы цифры не терялись рядом с толстой дугой.
+        ImFont* font = fonts().m_semibold ? fonts().m_semibold : ImGui::GetFont();
         const float fs = s * 0.30f;
         const ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, label);
         dl->AddText(font, fs, ImVec2(m.x + (s - ts.x) * 0.5f, m.y + (s - ts.y) * 0.54f), col, label);
