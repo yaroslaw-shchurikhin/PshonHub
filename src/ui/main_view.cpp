@@ -281,6 +281,48 @@ void draw_lobby(app_t& app, main_ui_state_t& state) {
 
 // ---- верхняя панель ----------------------------------------------------------------
 
+// Сколько людей в комнате — видно сразу, без вкладки «Участники»; щелчок открывает её.
+// Считаются только подключённые: отключившийся участник ещё числится в комнате, пока его ждут.
+// text_mid_y — середина строки с кодом комнаты (экранная): число стоит на одной линии с ним.
+void draw_members_chip(app_t& app, main_ui_state_t& state, float text_mid_y) {
+    const palette_t& p = palette();
+    const auto& members = app.room().room().m_members;
+    const auto online = std::ranges::count_if(members, [](const auto& m) { return m.m_connected; });
+    const std::string label = std::to_string(online);
+    const float pad = scaled(tok::space_sm);
+    const float icon = scaled(tok::icon_inline);
+    const float gap = scaled(tok::space_xs);
+    const ImVec2 size(pad + icon + gap + ImGui::CalcTextSize(label.c_str()).x + pad, ImGui::GetFrameHeight());
+
+    ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, text_mid_y - size.y * 0.5f));
+    const ImVec2 min = ImGui::GetCursorScreenPos();
+    if (ImGui::InvisibleButton("##members_chip", size)) {
+        state.m_tab = sidebar_tab_t::members;
+    }
+    const bool hovered = ImGui::IsItemHovered();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    if (hovered) {
+        dl->AddRectFilled(min, ImVec2(min.x + size.x, min.y + size.y), ImGui::GetColorU32(ImGuiCol_ButtonHovered),
+                          scaled(tok::radius_md));
+    }
+    const ImU32 fg = color(hovered ? p.m_text : p.m_text_dim);
+    draw_icon(dl, icon_t::users, ImVec2(min.x + pad, min.y + (size.y - icon) * 0.5f), icon, fg);
+    const float text_h = ImGui::GetTextLineHeight();
+    dl->AddText(ImVec2(min.x + pad + icon + gap, min.y + (size.y - text_h) * 0.5f), fg, label.c_str());
+
+    if (hovered && ImGui::BeginTooltip()) {
+        for (const auto& m : members) {
+            if (m.m_connected) {
+                ImGui::TextUnformatted(m.m_name.c_str());
+            }
+        }
+        if (const auto away = static_cast<std::ptrdiff_t>(members.size()) - online; away > 0) {
+            text_dim(std::format("нет связи: {}", away));
+        }
+        ImGui::EndTooltip();
+    }
+}
+
 void draw_top_bar(app_t& app, main_ui_state_t& state, window_requests_t& requests) {
     const palette_t& p = palette();
     auto& room = app.room();
@@ -312,6 +354,8 @@ void draw_top_bar(app_t& app, main_ui_state_t& state, window_requests_t& request
         if (!room.is_local()) {
             ImGui::SameLine();
             ImGui::AlignTextToFramePadding();
+            const float id_mid_y = ImGui::GetCursorScreenPos().y + ImGui::GetStyle().FramePadding.y +
+                                   ImGui::GetTextLineHeight() * 0.5f;
             text_dim(room.room().m_room_id);
             ImGui::SameLine();
             ImGui::SetCursorPosY(center_y);
@@ -319,6 +363,8 @@ void draw_top_bar(app_t& app, main_ui_state_t& state, window_requests_t& request
                 ImGui::SetClipboardText(app.invite_link().c_str());
                 app.notify("Ссылка-приглашение скопирована", toast_level_t::success);
             }
+            ImGui::SameLine(0, scaled(tok::space_md));
+            draw_members_chip(app, state, id_mid_y);
         } else {
             ImGui::SameLine();
             ImGui::AlignTextToFramePadding();
