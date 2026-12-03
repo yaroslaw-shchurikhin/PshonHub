@@ -9,6 +9,9 @@ on:
 env:
   # Тестовый HLS-поток Apple: проверка воспроизведения без YouTube (IP раннеров GitHub часто блокируются).
   SMOKE_URL: https://devstreaming-cdn.apple.com/videos/streaming/examples/img_bipbop_adv_example_fmp4/master.m3u8
+  # Квота хранилища артефактов общая на репозиторий: пакеты веток и PR нужны лишь на время проверки,
+  # пакеты тегов — до публикации выпуска.
+  PACKAGE_RETENTION_DAYS: ${{ github.ref_type == 'tag' && 30 || 7 }}
 
 jobs:
   linux:
@@ -41,6 +44,7 @@ jobs:
         with:
           name: pshonhub-linux-x86_64
           path: dist/*.tar.gz
+          retention-days: ${{ env.PACKAGE_RETENTION_DAYS }}
 
   linux-package-test:
     name: Linux package on a clean system
@@ -73,6 +77,7 @@ jobs:
         with:
           name: selftest-linux
           path: shots/*.png
+          retention-days: 7
 
   macos:
     name: macOS ARM64
@@ -139,10 +144,12 @@ jobs:
         with:
           name: selftest-macos
           path: shots/*.png
+          retention-days: 7
       - uses: actions/upload-artifact@v4
         with:
           name: pshonhub-macos-arm64
           path: dist/*.zip
+          retention-days: ${{ env.PACKAGE_RETENTION_DAYS }}
 
   windows:
     name: Windows x86_64 (MSYS2 UCRT64)
@@ -185,6 +192,7 @@ jobs:
         with:
           name: pshonhub-windows-x86_64
           path: dist/*.zip
+          retention-days: ${{ env.PACKAGE_RETENTION_DAYS }}
 
   server-image:
     name: Server Docker image
