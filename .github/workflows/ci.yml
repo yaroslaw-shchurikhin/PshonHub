@@ -9,13 +9,34 @@ on:
 env:
   # Тестовый HLS-поток Apple: проверка воспроизведения без YouTube (IP раннеров GitHub часто блокируются).
   SMOKE_URL: https://devstreaming-cdn.apple.com/videos/streaming/examples/img_bipbop_adv_example_fmp4/master.m3u8
-  # Квота хранилища артефактов общая на репозиторий: пакеты веток и PR нужны лишь на время проверки,
-  # пакеты тегов — до публикации выпуска.
-  PACKAGE_RETENTION_DAYS: ${{ github.ref_type == 'tag' && 30 || 7 }}
+  # Квота артефактов приватного репозитория мала (на бесплатном тарифе — 500 МБ), а пакеты одного прогона
+  # занимают ~460 МБ: артефакты — только для веток и ненадолго, пакеты тегов идут сразу в черновик выпуска,
+  # файлы которого в эту квоту не входят.
+  PACKAGE_RETENTION_DAYS: 7
+  GH_REPO: ${{ github.repository }}
+  GH_TOKEN: ${{ github.token }}
+
+# Черновик выпуска и загрузка в него пакетов.
+permissions:
+  contents: write
 
 jobs:
+  # Черновик создаётся одной задачей до сборок: при параллельном создании из нескольких задач
+  # появились бы дубликаты (черновики не закрепляют тег).
+  release-draft:
+    name: Release draft
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create the draft for a tag
+        if: github.ref_type == 'tag'
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then exit 0; fi
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+            --title "PshonHub ${GITHUB_REF_NAME#v}" --notes "Сборка идёт; описание добавляется перед публикацией."
+
   linux:
     name: Linux x86_64 (Ubuntu 26.04)
+    needs: release-draft
     runs-on: ubuntu-latest
     # Ubuntu 24.04 не содержит Boost >= 1.88 и SDL3, поэтому сборка идёт в контейнере 26.04.
     container: ubuntu:26.04
@@ -26,7 +47,7 @@ jobs:
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             git ca-certificates curl unzip binutils g++ meson ninja-build pkg-config file \
             libboost-dev libboost-process-dev libboost-filesystem-dev libssl-dev nlohmann-json3-dev \
-            libsdl3-dev libmpv-dev libx11-dev libgl-dev libwebp-dev zlib1g-dev
+            libsdl3-dev libmpv-dev libx11-dev libgl-dev libwebp-dev zlib1g-dev gh
       - uses: actions/checkout@v4
       - name: Configure
         run: meson setup build -Dbuildtype=release
@@ -41,10 +62,14 @@ jobs:
           tar -czf dist/pshonhub-server-$(grep -m1 "version :" meson.build | sed -E "s/.*'([^']+)'.*/\1/")-linux-x86_64.tar.gz \
             -C build/src pshonhub-server
       - uses: actions/upload-artifact@v4
+        if: github.ref_type != 'tag'
         with:
           name: pshonhub-linux-x86_64
           path: dist/*.tar.gz
           retention-days: ${{ env.PACKAGE_RETENTION_DAYS }}
+      - name: Upload to the release draft
+        if: github.ref_type == 'tag'
+        run: gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz --clobber
 
   linux-package-test:
     name: Linux package on a clean system
@@ -61,8 +86,14 @@ jobs:
             libxcb-render0 libxcb-xfixes0 libxext6 libwayland-client0 libwayland-egl1 libwayland-cursor0 \
             libasound2t64 libfreetype6 libfontconfig1 libexpat1 zlib1g
       - uses: actions/download-artifact@v4
+        if: github.ref_type != 'tag'
         with:
           name: pshonhub-linux-x86_64
+      - name: Download from the release draft
+        if: github.ref_type == 'tag'
+        run: |
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gh
+          gh release download "$GITHUB_REF_NAME" --pattern 'PshonHub-*-linux-x86_64.tar.gz'
       - name: Smoke test
         run: |
           tar -xzf PshonHub-*-linux-x86_64.tar.gz
@@ -74,6 +105,7 @@ jobs:
           HOME=/tmp xvfb-run -a -s "-screen 0 1600x1000x24" ./pshonhub --selftest "$GITHUB_WORKSPACE/shots" --selftest-url "$SMOKE_URL"
       - uses: actions/upload-artifact@v4
         if: always()
+        continue-on-error: true
         with:
           name: selftest-linux
           path: shots/*.png
@@ -81,6 +113,7 @@ jobs:
 
   macos:
     name: macOS ARM64
+    needs: release-draft
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -141,18 +174,24 @@ jobs:
           $app/Contents/MacOS/PshonHub --selftest "$GITHUB_WORKSPACE/shots" --selftest-url "$SMOKE_URL"
       - uses: actions/upload-artifact@v4
         if: always()
+        continue-on-error: true
         with:
           name: selftest-macos
           path: shots/*.png
           retention-days: 7
       - uses: actions/upload-artifact@v4
+        if: github.ref_type != 'tag'
         with:
           name: pshonhub-macos-arm64
           path: dist/*.zip
           retention-days: ${{ env.PACKAGE_RETENTION_DAYS }}
+      - name: Upload to the release draft
+        if: github.ref_type == 'tag'
+        run: gh release upload "$GITHUB_REF_NAME" dist/*.zip --clobber
 
   windows:
     name: Windows x86_64 (MSYS2 UCRT64)
+    needs: release-draft
     runs-on: windows-latest
     defaults:
       run:
@@ -189,10 +228,16 @@ jobs:
           pshonhub-probe.exe "%SMOKE_URL%" --seconds 3 || exit /b 1
           pshonhub-server.exe --help || exit /b 1
       - uses: actions/upload-artifact@v4
+        if: github.ref_type != 'tag'
         with:
           name: pshonhub-windows-x86_64
           path: dist/*.zip
           retention-days: ${{ env.PACKAGE_RETENTION_DAYS }}
+      - name: Upload to the release draft
+        if: github.ref_type == 'tag'
+        # gh есть на раннере, но не внутри минимального окружения MSYS2.
+        shell: bash
+        run: gh release upload "$GITHUB_REF_NAME" dist/*.zip --clobber
 
   server-image:
     name: Server Docker image
