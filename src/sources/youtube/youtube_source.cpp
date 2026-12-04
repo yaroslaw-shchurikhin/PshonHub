@@ -42,13 +42,19 @@ std::string path_of(const str::url_t& url) {
     return url.m_target.substr(0, url.m_target.find('?'));
 }
 
+// «браузер[:профиль]» в формате yt-dlp. Отдельный аргумент процесса — пробелы в пути не мешают,
+// а двоеточие диска Windows yt-dlp не путает с разделителем контейнера «::».
+std::string auth_spec(const source_context_t& ctx) {
+    return ctx.m_auth_profile.empty() ? ctx.m_auth_browser : ctx.m_auth_browser + ":" + ctx.m_auth_profile;
+}
+
 // Аргументы входа: cookies сессии YouTube из браузера пользователя (для видео 18+ и т.п.).
 // Вход используется только по необходимости: с cookies YouTube нередко отдаёт другой набор
 // форматов (часть — без прямых ссылок), а лишние запросы от имени аккаунта повышают риск его
 // ограничения.
 std::vector<std::string> with_auth(std::vector<std::string> args, const source_context_t& ctx) {
     args.push_back("--cookies-from-browser");
-    args.push_back(ctx.m_auth_browser);
+    args.push_back(auth_spec(ctx));
     return args;
 }
 
@@ -56,9 +62,23 @@ bool can_retry_signed_in(const error_t& error, const source_context_t& ctx) {
     return error.m_code == errc_t::permission_denied && !ctx.m_auth_browser.empty();
 }
 
+// Со входом YouTube всё равно требует его: yt-dlp не нашёл в браузере сессии YouTube или не смог её
+// расшифровать (новые Chrome, Edge и Brave на Windows) — и молча продолжил без cookies. Совет «включите
+// вход» тут вводит в заблуждение: вход уже включён.
+result_t<json> explain_signed_in(result_t<json> info) {
+    if (!info && info.error().m_code == errc_t::permission_denied) {
+        return make_error(errc_t::permission_denied,
+                          "YouTube не принял вход из браузера. Откройте youtube.com в выбранном браузере и "
+                          "убедитесь, что вы вошли (аватар в углу), либо смените сервер VPN или прокси. На Windows "
+                          "Chrome, Edge и Brave не подходят — выберите Firefox или Zen (Настройки → Воспроизведение "
+                          "→ Вход YouTube).");
+    }
+    return info;
+}
+
 // С входом и без него ответы YouTube различаются — кэшируем раздельно.
 std::string cache_key(const std::string& id, const source_context_t& ctx, bool signed_in) {
-    return signed_in ? id + "@" + ctx.m_auth_browser : id;
+    return signed_in ? id + "@" + auth_spec(ctx) : id;
 }
 
 std::string thumbnail_for(std::string_view id) {
@@ -147,7 +167,7 @@ result_t<json> youtube_source_t::fetch_info(const std::string& id, const source_
     }
     auto info = fetch_info_as(id, ctx, false);
     if (!info && can_retry_signed_in(info.error(), ctx)) {
-        return fetch_info_as(id, ctx, true);
+        return explain_signed_in(fetch_info_as(id, ctx, true));
     }
     return info;
 }
@@ -156,7 +176,7 @@ result_t<json> youtube_source_t::dump_with_sign_in_fallback(const std::string& u
                                                             const source_context_t& ctx) {
     auto info = m_ytdlp->dump_json(url, args, ctx.m_proxy, ctx.m_cancel);
     if (!info && can_retry_signed_in(info.error(), ctx)) {
-        return m_ytdlp->dump_json(url, with_auth(std::move(args), ctx), ctx.m_proxy, ctx.m_cancel);
+        return explain_signed_in(m_ytdlp->dump_json(url, with_auth(std::move(args), ctx), ctx.m_proxy, ctx.m_cancel));
     }
     return info;
 }

@@ -299,6 +299,15 @@ void playback_controller_t::handle_player_events(int64_t now_us) {
                 schedule_retry(now_us, event.m_message.empty() ? "ошибка воспроизведения" : event.m_message);
             }
             break;
+        case player::player_event_kind_t::stream_failing:
+            // Видео ещё идёт, но дорожка (обычно звук) перестала загружаться: без вмешательства так
+            // и осталось бы до перезахода в комнату. Новые ссылки и загрузка с текущей позиции.
+            if (m_item && m_retry_at_us == 0) {
+                log::info(k_log, "stream of {} keeps failing, fetching new links", m_item_id);
+                m_media.invalidate(*m_item);
+                schedule_retry(now_us, event.m_message.empty() ? "поток прерывается" : event.m_message);
+            }
+            break;
         }
     }
 }

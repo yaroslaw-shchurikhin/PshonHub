@@ -25,7 +25,9 @@
 #include <stb_image_write.h>
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <format>
 #include <fstream>
 #include <iterator>
 #include <memory>
@@ -311,7 +313,10 @@ bool application_t::init() {
     m_data = platform::data_dir();
     m_resources = platform::resource_dir();
     log::add_sink([file = std::make_shared<std::ofstream>(m_data / "pshonhub.log", std::ios::trunc)](const log::record_t& r) {
-        *file << "[" << log::level_name(r.m_level) << "] " << r.m_channel << ": " << r.m_text << "\n";
+        // Время UTC: по нему жалобу «пропал звук около часа ночи» можно сопоставить с журналом сервера.
+        const std::chrono::sys_time<std::chrono::milliseconds> at{std::chrono::milliseconds(r.m_time_ms)};
+        *file << std::format("{:%Y-%m-%d %H:%M:%S}Z ", at) << "[" << log::level_name(r.m_level) << "] " << r.m_channel
+              << ": " << r.m_text << "\n";
         file->flush();
     });
     log::info(k_log, "PshonHub {} on {}, data: {}", PH_APP_VERSION, platform::platform_name(), path_to_utf8(m_data));

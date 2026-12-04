@@ -148,6 +148,36 @@ TEST_CASE("format selection prefers hw-friendly codecs and separate streams") {
     CHECK(request->m_subtitles[1].m_automatic);
 }
 
+TEST_CASE("direct audio wins over HLS audio marked as default") {
+    // Так yt-dlp описывает одноязычное видео YouTube: HLS-аудио помечено «Default», прямые — нет.
+    json info = {{"title", "Видео"}, {"duration", 2554}, {"live_status", "not_live"}};
+    const auto audio = [](std::string id, std::string proto, std::string note, double abr) {
+        json f = {{"format_id", id}, {"url", "https://cdn/" + id}, {"protocol", proto}, {"vcodec", "none"},
+                  {"language", "ru"}, {"format_note", note}};
+        if (proto == "https") {
+            f["acodec"] = "mp4a.40.2";
+            f["abr"] = abr;
+            f["language_preference"] = -1;
+        } else {
+            f["audio_ext"] = "mp4"; // у HLS-аудио yt-dlp не указывает кодек и битрейт
+        }
+        return f;
+    };
+    info["formats"] = json::array({
+        audio("233", "m3u8_native", "Default, low", 0),
+        audio("234", "m3u8_native", "Default, high", 0),
+        audio("139", "https", "low", 48.8),
+        audio("140", "https", "medium", 129.5),
+        {{"format_id", "137"}, {"url", "https://cdn/137"}, {"protocol", "https"}, {"vcodec", "avc1.640028"},
+         {"acodec", "none"}, {"height", 1080}, {"fps", 30}, {"tbr", 4000}},
+    });
+    auto request = build_playback_request(info, {});
+    REQUIRE(request);
+    REQUIRE(request->m_streams.size() == 2);
+    CHECK(request->m_streams[1].m_kind == media::stream_kind_t::audio);
+    CHECK(request->m_streams[1].m_url == "https://cdn/140");
+}
+
 TEST_CASE("live info yields combined hls stream") {
     json info = {{"title", "Live"}, {"is_live", true}};
     info["formats"] = json::array({
@@ -195,6 +225,11 @@ TEST_CASE("yt-dlp errors are explained, including browser sign-in problems") {
     CHECK(explain_ytdlp_error("ERROR: could not find chrome cookies database in \"/Users/u/Library\"")
               .find("профиль") != std::string::npos);
     CHECK(explain_ytdlp_error("ERROR: [youtube] x: Sign in to confirm you're not a bot").find("бот") != std::string::npos);
+    // Сообщение yt-dlp на Windows, когда Chrome запущен и держит базу cookies.
+    const std::string locked = explain_ytdlp_error(
+        "ERROR: Could not copy Chrome cookie database. See  https://github.com/yt-dlp/yt-dlp/issues/7271  for more info");
+    CHECK(locked.find("закройте") != std::string::npos);
+    CHECK(locked.find("Zen") != std::string::npos);
 }
 
 #if !defined(_WIN32)
@@ -210,6 +245,9 @@ TEST_CASE("browser sign-in is used only when YouTube requires it") {
         std::ofstream out(script);
         out << "#!/bin/sh\n"
             << "echo \"$*\" >> '" << log_file.string() << "'\n"
+            << "case \"$*\" in *NoSession01*)\n"
+            << "  echo 'ERROR: [youtube] NoSession01: Sign in to confirm your age. This video may be inappropriate' >&2;"
+            << " exit 1;; esac\n"
             << "case \"$*\" in *AgeLimited1*) case \"$*\" in *--cookies-from-browser*) ;; *)\n"
             << "  echo 'ERROR: [youtube] AgeLimited1: Sign in to confirm your age. This video may be inappropriate' >&2;"
             << " exit 1;; esac;; esac\n"
@@ -249,6 +287,21 @@ TEST_CASE("browser sign-in is used only when YouTube requires it") {
     // Повторно — из кэша варианта со входом, без запусков yt-dlp.
     (void)source.resolve_playback({.m_source = "youtube", .m_locator = "https://youtu.be/AgeLimited1"}, {}, ctx);
     CHECK(calls().empty());
+
+    // Zen: cookies как у Firefox, из каталога Zen; со входом из другого профиля кэш не общий.
+    ctx.m_auth_profile = "/Users/u/Library/Application Support/zen";
+    REQUIRE(source.resolve_input("https://youtu.be/AgeLimited1", ctx));
+    c = calls();
+    REQUIRE_FALSE(c.empty());
+    CHECK(c.back().find("--cookies-from-browser firefox:/Users/u/Library/Application Support/zen") != std::string::npos);
+    ctx.m_auth_profile.clear();
+
+    // Вход включён, но YouTube его не принял (в браузере нет сессии или её не расшифровать) —
+    // не советуем «включить вход», а объясняем, что делать.
+    auto rejected = source.resolve_input("https://youtu.be/NoSession01", ctx);
+    REQUIRE_FALSE(rejected);
+    CHECK(rejected.error().m_message.find("не принял вход") != std::string::npos);
+    CHECK(calls().size() == 2);
 
     // Без выбранного браузера видео 18+ даёт понятную ошибку.
     ctx.m_auth_browser.clear();

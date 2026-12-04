@@ -91,6 +91,23 @@ int main(int argc, char** argv) {
     std::printf("  quality: %s, streams: %zu, qualities: %zu, audio tracks: %zu, subtitles: %zu\n",
                 request->m_selected_quality.c_str(), request->m_streams.size(), request->m_qualities.size(),
                 request->m_audio_tracks.size(), request->m_subtitles.size());
+    // Какие именно потоки выбраны: по itag и протоколу видно, не попала ли дорожка в HLS.
+    for (const auto& stream : request->m_streams) {
+        const char* kind = stream.m_kind == media::stream_kind_t::video   ? "video"
+                           : stream.m_kind == media::stream_kind_t::audio ? "audio"
+                                                                          : "combined";
+        std::string itag = "?";
+        for (std::string_view key : {"itag=", "itag/"}) {
+            if (const auto pos = stream.m_url.find(key); pos != std::string::npos) {
+                const auto begin = pos + key.size();
+                itag = stream.m_url.substr(begin, stream.m_url.find_first_not_of("0123456789", begin) - begin);
+                break;
+            }
+        }
+        const bool hls = stream.m_url.find("m3u8") != std::string::npos ||
+                         stream.m_url.find("hls_playlist") != std::string::npos;
+        std::printf("  %s: itag %s, %s\n", kind, itag.c_str(), hls ? "HLS" : "direct");
+    }
 
     net::net_thread_t net;
     std::unique_ptr<net::http_socks_bridge_t> bridge;

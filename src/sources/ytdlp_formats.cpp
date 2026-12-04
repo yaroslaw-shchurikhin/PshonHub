@@ -329,7 +329,10 @@ result_t<playback_request_t> build_playback_request(const json& info, const play
         }
     }
 
-    // Аудио: выбранный язык, иначе оригинальная дорожка, затем битрейт.
+    // Аудио: выбранный язык, для записей — прямой HTTP-поток, затем оригинальная дорожка и битрейт.
+    // Протокол важнее пометки «оригинал»: YouTube помечает «Default» именно HLS-аудио (itag 233/234,
+    // плейлист с окном DVR, 48 кбит/с), а его сегменты посреди видео перестают отдаваться — звук
+    // пропадает, хотя видео идёт. Прямые дорожки многоязычных видео сами несут пометку «original».
     const format_t* best_audio = nullptr;
     std::map<std::string, track_option_t> languages;
     for (const auto& f : formats) {
@@ -346,7 +349,8 @@ result_t<playback_request_t> build_playback_request(const json& info, const play
         }
         const auto score = [&](const format_t& a) {
             const bool lang_match = !prefs.m_audio_track.empty() && a.m_language == prefs.m_audio_track;
-            return std::make_tuple(lang_match, prefs.m_audio_track.empty() && is_original_audio(a),
+            const bool direct = !request.m_is_live && (a.m_protocol == "https" || a.m_protocol == "http");
+            return std::make_tuple(lang_match, direct, prefs.m_audio_track.empty() && is_original_audio(a),
                                    a.m_abr > 0 ? a.m_abr : a.m_tbr);
         };
         if (!best_audio || score(f) > score(*best_audio)) {

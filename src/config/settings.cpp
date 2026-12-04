@@ -137,7 +137,7 @@ settings_t deserialize(std::string_view text) {
     read(j, "youtube_auth_browser", s.m_youtube_auth_browser);
     // Значение уходит в аргументы yt-dlp — допускаем только известные браузеры.
     static constexpr std::string_view k_browsers[] = {"safari", "chrome", "chromium", "firefox", "edge", "brave",
-                                                     "opera", "vivaldi", "whale"};
+                                                     "opera", "vivaldi", "whale", "zen"};
     if (std::ranges::find(k_browsers, s.m_youtube_auth_browser) == std::end(k_browsers)) {
         s.m_youtube_auth_browser.clear();
     }

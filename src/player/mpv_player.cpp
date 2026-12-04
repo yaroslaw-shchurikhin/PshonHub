@@ -18,6 +18,18 @@ namespace {
 
 constexpr std::string_view k_log = "mpv";
 
+// Поток считается сбоящим, если сетевые ошибки идут не реже раза в k_net_error_gap_us на протяжении
+// k_net_error_window_us: разовые сбои mpv переживает сам (повторяет запрос), а здесь — уже нет.
+constexpr int64_t k_net_error_window_us = 12'000'000;
+constexpr int64_t k_net_error_gap_us = 8'000'000;
+constexpr int k_net_error_min_count = 4;
+
+// Источники сообщений mpv, ошибки которых означают недоступность данных потока.
+bool is_network_prefix(std::string_view prefix) {
+    return prefix == "stream" || prefix == "curl" || prefix == "demux" || prefix == "lavf" ||
+           prefix == "ffmpeg/demuxer";
+}
+
 enum property_id_t : uint64_t {
     p_time_pos = 1,
     p_duration,
@@ -238,6 +250,8 @@ uint64_t mpv_player_t::load(const media::playback_request_t& request, const load
     m_status.m_sub_tracks.clear();
     m_last_error_forbidden = false;
     m_last_error_log.clear();
+    m_net_errors = 0;
+    m_stream_failing_reported = false;
     m_load_pending = true;
     if (!m_mpv || request.m_streams.empty()) {
         return m_status.m_load_generation;
@@ -331,6 +345,23 @@ void mpv_player_t::add_subtitle(const media::subtitle_option_t& subtitle) {
 
 std::vector<player_event_t> mpv_player_t::take_events() {
     return std::exchange(m_events, {});
+}
+
+void mpv_player_t::note_network_error(const std::string& text) {
+    const int64_t now = time::steady_us();
+    if (m_net_errors == 0 || now - m_net_errors_last_us > k_net_error_gap_us) {
+        m_net_errors = 0;
+        m_net_errors_first_us = now;
+    }
+    ++m_net_errors;
+    m_net_errors_last_us = now;
+    if (!m_stream_failing_reported && m_net_errors >= k_net_error_min_count &&
+        now - m_net_errors_first_us >= k_net_error_window_us) {
+        m_stream_failing_reported = true;
+        const std::string message = str::truncate_utf8(str::shorten_urls(text), 200);
+        log::warn(k_log, "stream keeps failing while playing ({} errors): {}", m_net_errors, message);
+        m_events.push_back({player_event_kind_t::stream_failing, m_status.m_load_generation, message, m_last_error_forbidden});
+    }
 }
 
 void mpv_player_t::process_events() {
@@ -452,6 +483,9 @@ void mpv_player_t::process_events() {
             }
             if (msg->log_level <= MPV_LOG_LEVEL_ERROR) {
                 m_last_error_log = str::truncate_utf8(str::shorten_urls(text), 200);
+                if (s.m_has_media && is_network_prefix(msg->prefix)) {
+                    note_network_error(text);
+                }
             }
             log::write(msg->log_level <= MPV_LOG_LEVEL_ERROR ? log::level_t::warn : log::level_t::debug,
                        std::format("mpv/{}", msg->prefix), std::move(text));

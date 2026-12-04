@@ -1,7 +1,9 @@
 #include "platform/platform.hpp"
 
 #include "core/log.hpp"
+#include "core/paths.hpp"
 
+#include <SDL3/SDL_stdinc.h>
 #include <SDL3/SDL_system.h>
 #include <SDL3/SDL_video.h>
 
@@ -84,6 +86,19 @@ std::unique_ptr<global_hotkeys_t> make_global_hotkeys() {
 
 const char* browser_data_access_hint() {
     return "";
+}
+
+const char* chromium_cookies_hint() {
+    return "На Windows Chrome, Edge и Brave не дают прочитать вход, пока браузер открыт, а новые версии "
+           "шифруют его так, что yt-dlp часто не может его расшифровать. Надёжнее выбрать Firefox или Zen.";
+}
+
+std::filesystem::path zen_browser_dir() {
+    const char* appdata = SDL_getenv("APPDATA");
+    if (appdata == nullptr || *appdata == '\0') {
+        return {};
+    }
+    return utf8_to_path(appdata) / "zen";
 }
 
 bool open_browser_data_access_settings() {

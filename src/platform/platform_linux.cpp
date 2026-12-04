@@ -1,8 +1,10 @@
 #include "platform/platform.hpp"
 
 #include "core/log.hpp"
+#include "core/paths.hpp"
 
 #include <SDL3/SDL_properties.h>
+#include <SDL3/SDL_stdinc.h>
 #include <SDL3/SDL_system.h>
 #include <SDL3/SDL_video.h>
 
@@ -149,6 +151,22 @@ std::unique_ptr<global_hotkeys_t> make_global_hotkeys() {
 
 const char* browser_data_access_hint() {
     return "";
+}
+
+const char* chromium_cookies_hint() {
+    return "Браузер на основе Chromium может запросить доступ к связке ключей (keyring) — разрешите его.";
+}
+
+std::filesystem::path zen_browser_dir() {
+    const char* home = SDL_getenv("HOME");
+    if (home == nullptr || *home == '\0') {
+        return {};
+    }
+    const std::filesystem::path base = utf8_to_path(home);
+    // Flatpak хранит данные отдельно от обычной установки.
+    const std::filesystem::path flatpak = base / ".var" / "app" / "app.zen_browser.zen" / ".zen";
+    std::error_code ec;
+    return std::filesystem::exists(flatpak / "profiles.ini", ec) ? flatpak : base / ".zen";
 }
 
 bool open_browser_data_access_settings() {

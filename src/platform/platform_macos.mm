@@ -1,8 +1,10 @@
 #include "platform/platform.hpp"
 
 #include "core/log.hpp"
+#include "core/paths.hpp"
 
 #include <SDL3/SDL_misc.h>
+#include <SDL3/SDL_stdinc.h>
 #include <SDL3/SDL_properties.h>
 #include <SDL3/SDL_video.h>
 
@@ -114,6 +116,18 @@ const char* browser_data_access_hint() {
            "Конфиденциальность и безопасность → Полный доступ к диску) и перезапустите приложение. Если доступ "
            "уже выдавали версии 0.3.1 или более ранней, удалите PshonHub из списка кнопкой «−» и добавьте "
            "заново кнопкой «+»: эти сборки подписаны без сертификата проекта, и macOS не узнаёт новую.";
+}
+
+const char* chromium_cookies_hint() {
+    return "Браузер на основе Chromium может запросить доступ к связке ключей — разрешите его.";
+}
+
+std::filesystem::path zen_browser_dir() {
+    const char* home = SDL_getenv("HOME");
+    if (home == nullptr || *home == '\0') {
+        return {};
+    }
+    return utf8_to_path(home) / "Library" / "Application Support" / "zen";
 }
 
 bool open_browser_data_access_settings() {

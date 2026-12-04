@@ -91,9 +91,16 @@ std::string explain_ytdlp_error(std::string_view text) {
         return "Не найден профиль выбранного браузера — войдите в YouTube в этом браузере или выберите другой "
                "(Настройки → Воспроизведение → Вход YouTube).";
     }
+    // Windows: Chromium держит базу cookies открытой, пока браузер запущен (yt-dlp issue 7271).
+    if (has("could not copy") && has("cookie database")) {
+        return "Браузер не даёт прочитать вход, пока он открыт. Полностью закройте его (и значок в трее) и "
+               "нажмите «Повторить» — или выберите Firefox либо Zen (Настройки → Воспроизведение → Вход YouTube): "
+               "новые версии Chrome, Edge и Brave на Windows шифруют вход так, что yt-dlp часто не может его "
+               "прочитать даже у закрытого браузера.";
+    }
     if (has("failed to decrypt") || (has("cookies") && has("keyring"))) {
-        return "Не удалось прочитать вход браузера (доступ к связке ключей отклонён) — разрешите доступ или "
-               "выберите другой браузер.";
+        return "Не удалось расшифровать вход браузера. На macOS и Linux разрешите доступ к связке ключей; на "
+               "Windows новые Chrome, Edge и Brave так не читаются — выберите Firefox или Zen.";
     }
     if (has("confirm your age") || has("age-restricted") || has("inappropriate for some users")) {
         return "Видео 18+: нужен вход в YouTube. Включите «Вход YouTube из браузера» (Настройки → Воспроизведение).";

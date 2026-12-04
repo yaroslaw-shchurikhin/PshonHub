@@ -68,6 +68,7 @@ private:
     void set_string(const char* name, const std::string& value);
     void set_flag(const char* name, bool value);
     void set_double(const char* name, double value);
+    void note_network_error(const std::string& text);
 
     mpv_handle* m_mpv = nullptr;
     mpv_render_context* m_render = nullptr;
@@ -80,6 +81,11 @@ private:
     bool m_load_pending = false;
     bool m_last_error_forbidden = false;
     std::string m_last_error_log;
+    // Серия сетевых ошибок во время воспроизведения (см. stream_failing).
+    int64_t m_net_errors_first_us = 0;
+    int64_t m_net_errors_last_us = 0;
+    int m_net_errors = 0;
+    bool m_stream_failing_reported = false;
 };
 
 } // namespace ph::player

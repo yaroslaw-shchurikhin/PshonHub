@@ -55,7 +55,9 @@ struct player_status_t {
     bool stable() const { return m_has_media && m_started && !m_buffering && !m_seeking; }
 };
 
-enum class player_event_kind_t { loaded, restarted, ended, failed };
+// stream_failing — файл не завершился, но часть данных (например, отдельная аудиодорожка)
+// подряд не загружается: воспроизведение идёт без звука или без видео, нужны новые ссылки.
+enum class player_event_kind_t { loaded, restarted, ended, failed, stream_failing };
 
 struct player_event_t {
     player_event_kind_t m_kind;

@@ -100,6 +100,10 @@ public:
         return m_base + static_cast<double>(time::steady_us() - m_base_us) / 1e6 * m_status.m_speed;
     }
     bool playing() const { return m_status.m_has_media && !m_status.m_paused && !m_status.m_seeking; }
+    // Имитация пропавшей дорожки: файл играет дальше, но данные части потока не загружаются.
+    void fail_stream() {
+        m_events.push_back({player::player_event_kind_t::stream_failing, m_status.m_load_generation, "HTTP error 404", false});
+    }
 
     int m_loads = 0;
     int m_seeks = 0;
@@ -401,6 +405,38 @@ TEST_CASE("HTTP 403 reopens the same stream quickly before fetching new links") 
         return std::count(r.begin(), r.end(), std::string("fake:blocked")) >= 2;
     }, std::chrono::seconds(10), tick));
     CHECK(solo.m_controller.phase() != client::local_phase_t::ready);
+}
+
+TEST_CASE("stream failing mid-playback fetches new links and reloads at the current position") {
+    task_queue_t main;
+    worker_pool_t pool(1);
+    media::source_registry_t registry;
+    auto source = std::make_unique<fake_source_t>();
+    auto* fake = source.get();
+    registry.add(std::move(source));
+    participant_t solo(main, registry, pool);
+    solo.m_room.connect("local", [&](client::transport_t::callbacks_t cb) {
+        return client::make_local_transport(main, std::move(cb));
+    }, "Solo");
+    solo.m_room.create_room({});
+    const auto tick = [&] { solo.tick(); };
+    REQUIRE(pump_until(main, [&] { return solo.m_room.in_room(); }, std::chrono::seconds(3), tick));
+    media_item_t item;
+    item.m_source = "fake";
+    item.m_locator = "fake:silent";
+    item.m_duration = 600;
+    solo.m_room.queue_add({item}, "end");
+    REQUIRE(pump_until(main, [&] { return solo.m_player.playing() && solo.m_player.position() > 0.5; },
+                       std::chrono::seconds(5), tick));
+    const int loads = solo.m_player.m_loads;
+    const double before = solo.m_player.position();
+
+    solo.m_player.fail_stream();
+    REQUIRE(pump_until(main, [&] { return fake->resolved().size() >= 2 && solo.m_player.m_loads > loads &&
+                                          solo.m_player.playing(); },
+                       std::chrono::seconds(8), tick));
+    CHECK(solo.m_player.position() >= before); // не с начала видео
+    CHECK(solo.m_controller.phase() == client::local_phase_t::ready);
 }
 
 TEST_CASE("placeholder item gets its metadata later through queue_update") {

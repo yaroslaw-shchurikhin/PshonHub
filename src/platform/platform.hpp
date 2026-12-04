@@ -52,6 +52,15 @@ const char* hotkey_label(hotkey_t key);
 // раздел системных настроек (false — на этой платформе такого раздела нет).
 const char* browser_data_access_hint();
 
+// Особенности входа из браузеров на основе Chromium на этой платформе (связка ключей, блокировка
+// базы cookies). Пустая строка — сказать нечего.
+const char* chromium_cookies_hint();
+
+// Каталог данных Zen Browser (в нём profiles.ini и профили). Zen основан на Firefox, но yt-dlp не
+// знает его по имени — cookies читаются как у Firefox из этого каталога. Возвращается и несуществующий
+// каталог: тогда yt-dlp сообщит, что базы cookies нет, и пользователь увидит понятную ошибку.
+std::filesystem::path zen_browser_dir();
+
 // Иконку приложения задаёт система по бандлу (macOS: .icns с полями по сетке Apple) — тогда
 // окну её не назначаем: SDL на macOS подменил бы ею иконку в Dock.
 bool app_icon_from_bundle();

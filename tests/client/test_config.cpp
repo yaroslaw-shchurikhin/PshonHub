@@ -75,6 +75,7 @@ TEST_CASE("join targets and invite links") {
 
 TEST_CASE("youtube sign-in browser setting accepts only known browsers") {
     CHECK(config::deserialize(R"({"youtube_auth_browser":"safari"})").m_youtube_auth_browser == "safari");
+    CHECK(config::deserialize(R"({"youtube_auth_browser":"zen"})").m_youtube_auth_browser == "zen");
     CHECK(config::deserialize(R"({"youtube_auth_browser":"firefox:profile; rm -rf"})").m_youtube_auth_browser.empty());
     config::settings_t s;
     s.m_youtube_auth_browser = "chrome";

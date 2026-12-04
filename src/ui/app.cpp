@@ -561,6 +561,11 @@ media::source_context_t app_t::source_context(const media::source_t& source) con
     }
     if (source.info().m_caps.has(media::capability_t::auth)) {
         ctx.m_auth_browser = m_settings.m_youtube_auth_browser;
+        if (ctx.m_auth_browser == "zen") {
+            // Zen основан на Firefox: его cookies читаются как у Firefox, из каталога Zen.
+            ctx.m_auth_browser = "firefox";
+            ctx.m_auth_profile = path_to_utf8(platform::zen_browser_dir());
+        }
     }
     return ctx;
 }

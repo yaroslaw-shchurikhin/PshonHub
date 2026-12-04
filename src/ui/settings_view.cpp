@@ -120,7 +120,7 @@ void tab_playback(app_t& app, main_ui_state_t& state) {
     ImGui::PopTextWrapPos();
     static constexpr std::pair<const char*, const char*> k_browsers[] = {
         {"", "Не использовать"}, {"safari", "Safari"}, {"chrome", "Google Chrome"}, {"firefox", "Firefox"},
-        {"edge", "Microsoft Edge"}, {"brave", "Brave"}, {"chromium", "Chromium"}, {"opera", "Opera"},
+        {"zen", "Zen Browser"}, {"edge", "Microsoft Edge"}, {"brave", "Brave"}, {"chromium", "Chromium"}, {"opera", "Opera"},
         {"vivaldi", "Vivaldi"}};
     const char* browser_label = "Не использовать";
     for (const auto& [id, label] : k_browsers) {
@@ -146,8 +146,10 @@ void tab_playback(app_t& app, main_ui_state_t& state) {
                 platform::open_browser_data_access_settings();
             }
         }
-        if (s.m_youtube_auth_browser != "safari" && s.m_youtube_auth_browser != "firefox") {
-            text_dim("Браузер на основе Chromium может запросить доступ к связке ключей — разрешите его.");
+        const bool chromium = s.m_youtube_auth_browser != "safari" && s.m_youtube_auth_browser != "firefox" &&
+                              s.m_youtube_auth_browser != "zen";
+        if (const std::string hint = platform::chromium_cookies_hint(); chromium && !hint.empty()) {
+            text_dim(hint);
         }
         ImGui::PopTextWrapPos();
     }
