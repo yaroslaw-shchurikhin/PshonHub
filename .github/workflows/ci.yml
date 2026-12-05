@@ -46,7 +46,10 @@ jobs:
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             git ca-certificates curl unzip binutils g++ meson ninja-build pkg-config file \
             libboost-dev libboost-process-dev libboost-filesystem-dev libssl-dev nlohmann-json3-dev \
-            libsdl3-dev libmpv-dev libx11-dev libgl-dev libwebp-dev zlib1g-dev gh
+            libsdl3-dev libmpv-dev libx11-dev libgl-dev libwebp-dev zlib1g-dev gh \
+            cmake libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev \
+            libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev libxcb-xfixes0-dev libpipewire-0.3-dev \
+            libglib2.0-dev libva-dev
       - uses: actions/checkout@v4
       - name: Configure
         run: meson setup build -Dbuildtype=release
@@ -83,7 +86,7 @@ jobs:
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             ca-certificates xvfb xauth libgl1 libegl1 libgl1-mesa-dri libgbm1 libdrm2 libvulkan1 \
             libva2 libva-drm2 libva-x11-2 libva-wayland2 libvdpau1 libx11-6 libxcb1 libxcb-shape0 \
-            libxcb-render0 libxcb-xfixes0 libxext6 libwayland-client0 libwayland-egl1 libwayland-cursor0 \
+            libxcb-render0 libxcb-xfixes0 libxcb-shm0 libxcb-randr0 libxext6 libwayland-client0 libwayland-egl1 libwayland-cursor0 \
             libasound2t64 libfreetype6 libfontconfig1 libexpat1 zlib1g
       - uses: actions/download-artifact@v4
         if: github.ref_type != 'tag'
@@ -128,7 +131,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Dependencies
-        run: brew install meson ninja mpv sdl3 boost nlohmann-json openssl webp dylibbundler
+        run: brew install meson ninja cmake mpv ffmpeg sdl3 boost nlohmann-json openssl webp dylibbundler
       - name: Configure
         run: |
           meson setup build -Dbuildtype=release \
@@ -226,7 +229,7 @@ jobs:
             mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-meson mingw-w64-ucrt-x86_64-ninja
             mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-boost mingw-w64-ucrt-x86_64-openssl
             mingw-w64-ucrt-x86_64-nlohmann-json mingw-w64-ucrt-x86_64-sdl3 mingw-w64-ucrt-x86_64-mpv mingw-w64-ucrt-x86_64-zlib
-            mingw-w64-ucrt-x86_64-libwebp
+            mingw-w64-ucrt-x86_64-libwebp mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ffmpeg
       - name: Configure
         run: meson setup build -Dbuildtype=release
       - name: Build
@@ -290,7 +293,18 @@ jobs:
         run: docker compose -f deploy/docker-compose.yml config >/dev/null
       - name: Smoke test
         run: |
-          docker run -d --name ph -p 8787:8787 pshonhub-server:ci
+          docker run -d --name ph -p 8787:8787 -p 8787:8787/udp pshonhub-server:ci
           sleep 2
           curl -fsS http://127.0.0.1:8787/health
+          # STUN Binding для трансляций по UDP на том же порту.
+          python3 - <<'PY'
+          import os, socket, struct
+          tid = os.urandom(12)
+          s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+          s.settimeout(3)
+          s.sendto(struct.pack('!HHI', 1, 0, 0x2112A442) + tid, ('127.0.0.1', 8787))
+          data = s.recv(1500)
+          assert data[:2] == b'\x01\x01' and data[8:20] == tid, data
+          print('STUN ok', len(data))
+          PY
           docker rm -f ph

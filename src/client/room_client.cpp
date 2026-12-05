@@ -168,6 +168,7 @@ void room_client_t::reset_room() {
     m_member_id.clear();
     m_token.clear();
     m_room = {};
+    m_streams.clear();
 }
 
 void room_client_t::on_open() {
@@ -334,6 +335,7 @@ void room_client_t::handle_message(const std::string& text) {
         m_member_id = member_id;
         m_token = token;
         m_in_room = true;
+        m_streams.clear(); // актуальный список придёт сразу после joined
         apply_snapshot(*snapshot);
         if (m_callbacks.m_on_membership && !is_local()) {
             m_callbacks.m_on_membership(m_server_label, m_room.m_room_id, m_member_id, m_token);
@@ -405,6 +407,27 @@ void room_client_t::handle_message(const std::string& text) {
         if (r.ok()) {
             m_reload = {m_reload.m_serial + 1, item, by};
         }
+    } else if (type == msg::k_streams) {
+        std::vector<stream_info_t> streams;
+        if (j.contains("streams") && j["streams"].is_array()) {
+            for (const auto& entry : j["streams"]) {
+                if (streams.size() >= 64) {
+                    break;
+                }
+                if (auto info = parse_stream_info(entry)) {
+                    streams.push_back(std::move(*info));
+                }
+            }
+        }
+        m_streams = std::move(streams);
+        if (m_callbacks.m_on_stream) {
+            m_callbacks.m_on_stream(type, j);
+        }
+    } else if (type.starts_with("stream_")) {
+        if (m_callbacks.m_on_stream) {
+            m_callbacks.m_on_stream(type, j);
+        }
+        return; // сигнализация частая, перерисовка интерфейса не нужна
     } else if (type == msg::k_kicked || type == msg::k_left) {
         m_companion_code = {};
         reset_room();
@@ -440,6 +463,16 @@ const media_item_t* room_client_t::current_item() const {
     }
     const auto it = std::ranges::find_if(m_room.m_queue.m_items, [&](const auto& i) { return i.m_id == id; });
     return it == m_room.m_queue.m_items.end() ? nullptr : &*it;
+}
+
+const stream_info_t* room_client_t::stream(const std::string& id) const {
+    const auto it = std::ranges::find_if(m_streams, [&](const auto& s) { return s.m_id == id; });
+    return it == m_streams.end() ? nullptr : &*it;
+}
+
+bool room_client_t::can_stream() const {
+    const auto* m = me();
+    return server_supports("live") && m && (m->m_role == role_t::owner || m->m_perms.m_stream);
 }
 
 bool room_client_t::is_owner() const {
@@ -683,6 +716,50 @@ void room_client_t::request_companion_code() {
 void room_client_t::kick(const std::string& member_id) {
     json_t m = make_message(msg::k_kick);
     m["member"] = member_id;
+    send(m);
+}
+
+void room_client_t::stream_start(const json_t& fields) {
+    json_t m = make_message(msg::k_stream_start);
+    m.update(fields);
+    m["seq"] = next_seq();
+    send(m);
+}
+
+void room_client_t::stream_update(const std::string& stream_id, const json_t& fields) {
+    json_t m = make_message(msg::k_stream_update);
+    m.update(fields);
+    m["stream"] = stream_id;
+    send(m);
+}
+
+void room_client_t::stream_stop(const std::string& stream_id) {
+    json_t m = make_message(msg::k_stream_stop);
+    m["stream"] = stream_id;
+    send(m);
+}
+
+void room_client_t::stream_watch(const std::string& stream_id, const json_t& decode, bool audio_only) {
+    json_t m = make_message(msg::k_stream_watch);
+    m["stream"] = stream_id;
+    m["decode"] = decode;
+    m["audio_only"] = audio_only;
+    send(m);
+}
+
+void room_client_t::stream_unwatch(const std::string& stream_id) {
+    json_t m = make_message(msg::k_stream_unwatch);
+    m["stream"] = stream_id;
+    send(m);
+}
+
+void room_client_t::stream_signal(const std::string& stream_id, const std::string& to, const json_t& data) {
+    json_t m = make_message(msg::k_stream_signal);
+    m["stream"] = stream_id;
+    if (!to.empty()) {
+        m["to"] = to;
+    }
+    m["data"] = data;
     send(m);
 }
 

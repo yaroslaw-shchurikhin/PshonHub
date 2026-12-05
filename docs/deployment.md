@@ -10,7 +10,7 @@
 docker compose -f deploy/docker-compose.yml up -d
 ```
 
-- `ws://<хост>:8787/ws`, `GET /health` → `{"status":"ok","protocol":1,"rooms":N,"sessions":M}`.
+- `ws://<хост>:8787/ws`, `GET /health`; UDP 8787 — STUN для трансляций (см. «Трансляции»). → `{"status":"ok","protocol":1,"rooms":N,"sessions":M}`.
 - Контейнер: непривилегированный пользователь, `read_only`, `cap_drop: ALL`, лимит памяти 256 МБ.
 - Том `pshonhub_data` → `/data`: изображения фонов комнат (`/data/assets/<sha256>.<ext>`). Неиспользуемые
   файлы удаляются автоматически; квота — 2 ГБ.
@@ -41,9 +41,9 @@ meson setup build-server -Dclient=false -Dbuildtype=release && ninja -C build-se
 Параметры (`--help`): `--listen`, `--port`, `--data-dir` (каталог изображений фонов, по умолчанию `./data`),
 `--room <id>:<название>` (постоянная комната, можно несколько раз),
 `--tls-cert`/`--tls-key` (PEM, встроенный TLS без прокси),
-`--trust-forwarded-for`, `--max-rooms`, `--max-members`, `--log-level`. Переменные окружения:
-`PSHONHUB_LISTEN`, `PSHONHUB_PORT`, `PSHONHUB_DATA_DIR`, `PSHONHUB_TLS_CERT`, `PSHONHUB_TLS_KEY`,
-`PSHONHUB_TRUST_FORWARDED_FOR`.
+`--trust-forwarded-for`, `--max-rooms`, `--max-members`, `--stun-port`, `--turn-url`, `--turn-secret-file`,
+`--log-level`. Переменные окружения: `PSHONHUB_LISTEN`, `PSHONHUB_PORT`, `PSHONHUB_DATA_DIR`,
+`PSHONHUB_TLS_CERT`, `PSHONHUB_TLS_KEY`, `PSHONHUB_TRUST_FORWARDED_FOR`, `PSHONHUB_STUN_PORT`.
 
 Помимо `/ws` сервер обслуживает HTTP API фонов (`/api/assets`, `/assets/<id>`, см. [protocol.md](protocol.md)).
 Обратный прокси должен пропускать эти пути и тела запросов до 11 МБ (в `deploy/Caddyfile` это настроено).
@@ -98,6 +98,36 @@ WantedBy=multi-user.target
 Отозвать доступ всех расширений постоянной комнаты без клиента — удалить этот файл и перезапустить сервер.
 Расширение на странице `https://` требует `wss://` (см. «TLS через Caddy»), если сервер не на `localhost`.
 
+## Трансляции: STUN и TURN
+
+Видео трансляций идёт напрямую между участниками; сервер только сводит соединения (ADR 0019). Чтобы
+участники за NAT узнали свой внешний адрес, сервер отвечает на STUN Binding по **UDP на том же порту**,
+что и WebSocket (`--stun-port`, `PSHONHUB_STUN_PORT`; `0` — выключить). Откройте этот порт UDP в
+брандмауэре; номер порта снаружи должен совпадать с внутренним — клиенты узнают его от сервера, а хост
+берут из адреса подключения (за Caddy это тот же домен). При `--listen 0.0.0.0` сокет двойного стека
+отвечает и по IPv4, и по IPv6. Сервер отвечает только на Binding, не больше 20 запросов в секунду с адреса.
+
+Без TURN соединение не установится, если оба участника за симметричным NAT (часть мобильных и
+корпоративных сетей). TURN — отдельный сервер, например coturn с общим секретом:
+
+```ini
+# /etc/turnserver.conf
+use-auth-secret
+static-auth-secret=<секрет>
+realm=watch.example.com
+listening-port=3478
+```
+
+```bash
+pshonhub-server ... --turn-url "turn:watch.example.com:3478?transport=udp" \
+                    --turn-url "turn:watch.example.com:3478?transport=tcp" \
+                    --turn-secret-file /etc/pshonhub/turn-secret
+```
+
+Файл секрета — одна строка, тот же `static-auth-secret`. Сервер выдаёт участникам временные учётные данные
+(TURN REST API, срок 6 часов) только на время просмотра трансляции; секрет клиентам не передаётся. TURN
+пропускает видео через себя — заложите исходящий канал (несколько Мбит/с на каждого зрителя за TURN).
+
 ## Эксплуатация
 
 - Перезапуск сервера сбрасывает обычные комнаты; постоянные сохраняют настройки, фон, очередь и позицию
@@ -106,4 +136,6 @@ WantedBy=multi-user.target
   настройками по умолчанию.
 - Масштабирование: несколько независимых процессов за балансировщиком с привязкой по идентификатору
   комнаты (комната живёт в одном процессе).
+- Трансляции хранятся только в памяти: после перезапуска список пуст, авторы после переподключения объявляют свои
+  трансляции заново автоматически (с новым id), зрители открывают их снова.
 - Логи — в stderr (`docker logs`). `--log-level debug` показывает подключения и события комнат.

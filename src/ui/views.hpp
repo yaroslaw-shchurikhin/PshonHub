@@ -34,7 +34,7 @@ struct window_requests_t {
     ImVec2 m_video_size_px{0, 0};    // нужный размер текстуры видео
 };
 
-enum class sidebar_tab_t { queue, search, history, members };
+enum class sidebar_tab_t { queue, search, history, members, streams };
 enum class settings_tab_t { general, playback, network, sync, pip, dependencies, updates, diagnostics };
 
 struct main_ui_state_t {
@@ -82,6 +82,14 @@ struct main_ui_state_t {
     bool m_claim_open = false;
     bool m_companion_open = false;
     std::array<char, 2048> m_bg_url{};
+
+    // Трансляция
+    bool m_live_open = false;          // открыть диалог «Трансляция»
+    bool m_live_initialized = false;   // поля диалога заполнены из настроек
+    std::string m_live_source;
+    std::string m_live_audio_app;
+    std::array<char, 80> m_live_name{};
+    float m_live_bitrate_mbps = 8.0f;
 };
 
 struct pip_ui_state_t {
@@ -95,6 +103,22 @@ struct pip_ui_state_t {
 };
 
 void draw_main_window(app_t& app, main_ui_state_t& state, const video_frame_t& frame, window_requests_t& requests);
+
+// Трансляции (live_view.cpp).
+void draw_streams_tab(app_t& app, main_ui_state_t& state);
+void draw_live_dialog(app_t& app, main_ui_state_t& state);
+// Индикатор своей трансляции в верхней панели (ничего, если трансляции нет).
+void draw_live_indicator(app_t& app, main_ui_state_t& state);
+// Текст поверх видео: почему трансляции не видно; пусто — показывать обычный текст.
+std::string live_placeholder_text(app_t& app);
+// Строки диагностики трансляции, которую сейчас показывает плеер (пусто — это не трансляция).
+std::string live_diagnostics_text(app_t& app);
+bool live_needs_animation(app_t& app);
+#if PH_HAVE_LIVE
+// Параметры трансляции из настроек (как в диалоге «Трансляция»).
+client::live_start_options_t live_options_from_settings(app_t& app, const main_ui_state_t& state,
+                                                        const capture::source_t* source);
+#endif
 void draw_pip_window(app_t& app, pip_ui_state_t& state, const video_frame_t& frame, window_requests_t& requests);
 
 // Нужна ли анимация (перерисовка без событий) — например, крутится индикатор загрузки.

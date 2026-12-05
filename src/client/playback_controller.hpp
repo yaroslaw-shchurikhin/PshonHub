@@ -69,7 +69,15 @@ public:
     // Видео не видно (окно свёрнуто) — не декодировать его. При возврате видео mpv дозагружает
     // его с текущей позиции; эта короткая подгрузка не должна останавливать всю комнату.
     void set_video_enabled(bool enabled, int64_t now_us);
+    // Только звук по выбору пользователя: видео не декодируется, трансляция его не присылает.
+    void set_audio_only(bool audio_only, int64_t now_us);
+    bool audio_only() const { return m_audio_only; }
     void set_sync_config(const sync::drift_config_t& config) { m_drift.set_config(config); }
+    // Смотреть свой элемент вместо текущего элемента комнаты (прямая трансляция участника):
+    // комната о нём не знает, участник сообщает «отошёл» и не задерживает остальных.
+    // nullopt — вернуться к комнате.
+    void set_override(std::optional<media_item_t> item);
+    const std::optional<media_item_t>& override_item() const { return m_override; }
 
     local_phase_t phase() const { return m_phase; }
     const std::string& error() const { return m_error; }
@@ -99,6 +107,7 @@ private:
     bool desired_paused(int64_t server_ms) const;
     void schedule_retry(int64_t now_us, const std::string& reason);
     void prefetch_next();
+    void update_feed();
     void update_skip_segments(int64_t server_ms);
     bool is_skip_leader() const;
 
@@ -129,6 +138,11 @@ private:
     std::string m_audio_override;
     std::string m_subtitle_id;
     bool m_restart_pending = false; // ждём первого кадра после загрузки
+    std::optional<media_item_t> m_override;
+    uint64_t m_feed_generation = 0; // загруженный поток прямой трансляции
+    bool m_feed_paused = false;
+    bool m_audio_only = false;
+    bool m_window_video = true; // видео где-то видно (окно не свёрнуто)
 
     // Оптимистичное локальное состояние до подтверждения сервером.
     struct optimistic_t {
@@ -161,6 +175,7 @@ private:
     protocol::member_state_t m_last_reported = protocol::member_state_t::idle;
     int64_t m_last_report_revision = -1;
     std::string m_last_report_item;
+    bool m_last_report_away = false;
     int64_t m_last_report_us = 0;
 
     sync_diagnostics_t m_diag;

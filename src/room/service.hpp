@@ -95,6 +95,16 @@ struct service_config_t {
     int64_t m_companion_idle_ttl_ms = 30LL * 24 * 3600 * 1000;
     size_t m_max_companions_per_room = 20;
     size_t m_pairing_attempts_per_ip_per_minute = 10;
+    // Прямые трансляции (расширение live): сервер ведёт список, проверяет права и пересылает
+    // сигнализацию; изображение и звук идут напрямую между участниками.
+    size_t m_max_streams_per_room = 8;
+    size_t m_max_streams_per_member = 2;
+    size_t m_max_viewers_per_stream = 16;
+    uint16_t m_stun_port = 0; // встроенный STUN-ответчик сервера (UDP); 0 — нет
+    std::vector<std::string> m_turn_urls; // turn:host:port?transport=udp
+    std::string m_turn_secret;            // общий секрет TURN REST API (coturn static-auth-secret)
+    int64_t m_turn_ttl_s = 6 * 3600;
+    std::function<int64_t()> m_unix_seconds; // время для срока действия учётных данных TURN
 };
 
 // Внедряемые зависимости, чтобы логику можно было тестировать детерминированно.
@@ -104,6 +114,8 @@ struct crypto_t {
     std::function<bool(std::string_view password, std::string_view stored_hash)> m_verify_password;
     std::function<bool(std::string_view a, std::string_view b)> m_constant_time_equal;
     std::function<std::string(std::string_view token)> m_hash_token;
+    // HMAC-SHA1 в base64 — пароль TURN REST API; пусто — TURN без учётных данных не выдаётся.
+    std::function<std::string(std::string_view key, std::string_view data)> m_hmac_sha1_base64;
 };
 
 crypto_t make_openssl_crypto();

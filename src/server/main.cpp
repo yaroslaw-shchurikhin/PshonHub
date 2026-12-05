@@ -1,9 +1,13 @@
 #include "core/log.hpp"
+#include "server/stun_server.hpp"
 #include "server/ws_server.hpp"
 
 #include <boost/asio/signal_set.hpp>
 
 #include <charconv>
+#include <chrono>
+#include <fstream>
+#include <optional>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -24,6 +28,11 @@ void print_usage() {
         "  --room <id>:<название> постоянная комната (можно несколько раз), например abc123:Кино\n"
         "  --max-rooms <n>        лимит комнат (по умолчанию 1000)\n"
         "  --max-members <n>      лимит участников комнаты (по умолчанию 50)\n"
+        "  --stun-port <n>        UDP-порт STUN для трансляций (по умолчанию = --port; 0 — выключить,\n"
+        "                         env PSHONHUB_STUN_PORT)\n"
+        "  --turn-url <url>       сервер TURN, например turn:turn.example.org:3478?transport=udp (можно\n"
+        "                         несколько раз)\n"
+        "  --turn-secret-file <f> общий секрет TURN REST API (coturn: static-auth-secret)\n"
         "  --log-level <lvl>      trace|debug|info|warn|error\n");
 }
 
@@ -45,6 +54,8 @@ int main(int argc, char** argv) {
     log::add_sink(log::stderr_sink());
 
     server::server_config_t config;
+    std::optional<uint16_t> stun_port;
+    std::string turn_secret_file;
     if (const char* v = env("PSHONHUB_LISTEN")) {
         config.m_listen_address = v;
     }
@@ -59,6 +70,12 @@ int main(int argc, char** argv) {
     }
     if (const char* v = env("PSHONHUB_DATA_DIR")) {
         config.m_data_dir = v;
+    }
+    if (const char* v = env("PSHONHUB_STUN_PORT")) {
+        uint16_t port = 0;
+        if (parse_number(std::string_view(v), port)) {
+            stun_port = port;
+        }
     }
     if (env("PSHONHUB_TRUST_FORWARDED_FOR")) {
         config.m_trust_forwarded_for = true;
@@ -100,6 +117,16 @@ int main(int argc, char** argv) {
             ok = parse_number(next(), config.m_service.m_max_rooms);
         } else if (arg == "--max-members") {
             ok = parse_number(next(), config.m_service.m_max_members_per_room);
+        } else if (arg == "--stun-port") {
+            uint16_t port = 0;
+            ok = parse_number(next(), port);
+            stun_port = port;
+        } else if (arg == "--turn-url") {
+            const auto url = next();
+            ok = url.starts_with("turn:") || url.starts_with("turns:");
+            config.m_service.m_turn_urls.emplace_back(url);
+        } else if (arg == "--turn-secret-file") {
+            turn_secret_file = std::string(next());
         } else if (arg == "--log-level") {
             const auto level = next();
             if (level == "trace") {
@@ -126,8 +153,35 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    if (!turn_secret_file.empty()) {
+        std::ifstream in(turn_secret_file);
+        std::getline(in, config.m_service.m_turn_secret);
+        while (!config.m_service.m_turn_secret.empty() &&
+               (config.m_service.m_turn_secret.back() == '\r' || config.m_service.m_turn_secret.back() == ' ')) {
+            config.m_service.m_turn_secret.pop_back();
+        }
+        if (config.m_service.m_turn_secret.empty()) {
+            std::fprintf(stderr, "cannot read TURN secret from %s\n", turn_secret_file.c_str());
+            return 2;
+        }
+    }
+    if (!config.m_service.m_turn_urls.empty() && config.m_service.m_turn_secret.empty()) {
+        std::fprintf(stderr, "--turn-url requires --turn-secret-file\n");
+        return 2;
+    }
+    config.m_service.m_unix_seconds = [] {
+        return static_cast<int64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+                                        std::chrono::system_clock::now().time_since_epoch())
+                                        .count());
+    };
+
     try {
         boost::asio::io_context io(1);
+        server::stun_server_t stun(io);
+        const uint16_t wanted_stun = stun_port.value_or(config.m_port);
+        if (wanted_stun != 0) {
+            config.m_service.m_stun_port = stun.start(config.m_listen_address, wanted_stun);
+        }
         server::ws_server_t server(io, config);
         server.start();
         boost::asio::signal_set signals(io, SIGINT, SIGTERM);
@@ -135,6 +189,7 @@ int main(int argc, char** argv) {
             log::info("server", "shutting down");
             server.flush_state();
             server.stop();
+            stun.stop();
             io.stop();
         });
         io.run();

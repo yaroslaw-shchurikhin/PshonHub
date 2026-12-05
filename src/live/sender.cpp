@@ -1,0 +1,868 @@
+#include "live/sender.hpp"
+
+#include "core/log.hpp"
+#include "core/time.hpp"
+#include "live/audio_encoder.hpp"
+
+#include <algorithm>
+#include <cmath>
+
+namespace ph::live {
+
+namespace {
+
+constexpr std::string_view k_log = "live";
+constexpr int64_t k_min_bitrate = 200'000;
+constexpr int64_t k_waiting_keyframe_interval_us = 100'000;
+constexpr int64_t k_keyframe_interval_us = 500'000;   // не чаще: опорные кадры дороги
+constexpr int64_t k_repeat_after_us = 200'000;        // статичный экран: повторить последний кадр
+constexpr int64_t k_reopen_interval_us = 3'000'000;   // перезапуск кодировщика ради битрейта
+constexpr int64_t k_restart_after_us = 6'000'000;     // соединение не восстановилось само
+constexpr int64_t k_feedback_timeout_us = 5'000'000;
+constexpr int64_t k_idle_release_us = 10'000'000;     // без зрителей кодировщик освобождается
+constexpr int64_t k_connect_timeout_us = 20'000'000;
+constexpr int64_t k_open_retry_us = 2'000'000;       // кодировщик не открылся — повтор не сразу
+constexpr int k_max_restarts = 20;
+
+struct rate_window_t {
+    int64_t m_start_us = 0;
+    int m_frames = 0;
+    uint64_t m_bytes = 0;
+    double m_fps = 0;
+    int64_t m_bps = 0;
+
+    void add(int64_t now_us, size_t bytes) {
+        if (m_start_us == 0) {
+            m_start_us = now_us;
+        }
+        ++m_frames;
+        m_bytes += bytes;
+        roll(now_us);
+    }
+    void roll(int64_t now_us) {
+        const int64_t elapsed = now_us - m_start_us;
+        if (m_start_us > 0 && elapsed >= 1'000'000) {
+            m_fps = m_frames * 1e6 / static_cast<double>(elapsed);
+            m_bps = static_cast<int64_t>(static_cast<double>(m_bytes) * 8e6 / static_cast<double>(elapsed));
+            m_start_us = now_us;
+            m_frames = 0;
+            m_bytes = 0;
+        }
+    }
+};
+
+} // namespace
+
+struct sender_t::group_t {
+    video_codec_t m_codec = video_codec_t::h264;
+    encoder_desc_t m_desc;
+    std::thread m_thread;
+    std::mutex m_mutex;
+    std::condition_variable m_cv;
+    std::optional<capture::video_frame_t> m_pending;
+    std::optional<capture::video_frame_t> m_last;
+    bool m_stop = false;
+    bool m_force_key = true;
+    int64_t m_key_requested_us = 0;
+    int64_t m_last_key_us = 0;
+    uint64_t m_dropped = 0;
+    std::atomic<int64_t> m_target_bps{0};
+    std::atomic<double> m_fps_scale{1.0};
+    int64_t m_no_viewers_since_us = 0;
+
+    // Поток кодирования.
+    std::unique_ptr<video_encoder_t> m_encoder;
+    int64_t m_applied_bps = 0;
+    int64_t m_last_reopen_us = 0;
+    int64_t m_last_encoded_us = 0;
+    int64_t m_next_due_us = 0;
+    int64_t m_open_failed_us = 0;
+
+    // Статистика (под m_mutex).
+    rate_window_t m_rate;
+    double m_encode_ms = 0;
+    int m_width = 0;
+    int m_height = 0;
+    bool m_zero_copy = false;
+    std::string m_error;
+};
+
+struct sender_t::viewer_t {
+    std::string m_id;
+    viewer_caps_t m_caps;
+    std::optional<codec_choice_t> m_choice;
+    std::shared_ptr<send_peer_t> m_peer;
+    bool m_video = true;
+    bool m_waiting_key = true;
+    int64_t m_estimate_bps = 0;
+    double m_loss = 0;
+    double m_jitter_ms = 0;
+    double m_latency_ms = -1;
+    int64_t m_feedback_us = 0;
+    int64_t m_bad_since_us = 0;
+    int m_restarts = 0;
+    int64_t m_connect_started_us = 0;
+};
+
+sender_t::sender_t(sender_config_t config, callbacks_t callbacks)
+    : m_config(std::move(config)), m_callbacks(std::move(callbacks)), m_epoch_us(time::steady_us()) {}
+
+sender_t::~sender_t() {
+    std::vector<std::shared_ptr<send_peer_t>> peers;
+    std::vector<std::unique_ptr<group_t>> groups;
+    {
+        std::lock_guard lock(m_mutex);
+        for (auto& [id, viewer] : m_viewers) {
+            if (viewer->m_peer) {
+                peers.push_back(std::move(viewer->m_peer));
+            }
+        }
+        m_viewers.clear();
+        for (auto& [codec, group] : m_groups) {
+            groups.push_back(std::move(group));
+        }
+        m_groups.clear();
+    }
+    for (auto& group : groups) {
+        {
+            std::lock_guard lock(group->m_mutex);
+            group->m_stop = true;
+        }
+        group->m_cv.notify_all();
+        if (group->m_thread.joinable()) {
+            group->m_thread.join();
+        }
+    }
+    for (auto& peer : peers) {
+        peer->close();
+    }
+}
+
+int64_t sender_t::estimate_outgoing(int64_t video_bps, int audio_bps, int viewers) {
+    // Накладные расходы RTP/SRTP/UDP/IP и повторы — около 8 %.
+    return static_cast<int64_t>(static_cast<double>(video_bps + audio_bps) * 1.08) * std::max(viewers, 0);
+}
+
+uint32_t sender_t::video_rtp(int64_t capture_us) const {
+    return static_cast<uint32_t>(static_cast<uint64_t>(std::max<int64_t>(0, capture_us - m_epoch_us)) * 90 / 1000);
+}
+
+uint32_t sender_t::audio_rtp(int64_t capture_us) const {
+    return static_cast<uint32_t>(static_cast<uint64_t>(std::max<int64_t>(0, capture_us - m_epoch_us)) * 48 / 1000);
+}
+
+void sender_t::notify_changed() {
+    if (m_callbacks.m_on_changed) {
+        m_callbacks.m_on_changed();
+    }
+}
+
+int64_t sender_t::max_bitrate(const group_t& group) const {
+    if (m_config.m_bitrate > 0) {
+        return m_config.m_bitrate;
+    }
+    const int width = group.m_width > 0 ? group.m_width : (m_capture_width > 0 ? m_capture_width : 1920);
+    const int height = group.m_height > 0 ? group.m_height : (m_capture_height > 0 ? m_capture_height : 1080);
+    return auto_bitrate(group.m_codec, width, height, m_config.m_fps, m_config.m_hdr && group.m_desc.m_ten_bit);
+}
+
+void sender_t::push_video(const capture::video_frame_t& frame) {
+    std::vector<group_t*> groups;
+    {
+        std::lock_guard lock(m_mutex);
+        const int64_t now = frame.m_capture_us;
+        if (m_capture_window_start_us == 0) {
+            m_capture_window_start_us = now;
+        }
+        ++m_capture_frames;
+        if (now - m_capture_window_start_us >= 1'000'000) {
+            m_capture_fps = m_capture_frames * 1e6 / static_cast<double>(now - m_capture_window_start_us);
+            m_capture_fps_now = m_capture_fps;
+            m_capture_frames = 0;
+            m_capture_window_start_us = now;
+        }
+        m_capture_width = frame.m_width;
+        m_capture_height = frame.m_height;
+        for (auto& [codec, group] : m_groups) {
+            groups.push_back(group.get());
+        }
+    }
+    for (auto* group : groups) {
+        {
+            std::lock_guard lock(group->m_mutex);
+            if (group->m_pending) {
+                ++group->m_dropped; // кодировщик не успел за захватом — устаревший кадр выбрасывается
+            }
+            group->m_pending = frame;
+        }
+        group->m_cv.notify_one();
+    }
+}
+
+void sender_t::push_audio(const capture::audio_frame_t& frame) {
+    if (!m_config.m_audio) {
+        return;
+    }
+    std::vector<std::shared_ptr<send_peer_t>> peers;
+    {
+        std::lock_guard lock(m_mutex);
+        for (auto& [id, viewer] : m_viewers) {
+            if (viewer->m_peer && viewer->m_peer->audio_open()) {
+                peers.push_back(viewer->m_peer);
+            }
+        }
+    }
+    if (peers.empty()) {
+        return;
+    }
+    std::vector<encoded_audio_t> out;
+    {
+        std::lock_guard lock(m_audio_mutex);
+        if (!m_audio) {
+            auto encoder = audio_encoder_t::open(m_config.m_audio_bitrate);
+            if (!encoder) {
+                if (m_audio_error.empty()) {
+                    m_audio_error = encoder.error().m_message;
+                    log::warn(k_log, "audio disabled: {}", m_audio_error);
+                }
+                return;
+            }
+            m_audio = std::move(*encoder);
+        }
+        if (auto status = m_audio->encode(frame, out); !status) {
+            log::debug(k_log, "audio encode: {}", status.error().m_message);
+            return;
+        }
+        for (const auto& packet : out) {
+            m_audio_bytes += packet.m_data->size();
+        }
+    }
+    for (const auto& packet : out) {
+        const uint32_t rtp = audio_rtp(packet.m_capture_us);
+        for (auto& peer : peers) {
+            peer->send_audio(packet, rtp);
+        }
+    }
+}
+
+void sender_t::ensure_group(video_codec_t codec, const encoder_desc_t& encoder) {
+    if (m_groups.contains(codec)) {
+        return;
+    }
+    auto group = std::make_unique<group_t>();
+    group->m_codec = codec;
+    group->m_desc = encoder;
+    group->m_target_bps = max_bitrate(*group);
+    auto* raw = group.get();
+    group->m_thread = std::thread([this, raw] { group_loop(*raw); });
+    m_groups.emplace(codec, std::move(group));
+    log::info(k_log, "stream {}: encoder group {} ({})", m_config.m_stream_id, to_string(codec), encoder.m_name);
+}
+
+void sender_t::group_loop(group_t& group) {
+    std::vector<encoded_frame_t> out;
+    while (true) {
+        capture::video_frame_t frame;
+        bool force_key = false;
+        {
+            std::unique_lock lock(group.m_mutex);
+            const bool woke = group.m_cv.wait_for(lock, std::chrono::microseconds(k_repeat_after_us), [&] {
+                return group.m_stop || group.m_pending.has_value();
+            });
+            if (group.m_stop) {
+                break;
+            }
+            if (woke && group.m_pending) {
+                frame = std::move(*group.m_pending);
+                group.m_pending.reset();
+            } else if (group.m_force_key && group.m_last) {
+                // Экран не меняется, новых кадров нет, а опорный кадр нужен — повторяем последний.
+                frame = *group.m_last;
+                frame.m_capture_us = time::steady_us();
+            } else {
+                continue;
+            }
+            force_key = group.m_force_key;
+            const double fps = m_config.m_fps * group.m_fps_scale.load();
+            const int64_t interval = fps > 0 ? static_cast<int64_t>(1e6 / fps) : 0;
+            // Прореживание только если захват заметно чаще нужного: иначе неровные метки захвата
+            // приводили бы к потере кадров. Расписание накапливается, средняя частота сохраняется.
+            const bool throttle = interval > 0 && fps < m_capture_fps_now.load() * 0.95;
+            if (throttle && !force_key && group.m_next_due_us > 0 &&
+                frame.m_capture_us < group.m_next_due_us - interval / 4) {
+                continue;
+            }
+            if (interval > 0) {
+                group.m_next_due_us = std::max(group.m_next_due_us, frame.m_capture_us - interval) + interval;
+            }
+            group.m_force_key = false;
+            group.m_last = frame;
+        }
+
+        const int64_t now = time::steady_us();
+        const int64_t target = group.m_target_bps.load();
+        if (group.m_encoder && !group.m_encoder->accepts(frame)) {
+            group.m_encoder.reset(); // размер или формат кадра сменился (окно, дисплей)
+        }
+        if (group.m_encoder && target != group.m_applied_bps) {
+            const double change = std::abs(static_cast<double>(target - group.m_applied_bps)) /
+                                  static_cast<double>(std::max<int64_t>(group.m_applied_bps, 1));
+            if (group.m_encoder->set_bitrate(target)) {
+                group.m_applied_bps = target;
+            } else if ((change > 0.25 && now - group.m_last_reopen_us > k_reopen_interval_us) ||
+                       (target < group.m_applied_bps * 6 / 10 && now - group.m_last_reopen_us > 1'000'000)) {
+                group.m_encoder.reset();
+            }
+        }
+        if (!group.m_encoder && group.m_open_failed_us > 0 && now - group.m_open_failed_us < k_open_retry_us) {
+            continue;
+        }
+        if (!group.m_encoder) {
+            encoder_config_t config;
+            config.m_encoder = group.m_desc;
+            config.m_width = m_config.m_width;
+            config.m_height = m_config.m_height;
+            config.m_fps = m_config.m_fps;
+            config.m_bitrate = target;
+            if (m_config.m_bitrate <= 0) {
+                // До первого кадра размер был неизвестен: потолок по фактическому размеру.
+                int w = frame.m_width;
+                int h = frame.m_height;
+                if (m_config.m_width > 0 && m_config.m_height > 0 && (w > m_config.m_width || h > m_config.m_height)) {
+                    const double scale = std::min(static_cast<double>(m_config.m_width) / w,
+                                                  static_cast<double>(m_config.m_height) / h);
+                    w = static_cast<int>(w * scale);
+                    h = static_cast<int>(h * scale);
+                }
+                config.m_bitrate = std::min(target, auto_bitrate(group.m_codec, w, h, m_config.m_fps,
+                                                                 m_config.m_hdr && group.m_desc.m_ten_bit));
+            }
+            config.m_mode = m_config.m_mode;
+            config.m_hdr = m_config.m_hdr && group.m_desc.m_ten_bit && frame.m_format == capture::pixel_format_t::p010;
+            auto encoder = video_encoder_t::open(config, frame);
+            if (!encoder && config.m_hdr) {
+                config.m_hdr = false;
+                encoder = video_encoder_t::open(config, frame);
+            }
+            std::lock_guard lock(group.m_mutex);
+            if (!encoder) {
+                group.m_open_failed_us = now;
+                group.m_force_key = true;
+                if (group.m_error != encoder.error().m_message) {
+                    group.m_error = encoder.error().m_message;
+                    log::error(k_log, "encoder {}: {}", group.m_desc.m_name, group.m_error);
+                }
+                continue;
+            }
+            group.m_error.clear();
+            group.m_open_failed_us = 0;
+            group.m_encoder = std::move(*encoder);
+            group.m_applied_bps = config.m_bitrate;
+            group.m_last_reopen_us = now;
+            group.m_width = group.m_encoder->width();
+            group.m_height = group.m_encoder->height();
+            group.m_zero_copy = frame.m_storage != capture::frame_storage_t::cpu &&
+                                group.m_desc.m_input == encoder_input_t::videotoolbox;
+            force_key = true;
+        }
+        out.clear();
+        if (auto status = group.m_encoder->encode(frame, force_key, out); !status) {
+            std::lock_guard lock(group.m_mutex);
+            group.m_error = status.error().m_message;
+            log::warn(k_log, "encode: {}", group.m_error);
+            // Аппаратный кодировщик мог потерять устройство (смена GPU, сон): откроем заново.
+            group.m_encoder.reset();
+            group.m_force_key = true;
+            continue;
+        }
+        {
+            std::lock_guard lock(group.m_mutex);
+            group.m_last_encoded_us = frame.m_capture_us;
+            group.m_encode_ms = group.m_encode_ms * 0.9 + group.m_encoder->last_encode_ms() * 0.1;
+            for (const auto& encoded : out) {
+                group.m_rate.add(time::steady_us(), encoded.m_data->size());
+                if (encoded.m_key) {
+                    group.m_last_key_us = now;
+                }
+            }
+        }
+        for (const auto& encoded : out) {
+            std::vector<std::shared_ptr<send_peer_t>> peers;
+            bool need_key = false;
+            {
+                std::lock_guard lock(m_mutex);
+                for (auto& [id, viewer] : m_viewers) {
+                    if (!viewer->m_peer || !viewer->m_video || !viewer->m_choice ||
+                        viewer->m_choice->m_codec != group.m_codec || !viewer->m_peer->video_open()) {
+                        continue;
+                    }
+                    if (viewer->m_waiting_key && !encoded.m_key) {
+                        need_key = true; // новый зритель начинает только с опорного кадра
+                        continue;
+                    }
+                    viewer->m_waiting_key = false;
+                    peers.push_back(viewer->m_peer);
+                }
+            }
+            const uint32_t rtp = video_rtp(encoded.m_capture_us);
+            for (auto& peer : peers) {
+                peer->send_video(encoded, rtp);
+            }
+            if (need_key) {
+                // Новый зритель ждёт: опорный кадр сразу, а не через общий интервал защиты от лавины запросов.
+                request_keyframe(group.m_codec, true);
+            }
+        }
+    }
+    group.m_encoder.reset();
+    std::lock_guard lock(group.m_mutex);
+    group.m_last.reset();
+    group.m_pending.reset();
+}
+
+void sender_t::request_keyframe(video_codec_t codec, bool viewer_waiting) {
+    std::lock_guard lock(m_mutex);
+    const auto it = m_groups.find(codec);
+    if (it == m_groups.end()) {
+        return;
+    }
+    auto& group = *it->second;
+    const int64_t now = time::steady_us();
+    std::lock_guard group_lock(group.m_mutex);
+    const int64_t min_interval = viewer_waiting ? k_waiting_keyframe_interval_us : k_keyframe_interval_us;
+    if (group.m_force_key || now - group.m_key_requested_us < min_interval) {
+        return;
+    }
+    group.m_key_requested_us = now;
+    group.m_force_key = true;
+    group.m_cv.notify_one();
+}
+
+void sender_t::add_viewer(const std::string& id, const viewer_caps_t& caps) {
+    {
+        std::lock_guard lock(m_mutex);
+        if (m_viewers.contains(id)) {
+            m_viewers[id]->m_caps = caps;
+            m_viewers[id]->m_video = !caps.m_audio_only;
+            return;
+        }
+        auto viewer = std::make_unique<viewer_t>();
+        viewer->m_id = id;
+        viewer->m_caps = caps;
+        viewer->m_video = !caps.m_audio_only;
+        std::vector<video_codec_t> running;
+        for (const auto& [codec, group] : m_groups) {
+            running.push_back(codec);
+        }
+        viewer->m_choice = choose_codec(m_config.m_codec, m_config.m_encoder, true, m_config.m_caps.m_encoders,
+                                        caps.m_decoders, running);
+        if (!m_config.m_hardware && viewer->m_choice && viewer->m_choice->m_encoder.m_hardware) {
+            // Аппаратное ускорение выключено пользователем: тот же кодек программно, иначе H.264 программно.
+            std::vector<encoder_desc_t> software;
+            for (const auto& e : m_config.m_caps.m_encoders) {
+                if (!e.m_hardware) {
+                    software.push_back(e);
+                }
+            }
+            viewer->m_choice = choose_codec(m_config.m_codec, "", true, software, caps.m_decoders, running);
+        }
+        if (viewer->m_choice) {
+            ensure_group(viewer->m_choice->m_codec, viewer->m_choice->m_encoder);
+            log::info(k_log, "stream {}: viewer {} gets {} via {}", m_config.m_stream_id, id,
+                      to_string(viewer->m_choice->m_codec), viewer->m_choice->m_encoder.m_name);
+        } else {
+            log::warn(k_log, "stream {}: no common video codec with viewer {}, audio only", m_config.m_stream_id, id);
+            viewer->m_video = false;
+        }
+        m_viewers.emplace(id, std::move(viewer));
+    }
+    connect_viewer(id);
+    notify_changed();
+}
+
+void sender_t::connect_viewer(const std::string& id) {
+    send_peer_config_t media;
+    {
+        std::lock_guard lock(m_mutex);
+        const auto it = m_viewers.find(id);
+        if (it == m_viewers.end()) {
+            return;
+        }
+        if (it->second->m_choice) {
+            media.m_video = it->second->m_choice->m_codec;
+        }
+        it->second->m_connect_started_us = time::steady_us();
+    }
+    media.m_audio = m_config.m_audio;
+    media.m_cname = m_config.m_stream_id;
+    peer_base_t::callbacks_t callbacks;
+    callbacks.m_on_signal = [this, id](json_t message) {
+        if (m_callbacks.m_on_signal) {
+            m_callbacks.m_on_signal(id, std::move(message));
+        }
+    };
+    callbacks.m_on_state = [this, id](peer_state_t state) {
+        log::info(k_log, "stream {}: viewer {} {}", m_config.m_stream_id, id, to_string(state));
+        notify_changed();
+    };
+    callbacks.m_on_control = [this, id](const json_t& message) { on_control(id, message); };
+    callbacks.m_on_control_open = [this, id] {
+        std::lock_guard lock(m_mutex);
+        if (const auto it = m_viewers.find(id); it != m_viewers.end()) {
+            send_info(*it->second);
+        }
+    };
+    std::optional<video_codec_t> codec = media.m_video;
+    auto peer = std::make_shared<send_peer_t>(m_config.m_transport, media, std::move(callbacks), [this, codec] {
+        if (codec) {
+            request_keyframe(*codec);
+        }
+    });
+    std::shared_ptr<send_peer_t> old;
+    {
+        std::lock_guard lock(m_mutex);
+        const auto it = m_viewers.find(id);
+        if (it == m_viewers.end()) {
+            return;
+        }
+        old = std::exchange(it->second->m_peer, peer);
+        it->second->m_waiting_key = true;
+        it->second->m_bad_since_us = 0;
+        if (const auto group = codec ? m_groups.find(*codec) : m_groups.end(); group != m_groups.end()) {
+            peer->set_pacing(group->second->m_target_bps.load());
+        }
+    }
+    if (old) {
+        old->close();
+    }
+    peer->start();
+    if (codec) {
+        request_keyframe(*codec);
+    }
+}
+
+void sender_t::send_info(viewer_t& viewer) {
+    if (!viewer.m_peer) {
+        return;
+    }
+    json_t info{{"t", "info"},
+                {"epoch", m_epoch_us + m_clock_offset_us.load()},
+                {"audio", m_config.m_audio}};
+    if (viewer.m_choice) {
+        info["codec"] = to_string(viewer.m_choice->m_codec);
+        info["enc"] = viewer.m_choice->m_encoder.m_label;
+        info["hw"] = viewer.m_choice->m_encoder.m_hardware;
+        if (const auto it = m_groups.find(viewer.m_choice->m_codec); it != m_groups.end()) {
+            std::lock_guard lock(it->second->m_mutex);
+            info["w"] = it->second->m_width;
+            info["h"] = it->second->m_height;
+        }
+    }
+    info["fps"] = m_config.m_fps;
+    viewer.m_peer->send_control(info);
+}
+
+void sender_t::send_stats() {
+    std::vector<std::pair<std::shared_ptr<send_peer_t>, json_t>> messages;
+    {
+        std::lock_guard lock(m_mutex);
+        const int64_t now = time::steady_us();
+        for (auto& [id, viewer] : m_viewers) {
+            if (!viewer->m_peer || !viewer->m_choice) {
+                continue;
+            }
+            const auto it = m_groups.find(viewer->m_choice->m_codec);
+            if (it == m_groups.end()) {
+                continue;
+            }
+            auto& group = *it->second;
+            std::lock_guard group_lock(group.m_mutex);
+            auto rate = group.m_rate;
+            rate.roll(now);
+            messages.emplace_back(viewer->m_peer, json_t{{"t", "st"},
+                                                         {"cap", m_capture_fps},
+                                                         {"enc_fps", rate.m_fps},
+                                                         {"enc_ms", group.m_encode_ms},
+                                                         {"bps", group.m_target_bps.load()},
+                                                         {"w", group.m_width},
+                                                         {"h", group.m_height}});
+        }
+    }
+    for (auto& [peer, message] : messages) {
+        peer->send_control(message);
+    }
+}
+
+void sender_t::remove_viewer(const std::string& id) {
+    std::shared_ptr<send_peer_t> peer;
+    {
+        std::lock_guard lock(m_mutex);
+        const auto it = m_viewers.find(id);
+        if (it == m_viewers.end()) {
+            return;
+        }
+        peer = std::move(it->second->m_peer);
+        m_viewers.erase(it);
+    }
+    if (peer) {
+        peer->close();
+    }
+    log::info(k_log, "stream {}: viewer {} removed", m_config.m_stream_id, id);
+    notify_changed();
+}
+
+void sender_t::handle_signal(const std::string& viewer, const json_t& message) {
+    std::shared_ptr<send_peer_t> peer;
+    {
+        std::lock_guard lock(m_mutex);
+        if (const auto it = m_viewers.find(viewer); it != m_viewers.end()) {
+            peer = it->second->m_peer;
+        }
+    }
+    if (peer) {
+        peer->handle_signal(message);
+    }
+}
+
+void sender_t::on_control(const std::string& id, const json_t& message) {
+    const std::string type = message.value("t", "");
+    std::optional<video_codec_t> key_for;
+    {
+        std::lock_guard lock(m_mutex);
+        const auto it = m_viewers.find(id);
+        if (it == m_viewers.end()) {
+            return;
+        }
+        auto& viewer = *it->second;
+        if (type == "fb") {
+            const auto bw = message.value("bw", int64_t{0});
+            viewer.m_estimate_bps = std::clamp<int64_t>(bw, 0, 10'000'000'000);
+            viewer.m_loss = std::clamp(message.value("loss", 0.0), 0.0, 1.0);
+            viewer.m_jitter_ms = std::clamp(message.value("jit", 0.0), 0.0, 10'000.0);
+            viewer.m_latency_ms = std::clamp(message.value("lat", -1.0), -1.0, 100'000.0);
+            viewer.m_feedback_us = time::steady_us();
+        } else if (type == "video") {
+            const bool on = message.value("on", true);
+            if (on && !viewer.m_video && viewer.m_choice) {
+                viewer.m_waiting_key = true;
+                key_for = viewer.m_choice->m_codec;
+            }
+            viewer.m_video = on && viewer.m_choice.has_value();
+            log::info(k_log, "stream {}: viewer {} video {}", m_config.m_stream_id, id, viewer.m_video ? "on" : "off");
+        } else if (type == "key" && viewer.m_choice) {
+            key_for = viewer.m_choice->m_codec;
+        }
+    }
+    if (key_for) {
+        request_keyframe(*key_for);
+    }
+}
+
+void sender_t::set_clock_offset(int64_t server_minus_steady_us) {
+    m_clock_offset_us = server_minus_steady_us;
+}
+
+void sender_t::set_bitrate(int64_t bitrate) {
+    std::lock_guard lock(m_mutex);
+    m_config.m_bitrate = std::max<int64_t>(0, bitrate);
+}
+
+void sender_t::set_transport(const transport_config_t& transport) {
+    std::lock_guard lock(m_mutex);
+    m_config.m_transport = transport;
+}
+
+void sender_t::update_rates(int64_t now_us) {
+    for (auto& [codec, group] : m_groups) {
+        const int64_t max = max_bitrate(*group);
+        int64_t target = max;
+        int viewers = 0;
+        for (auto& [id, viewer] : m_viewers) {
+            if (!viewer->m_choice || viewer->m_choice->m_codec != codec || !viewer->m_video) {
+                continue;
+            }
+            ++viewers;
+            if (viewer->m_feedback_us > 0 && now_us - viewer->m_feedback_us < k_feedback_timeout_us &&
+                viewer->m_estimate_bps > 0) {
+                // Чуть ниже оценки зрителя: запас на звук, повторы и заголовки.
+                target = std::min(target, viewer->m_estimate_bps * 85 / 100);
+            }
+        }
+        target = std::clamp(target, std::min(k_min_bitrate, max), max);
+        group->m_target_bps = target;
+        // Мало битрейта для заданного качества: реже кадры (режим «качество»), чтобы каждый кадр был чётким.
+        const double ratio = static_cast<double>(target) / static_cast<double>(std::max<int64_t>(max, 1));
+        double scale = 1.0;
+        if (m_config.m_mode == quality_mode_t::quality && ratio < 0.35) {
+            scale = 0.5;
+        } else if (m_config.m_mode == quality_mode_t::balanced && ratio < 0.3) {
+            scale = 2.0 / 3.0;
+        }
+        group->m_fps_scale = scale;
+        for (auto& [id, viewer] : m_viewers) {
+            if (viewer->m_peer && viewer->m_choice && viewer->m_choice->m_codec == codec) {
+                viewer->m_peer->set_pacing(target);
+            }
+        }
+        if (viewers == 0) {
+            if (group->m_no_viewers_since_us == 0) {
+                group->m_no_viewers_since_us = now_us;
+            }
+        } else {
+            group->m_no_viewers_since_us = 0;
+        }
+    }
+}
+
+void sender_t::tick(int64_t now_us) {
+    std::vector<std::shared_ptr<send_peer_t>> peers;
+    std::vector<std::string> restart;
+    std::vector<std::unique_ptr<group_t>> released;
+    bool demand = false;
+    {
+        std::lock_guard lock(m_mutex);
+        update_rates(now_us);
+        for (auto& [id, viewer] : m_viewers) {
+            if (!viewer->m_peer) {
+                continue;
+            }
+            peers.push_back(viewer->m_peer);
+            const auto state = viewer->m_peer->state();
+            const bool bad = state == peer_state_t::failed || state == peer_state_t::disconnected ||
+                             state == peer_state_t::closed;
+            if (bad && viewer->m_bad_since_us == 0) {
+                viewer->m_bad_since_us = now_us;
+            } else if (!bad) {
+                viewer->m_bad_since_us = 0;
+            }
+            // Смена сети, сон ноутбука: ICE не восстановился — новое соединение с новыми кандидатами.
+            const bool stuck_connecting = state == peer_state_t::connecting &&
+                                          now_us - viewer->m_connect_started_us > k_connect_timeout_us;
+            const int64_t bad_limit = state == peer_state_t::failed ? 1'000'000 : k_restart_after_us;
+            if (((bad && now_us - viewer->m_bad_since_us > bad_limit) || stuck_connecting) &&
+                viewer->m_restarts < k_max_restarts) {
+                ++viewer->m_restarts;
+                viewer->m_bad_since_us = 0;
+                restart.push_back(id);
+            }
+            if (viewer->m_video) {
+                demand = true;
+            }
+        }
+        for (auto it = m_groups.begin(); it != m_groups.end();) {
+            auto& group = it->second;
+            if (group->m_no_viewers_since_us > 0 && now_us - group->m_no_viewers_since_us > k_idle_release_us) {
+                log::info(k_log, "stream {}: encoder {} released (no viewers)", m_config.m_stream_id, group->m_desc.m_name);
+                released.push_back(std::move(group));
+                it = m_groups.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (m_bytes_sent_prev_us == 0 || now_us - m_bytes_sent_prev_us >= 1'000'000) {
+            uint64_t sent = 0;
+            for (auto& peer : peers) {
+                sent += peer->stats().m_bytes_sent;
+            }
+            if (m_bytes_sent_prev_us > 0 && sent >= m_bytes_sent_prev) {
+                m_outgoing_bps = static_cast<int64_t>(static_cast<double>(sent - m_bytes_sent_prev) * 8e6 /
+                                                      static_cast<double>(now_us - m_bytes_sent_prev_us));
+            }
+            m_bytes_sent_prev = sent;
+            m_bytes_sent_prev_us = now_us;
+            std::lock_guard audio_lock(m_audio_mutex);
+            m_audio_bps = static_cast<int64_t>(m_audio_bytes * 8);
+            m_audio_bytes = 0;
+        }
+    }
+    for (auto& group : released) {
+        {
+            std::lock_guard lock(group->m_mutex);
+            group->m_stop = true;
+        }
+        group->m_cv.notify_all();
+        if (group->m_thread.joinable()) {
+            group->m_thread.join();
+        }
+    }
+    for (auto& peer : peers) {
+        peer->flush_candidates();
+    }
+    if (now_us - m_last_stats_us >= 1'000'000) {
+        m_last_stats_us = now_us;
+        send_stats();
+    }
+    for (const auto& id : restart) {
+        log::info(k_log, "stream {}: reconnecting viewer {}", m_config.m_stream_id, id);
+        connect_viewer(id);
+    }
+    if (demand != m_demand) {
+        m_demand = demand;
+        if (m_callbacks.m_on_demand) {
+            m_callbacks.m_on_demand(demand);
+        }
+    }
+}
+
+size_t sender_t::viewer_count() const {
+    std::lock_guard lock(m_mutex);
+    return m_viewers.size();
+}
+
+sender_stats_t sender_t::stats() const {
+    sender_stats_t stats;
+    std::lock_guard lock(m_mutex);
+    stats.m_capture_fps = m_capture_fps;
+    stats.m_capture_width = m_capture_width;
+    stats.m_capture_height = m_capture_height;
+    stats.m_outgoing_bps = m_outgoing_bps;
+    stats.m_audio_bps = m_audio_bps;
+    stats.m_active = m_demand;
+    const int64_t now = time::steady_us();
+    for (const auto& [codec, group] : m_groups) {
+        sender_group_stats_t g;
+        g.m_codec = codec;
+        g.m_encoder_label = group->m_desc.m_label;
+        g.m_encoder_name = group->m_desc.m_name;
+        g.m_hardware = group->m_desc.m_hardware;
+        g.m_target_bps = group->m_target_bps.load();
+        g.m_max_bps = max_bitrate(*group);
+        {
+            std::lock_guard group_lock(group->m_mutex);
+            auto rate = group->m_rate;
+            rate.roll(now);
+            g.m_encoded_fps = now - group->m_last_encoded_us > 2'000'000 ? 0.0 : rate.m_fps;
+            g.m_actual_bps = rate.m_bps;
+            g.m_encode_ms = group->m_encode_ms;
+            g.m_width = group->m_width;
+            g.m_height = group->m_height;
+            g.m_zero_copy = group->m_zero_copy;
+            g.m_dropped_frames = group->m_dropped;
+            g.m_error = group->m_error;
+        }
+        for (const auto& [id, viewer] : m_viewers) {
+            if (viewer->m_choice && viewer->m_choice->m_codec == codec && viewer->m_video) {
+                ++g.m_viewers;
+            }
+        }
+        stats.m_groups.push_back(std::move(g));
+    }
+    for (const auto& [id, viewer] : m_viewers) {
+        sender_viewer_stats_t v;
+        v.m_id = id;
+        if (viewer->m_peer) {
+            v.m_peer = viewer->m_peer->stats();
+        }
+        v.m_codec = viewer->m_choice ? std::string(to_string(viewer->m_choice->m_codec)) : std::string();
+        v.m_video = viewer->m_video;
+        v.m_estimate_bps = viewer->m_estimate_bps;
+        v.m_loss = viewer->m_loss;
+        v.m_jitter_ms = viewer->m_jitter_ms;
+        v.m_latency_ms = viewer->m_latency_ms;
+        v.m_restarts = viewer->m_restarts;
+        stats.m_viewers.push_back(std::move(v));
+    }
+    return stats;
+}
+
+} // namespace ph::live

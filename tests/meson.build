@@ -13,6 +13,7 @@ server_tests = executable('server_tests',
   'test_drift_controller.cpp',
   'test_codec.cpp',
   'test_room_service.cpp',
+  'test_stun.cpp',
   link_with : test_main,
   cpp_args : test_args,
   include_directories : test_inc,
@@ -21,4 +22,13 @@ test('server_tests', server_tests)
 
 if get_option('client')
   subdir('client')
+endif
+
+if get_option('client') and live_enabled
+  live_tests = executable('live_tests',
+    'live/test_live.cpp',
+    link_with : test_main,
+    include_directories : include_directories('..'),
+    dependencies : [doctest_dep, live_dep])
+  test('live_tests', live_tests)
 endif

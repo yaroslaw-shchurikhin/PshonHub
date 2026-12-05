@@ -39,6 +39,12 @@ inline constexpr std::string_view k_companion_pair = "companion_pair";
 inline constexpr std::string_view k_companion_auth = "companion_auth";
 inline constexpr std::string_view k_companion_revoke = "companion_revoke";
 inline constexpr std::string_view k_reload = "reload"; // и клиент -> сервер, и сервер -> клиент
+inline constexpr std::string_view k_stream_start = "stream_start";
+inline constexpr std::string_view k_stream_update = "stream_update";
+inline constexpr std::string_view k_stream_stop = "stream_stop";
+inline constexpr std::string_view k_stream_watch = "stream_watch";
+inline constexpr std::string_view k_stream_unwatch = "stream_unwatch";
+inline constexpr std::string_view k_stream_signal = "stream_signal"; // в обе стороны
 
 // сервер -> клиент
 inline constexpr std::string_view k_welcome = "welcome";
@@ -55,5 +61,10 @@ inline constexpr std::string_view k_member_status = "member_status";
 inline constexpr std::string_view k_settings = "settings";
 inline constexpr std::string_view k_kicked = "kicked";
 inline constexpr std::string_view k_companion_token = "companion_token";
+inline constexpr std::string_view k_streams = "streams";
+inline constexpr std::string_view k_stream_started = "stream_started";
+inline constexpr std::string_view k_stream_viewer = "stream_viewer";
+inline constexpr std::string_view k_stream_session = "stream_session";
+inline constexpr std::string_view k_stream_ended = "stream_ended";
 
 } // namespace ph::protocol::msg

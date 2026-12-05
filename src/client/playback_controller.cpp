@@ -88,6 +88,9 @@ double playback_controller_t::expected_position(int64_t server_ms) const {
 }
 
 bool playback_controller_t::desired_paused(int64_t server_ms) const {
+    if (m_override) {
+        return false;
+    }
     if (m_optimistic && m_optimistic->m_paused) {
         return *m_optimistic->m_paused;
     }
@@ -156,6 +159,8 @@ void playback_controller_t::start_item(const media_item_t& item, int64_t now_us)
     m_fast_retry_at_us = 0;
     m_optimistic.reset();
     m_drift.reset();
+    m_feed_generation = 0;
+    m_feed_paused = false;
     m_player.stop();
     resolve(item, expected_position(m_room.server_now_ms()), false);
 }
@@ -192,6 +197,18 @@ void playback_controller_t::resolve(const media_item_t& item, double start, bool
         }
         m_request = std::move(*r);
         m_fast_retries = 0;
+        if (!m_request->m_placeholder.empty()) {
+            m_player.stop();
+            m_phase = local_phase_t::ready;
+            return;
+        }
+        if (m_request->m_feed) {
+            // Поток загрузится, когда придёт первый опорный кадр (см. update_feed).
+            m_request->m_feed->set_audio_only(m_audio_only || !m_window_video);
+            m_feed_generation = 0;
+            m_phase = local_phase_t::loading;
+            return;
+        }
         // За время разрешения шкала ушла вперёд — стартуем с актуальной позиции.
         const double now_pos = m_room.in_room() ? expected_position(m_room.server_now_ms()) : start;
         load_request(is_live() ? 0.0 : now_pos);
@@ -221,8 +238,15 @@ void playback_controller_t::prefetch_next() {
 }
 
 void playback_controller_t::load_request(double start) {
-    if (!m_request || !m_item) {
+    if (!m_request || !m_item || !m_request->m_placeholder.empty()) {
         return;
+    }
+    if (m_request->m_feed) {
+        m_request->m_pipe = m_request->m_feed->pipe();
+        if (!m_request->m_pipe) {
+            return;
+        }
+        start = 0;
     }
     player::load_options_t options;
     options.m_start = start;
@@ -273,6 +297,10 @@ void playback_controller_t::handle_player_events(int64_t now_us) {
             }
             break;
         case player::player_event_kind_t::ended:
+            // Конец потока трансляции — не конец элемента: её завершение сервер обрабатывает сам.
+            if (m_request && m_request->m_feed) {
+                break;
+            }
             if (!m_ended_reported && m_room.in_room() && room_playing()) {
                 m_ended_reported = true;
                 m_ended_revision = m_room.room().m_playback.m_revision;
@@ -320,6 +348,7 @@ void playback_controller_t::update(int64_t now_us) {
     m_player.process_events();
 
     if (!m_room.in_room()) {
+        m_override.reset();
         if (!m_item_id.empty()) {
             m_item_id.clear();
             m_item.reset();
@@ -329,7 +358,7 @@ void playback_controller_t::update(int64_t now_us) {
         }
         return;
     }
-    const media_item_t* item = m_room.current_item();
+    const media_item_t* item = m_override ? &*m_override : m_room.current_item();
     if (!item) {
         if (!m_item_id.empty()) {
             m_item_id.clear();
@@ -370,6 +399,7 @@ void playback_controller_t::update(int64_t now_us) {
         m_retry_at_us = 0;
         resolve(*m_item, m_retry_position, true);
     }
+    update_feed();
 
     // Оптимистичное состояние снимается при подтверждении сервером или по таймауту.
     if (m_optimistic && (m_room.room().m_playback.m_revision > m_optimistic->m_base_revision ||
@@ -498,6 +528,27 @@ void playback_controller_t::apply_playback(int64_t now_us, int64_t server_ms) {
         m_buffering_since_us = 0;
     }
 
+    if (live && m_request && m_request->m_feed) {
+        // Прямая трансляция участника: пауза держит поток, после неё — заново с опорного кадра.
+        if (paused) {
+            m_feed_paused = true;
+            m_player.set_paused(true);
+        } else if (m_feed_paused) {
+            m_feed_paused = false;
+            m_request->m_feed->resync();
+        } else {
+            m_player.set_paused(false);
+            if (st.m_started && !st.m_paused) {
+                const double speed = m_request->m_feed->on_position(now_us, st.position_now(now_us));
+                if (std::abs(speed - st.m_speed) > 0.001) {
+                    m_player.set_speed(speed);
+                }
+            }
+        }
+        m_diag.m_drift = 0;
+        m_diag.m_correcting = false;
+        return;
+    }
     if (live) {
         // Эфир: синхронизируются только пауза/воспроизведение. После долгой паузы —
         // возврат к «живому» краю переоткрытием потока.
@@ -575,6 +626,9 @@ void playback_controller_t::apply_playback(int64_t now_us, int64_t server_ms) {
 
 member_state_t playback_controller_t::compute_state(int64_t now_us) const {
     const auto& st = m_player.status();
+    if (m_phase == local_phase_t::ready && m_request && !m_request->m_placeholder.empty()) {
+        return desired_paused(m_room.server_now_ms()) ? member_state_t::ready : member_state_t::playing;
+    }
     switch (m_phase) {
     case local_phase_t::idle: return member_state_t::idle;
     case local_phase_t::resolving: return member_state_t::loading;
@@ -610,7 +664,7 @@ void playback_controller_t::report_status(int64_t now_us, bool force) {
     const auto& pb = m_room.room().m_playback;
     m_diag.m_reported = state;
     const bool changed = state != m_last_reported || pb.m_revision != m_last_report_revision ||
-                         pb.m_timeline.m_item_id != m_last_report_item;
+                         pb.m_timeline.m_item_id != m_last_report_item || m_override.has_value() != m_last_report_away;
     if (!force && !changed && now_us - m_last_report_us < k_report_interval_us) {
         return;
     }
@@ -624,10 +678,12 @@ void playback_controller_t::report_status(int64_t now_us, bool force) {
     if (state == member_state_t::error) {
         status.m_error = str::truncate_utf8(m_error, protocol::limits::k_max_status_error);
     }
+    status.m_away = m_override.has_value();
     m_room.send_status(status);
     m_last_reported = state;
     m_last_report_revision = pb.m_revision;
     m_last_report_item = pb.m_timeline.m_item_id;
+    m_last_report_away = m_override.has_value();
     m_last_report_us = now_us;
 }
 
@@ -698,6 +754,10 @@ void playback_controller_t::retry() {
 }
 
 void playback_controller_t::return_to_live() {
+    if (m_request && m_request->m_feed) {
+        m_request->m_feed->resync();
+        return;
+    }
     if (is_live() && m_request) {
         load_request(0);
     }
@@ -719,11 +779,23 @@ void playback_controller_t::select_audio(const std::string& audio_id) {
     resolve(*m_item, expected_position(m_room.server_now_ms()), true);
 }
 
-void playback_controller_t::set_video_enabled(bool enabled, int64_t now_us) {
+void playback_controller_t::set_audio_only(bool audio_only, int64_t now_us) {
+    m_audio_only = audio_only;
+    set_video_enabled(m_window_video, now_us);
+}
+
+void playback_controller_t::set_video_enabled(bool window_video, int64_t now_us) {
+    m_window_video = window_video;
+    const bool enabled = window_video && !m_audio_only;
     if (m_player.status().m_video_enabled == enabled) {
         return;
     }
     m_player.set_video_enabled(enabled);
+    // Трансляция: видео не нужно — отправитель перестаёт его присылать (и кодировать, если
+    // больше никому не нужно).
+    if (m_request && m_request->m_feed) {
+        m_request->m_feed->set_audio_only(!enabled);
+    }
     if (enabled) {
         m_video_enabled_us = now_us;
         m_drift.notify_external_seek(now_us / 1000);
@@ -745,6 +817,41 @@ void playback_controller_t::select_subtitle(const std::string& subtitle_id) {
             return;
         }
     }
+}
+
+void playback_controller_t::update_feed() {
+    if (!m_request || !m_request->m_feed) {
+        return;
+    }
+    auto& feed = *m_request->m_feed;
+    if (feed.failed()) {
+        if (m_phase != local_phase_t::error) {
+            m_phase = local_phase_t::error;
+            m_error = feed.state_text();
+            m_player.stop();
+        }
+        return;
+    }
+    const uint64_t generation = feed.generation();
+    if (generation != 0 && generation != m_feed_generation) {
+        m_feed_generation = generation;
+        load_request(0);
+        if (!m_feed_paused) {
+            m_player.set_paused(false);
+        }
+    }
+}
+
+void playback_controller_t::set_override(std::optional<media_item_t> item) {
+    if (item.has_value() == m_override.has_value() && (!item || item->m_id == m_override->m_id)) {
+        return;
+    }
+    m_override = std::move(item);
+    m_item_id.clear(); // следующий update загрузит нужный элемент
+    m_item.reset();
+    m_request.reset();
+    m_player.stop();
+    m_phase = local_phase_t::idle;
 }
 
 } // namespace ph::client

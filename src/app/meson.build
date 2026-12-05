@@ -4,6 +4,14 @@ executable('pshonhub-probe',
   dependencies : [sources_dep, player_dep, net_dep, tools_dep],
   install : true)
 
+# Проверка прямой трансляции без сервера и окна (захват → кодирование → P2P → декодирование).
+if live_enabled
+  executable('pshonhub-live-probe',
+    'live_probe_main.cpp',
+    dependencies : [live_dep, player_dep],
+    install : false)
+endif
+
 # --- platform: платформозависимые операции ------------------------------------------
 sdl3_dep = dependency('sdl3', version : '>=3.2.0')
 platform_sources = ['../platform/platform_common.cpp']
@@ -50,10 +58,11 @@ client_exe = executable('pshonhub',
   '../ui/main_view.cpp',
   '../ui/settings_view.cpp',
   '../ui/pip_view.cpp',
+  '../ui/live_view.cpp',
   '../ui/backdrop.cpp',
   include_directories : [src_inc, stb_inc],
   dependencies : [imgui_dep, sdl3_dep, platform_dep, image_dep, client_core_dep, sources_dep, player_dep, config_dep, tools_dep,
-                  update_dep, updater_imgui_dep],
+                  update_dep, updater_imgui_dep] + live_client_deps,
   win_subsystem : 'windows',
   install : true)
 

@@ -39,6 +39,13 @@ inline constexpr size_t k_max_pairing_code = 32;
 inline constexpr size_t k_max_companion_token = 128;
 inline constexpr size_t k_max_client = 32;       // «pshonhub/0.4.1» из hello
 inline constexpr size_t k_max_status_error = 160; // текст ошибки участника в status
+// Прямые трансляции (расширение live).
+inline constexpr size_t k_max_stream_name = 80;
+inline constexpr size_t k_max_stream_codec = 8;
+inline constexpr size_t k_max_decoders = 8;
+inline constexpr size_t k_max_signal_bytes = 16 * 1024; // SDP или пачка кандидатов ICE
+inline constexpr int64_t k_max_stream_dim = 16384;
+inline constexpr double k_max_stream_fps = 1000;
 } // namespace limits
 
 enum class visibility_t { public_room, private_room };
@@ -55,6 +62,7 @@ enum class member_state_t { idle, loading, ready, playing, paused, buffering, en
 struct permissions_t {
     bool m_control = true; // пауза/воспроизведение/перемотка/скорость
     bool m_queue = true;   // изменение очереди
+    bool m_stream = true;  // начинать прямые трансляции (расширение live)
     bool operator==(const permissions_t&) const = default;
 };
 
@@ -79,7 +87,36 @@ struct member_status_t {
     int32_t m_rtt_ms = 0;
     double m_drift = 0;     // отклонение от шкалы комнаты, с (диагностика)
     std::string m_error;    // почему не играет (при state = error), для списка участников
+    // Участник смотрит трансляцию отдельно от комнаты: его готовность комнату не задерживает.
+    bool m_away = false;
     bool operator==(const member_status_t&) const = default;
+};
+
+// Прямая трансляция участника (расширение live). Само изображение и звук идут напрямую между
+// участниками; сервер знает только описание, список зрителей и пересылает сигнализацию.
+struct stream_info_t {
+    std::string m_id;
+    std::string m_owner;     // id участника
+    std::string m_name;
+    int64_t m_width = 0;     // 0 — неизвестно
+    int64_t m_height = 0;
+    double m_fps = 0;
+    std::string m_codec;     // h264 | hevc | av1 | пусто
+    bool m_video = true;
+    bool m_audio = false;
+    bool m_hdr = false;
+    std::vector<std::string> m_viewers;
+    int64_t m_started = 0;   // время сервера, мс
+    bool operator==(const stream_info_t&) const = default;
+};
+
+// Сервер ICE для соединения участник↔участник. Пустой host в urls ("stun::3478") клиент
+// заменяет адресом сервера комнат, к которому подключён.
+struct ice_server_info_t {
+    std::string m_urls;
+    std::string m_username;
+    std::string m_credential;
+    bool operator==(const ice_server_info_t&) const = default;
 };
 
 // Фон комнаты. Вид фона расширяем: новые варианты (анимация, видео, градиент) добавляются

@@ -43,6 +43,7 @@ net_lib = static_library('ph_net',
   'net/http_bridge.cpp',
   'net/http_client.cpp',
   'net/sha256.cpp',
+  'net/stun.cpp',
   'net/tls.cpp',
   'net/ws_client.cpp',
   cpp_args : asio_args,
@@ -53,6 +54,7 @@ net_dep = declare_dependency(link_with : net_lib, compile_args : asio_args,
 # --- server_net: WebSocket/HTTP-транспорт сервера и хранилище ресурсов ------------
 server_net_lib = static_library('ph_server_net',
   'server/asset_store.cpp',
+  'server/stun_server.cpp',
   'server/ws_server.cpp',
   cpp_args : asio_args,
   dependencies : [room_dep, net_dep])
@@ -99,8 +101,11 @@ source_direct_lib = static_library('ph_source_direct', 'sources/direct/direct_so
   dependencies : [media_dep])
 source_local_lib = static_library('ph_source_local', 'sources/local/local_source.cpp',
   dependencies : [media_dep])
+source_live_lib = static_library('ph_source_live', 'sources/live/live_source.cpp',
+  dependencies : [media_dep])
 sources_dep = declare_dependency(
-  link_with : [source_youtube_lib, source_twitch_lib, source_web_lib, source_direct_lib, source_local_lib, ytdlp_formats_lib],
+  link_with : [source_youtube_lib, source_twitch_lib, source_web_lib, source_direct_lib, source_local_lib, source_live_lib,
+    ytdlp_formats_lib],
   dependencies : [tools_dep, media_dep, json_dep])
 
 # --- player: интерфейс и бэкенд libmpv --------------------------------------------
@@ -108,6 +113,107 @@ mpv_dep = dependency('mpv', version : '>=0.35')
 player_lib = static_library('ph_player_mpv', 'player/mpv_player.cpp',
   dependencies : [media_dep, mpv_dep])
 player_dep = declare_dependency(link_with : player_lib, dependencies : [media_dep, mpv_dep])
+
+# --- live: прямые трансляции между участниками (захват ОС, FFmpeg, WebRTC-транспорт) --
+# Сеть и кодирование — libdatachannel (подпроект CMake) и FFmpeg; захват — только src/platform/capture.
+live_opt = get_option('live')
+live_enabled = false
+live_dep = disabler()
+if not live_opt.disabled()
+  av_deps = [
+    dependency('libavcodec', version : '>=60', required : live_opt),
+    dependency('libavformat', version : '>=60', required : live_opt),
+    dependency('libavutil', version : '>=58', required : live_opt),
+    dependency('libswscale', version : '>=7', required : live_opt),
+    dependency('libswresample', version : '>=4', required : live_opt),
+  ]
+  cmake_prog = find_program('cmake', required : live_opt)
+  av_found = true
+  foreach d : av_deps
+    av_found = av_found and d.found()
+  endforeach
+  if av_found and cmake_prog.found()
+    cmake = import('cmake')
+    ldc_opts = cmake.subproject_options()
+    ldc_opts.add_cmake_defines({
+      'NO_WEBSOCKET' : true, 'NO_EXAMPLES' : true, 'NO_TESTS' : true,
+      'USE_GNUTLS' : false, 'USE_MBEDTLS' : false, 'USE_NICE' : false,
+      'BUILD_SHARED_LIBS' : false, 'CMAKE_POSITION_INDEPENDENT_CODE' : true,
+      'OPENSSL_ROOT_DIR' : openssl_dep.type_name() == 'pkgconfig' ? openssl_dep.get_variable(pkgconfig : 'prefix') : '',
+      'CMAKE_POLICY_VERSION_MINIMUM' : '3.5',
+    })
+    ldc_opts.set_override_option('warning_level', '0')
+    # Предупреждения чужого кода (GCC: устаревшие std::atomic_load для shared_ptr) не наши.
+    if cpp.get_id() == 'gcc'
+      ldc_opts.append_compile_args('cpp', '-Wno-deprecated-declarations', '-Wno-deprecated')
+    endif
+    ldc_opts.set_override_option('werror', 'false')
+    ldc = cmake.subproject('libdatachannel', options : ldc_opts)
+    ldc_dep = ldc.dependency('datachannel-static')
+
+    capture_sources = ['platform/capture/capture_test.cpp']
+    capture_deps = [core_dep]
+    capture_args = []
+    if host_system == 'darwin'
+      capture_sources += 'platform/capture/capture_macos.mm'
+      capture_deps += dependency('appleframeworks', modules : ['Foundation', 'CoreMedia', 'CoreVideo', 'CoreGraphics',
+        'VideoToolbox', 'ScreenCaptureKit'])
+    elif host_system == 'windows'
+      capture_sources += 'platform/capture/capture_windows.cpp'
+      capture_deps += [cpp.find_library('d3d11'), cpp.find_library('dxgi'), cpp.find_library('ole32'),
+        cpp.find_library('mmdevapi'), cpp.find_library('uuid'), cpp.find_library('gdi32'),
+        cpp.find_library('user32')]
+    else
+      # Всё необязательно: чего нет при сборке, того нет в списке источников.
+      capture_sources += 'platform/capture/capture_linux.cpp'
+      linux_capture_deps = {
+        'XCB' : [dependency('xcb', required : false)],
+        'XCB_SHM' : [dependency('xcb-shm', required : false)],
+        'XCB_RANDR' : [dependency('xcb-randr', required : false)],
+        'XCB_XFIXES' : [dependency('xcb-xfixes', required : false)],
+        'PIPEWIRE' : [dependency('libpipewire-0.3', required : false, include_type : 'system')],
+        'PORTAL' : [dependency('gio-2.0', required : false), dependency('gio-unix-2.0', required : false)],
+        'VAAPI' : [dependency('libva', required : false), dependency('libva-drm', required : false)],
+      }
+      foreach name, deps : linux_capture_deps
+        found = true
+        foreach d : deps
+          found = found and d.found()
+        endforeach
+        if found
+          capture_args += '-DPH_CAPTURE_' + name + '=1'
+          capture_deps += deps
+        endif
+      endforeach
+      summary({'X11 (XCB)' : capture_args.contains('-DPH_CAPTURE_XCB=1'),
+        'PipeWire' : capture_args.contains('-DPH_CAPTURE_PIPEWIRE=1'),
+        'Portal (GIO)' : capture_args.contains('-DPH_CAPTURE_PORTAL=1'),
+        'VA-API' : capture_args.contains('-DPH_CAPTURE_VAAPI=1')}, section : 'Live capture')
+    endif
+    capture_lib = static_library('ph_capture', capture_sources,
+      cpp_args : capture_args,
+      objcpp_args : ['-fobjc-arc'],
+      include_directories : src_inc,
+      dependencies : capture_deps)
+    capture_dep = declare_dependency(link_with : capture_lib, include_directories : src_inc,
+      dependencies : capture_deps)
+
+    live_lib = static_library('ph_live',
+      'live/audio_encoder.cpp',
+      'live/bitstream.cpp',
+      'live/codec.cpp',
+      'live/rate_control.cpp',
+      'live/receiver.cpp',
+      'live/sender.cpp',
+      'live/stream_muxer.cpp',
+      'live/transport.cpp',
+      'live/video_encoder.cpp',
+      dependencies : [media_dep, capture_dep, json_dep, ldc_dep, openssl_dep] + av_deps)
+    live_dep = declare_dependency(link_with : live_lib, compile_args : ['-DPH_HAVE_LIVE=1'],
+      dependencies : [media_dep, capture_dep, json_dep, ldc_dep, openssl_dep] + av_deps)
+    live_enabled = true
+  endif
+endif
 
 # --- config ------------------------------------------------------------------------
 config_lib = static_library('ph_config', 'config/settings.cpp', dependencies : [core_dep, json_dep])
@@ -132,6 +238,14 @@ client_core_lib = static_library('ph_client_core',
   dependencies : [net_dep, room_dep, sync_dep, media_dep])
 client_core_dep = declare_dependency(link_with : client_core_lib,
   dependencies : [net_dep, room_dep, sync_dep, media_dep])
+
+# --- live client: трансляции в приложении (захват, отправка, соединения зрителя) ----------
+live_client_deps = []
+if live_enabled
+  live_client_lib = static_library('ph_live_client', 'client/live_service.cpp',
+    dependencies : [client_core_dep, live_dep])
+  live_client_deps = [declare_dependency(link_with : live_client_lib, dependencies : [client_core_dep, live_dep])]
+endif
 
 updater_imgui_dep = dependency('pshon-updater-imgui', fallback : ['pshon-updater', 'pshon_updater_imgui_dep'],
   default_options : ['imgui=enabled', 'tests=disabled'])

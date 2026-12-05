@@ -55,6 +55,9 @@ public:
         std::function<void(const std::string& server, const std::string& room, const std::string& member_id,
                            const std::string& token)>
             m_on_membership; // для сохранения в недавних комнатах
+        // Сообщения трансляций для владельца соединений (stream_started, stream_session,
+        // stream_viewer, stream_signal, stream_ended). Список трансляций — streams().
+        std::function<void(const std::string& type, const protocol::json_t& message)> m_on_stream;
     };
 
     using transport_factory_t = std::function<std::unique_ptr<transport_t>(transport_t::callbacks_t)>;
@@ -108,6 +111,17 @@ public:
         std::string m_by; // id участника, который нажал «Перезагрузить у всех»
     };
     const reload_request_t& reload_request() const { return m_reload; }
+
+    // Прямые трансляции (расширение "live"). fields — name, w, h, fps, codec, video, audio, hdr.
+    void stream_start(const protocol::json_t& fields);
+    void stream_update(const std::string& stream_id, const protocol::json_t& fields);
+    void stream_stop(const std::string& stream_id);
+    void stream_watch(const std::string& stream_id, const protocol::json_t& decode, bool audio_only);
+    void stream_unwatch(const std::string& stream_id);
+    void stream_signal(const std::string& stream_id, const std::string& to, const protocol::json_t& data);
+    const std::vector<protocol::stream_info_t>& streams() const { return m_streams; }
+    const protocol::stream_info_t* stream(const std::string& id) const;
+    bool can_stream() const;
 
     void update_settings(const protocol::json_t& changes);
     void set_permissions(const std::string& member_id, const protocol::permissions_t& perms);
@@ -178,6 +192,7 @@ private:
     protocol::room_snapshot_t m_room;
     std::optional<protocol::json_t> m_pending_room_request; // выполнить после welcome
     reload_request_t m_reload;
+    std::vector<protocol::stream_info_t> m_streams;
     std::string m_last_close_reason;
 };
 

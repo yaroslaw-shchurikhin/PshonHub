@@ -36,7 +36,17 @@ graph TD
   server[server — WebSocket/HTTP-сервер, хранилище ресурсов] --> room
   server --> net
   image --> core
+  client --> live[live — кодирование, WebRTC, приём]
+  live --> capture[platform/capture — захват экрана и звука]
+  live --> media
+  sources --> live_src[sources/live — источник трансляций]
+  live_src --> media
+  capture --> media
 ```
+
+`live`, `platform/capture`, `sources/live` и `client/live_service` собираются только с `-Dlive` (по
+умолчанию — если найдены FFmpeg и CMake для libdatachannel) и только в клиенте; в коде они закрыты
+`PH_HAVE_LIVE`.
 
 | Компонент | Каталог | Ответственность |
 |---|---|---|
@@ -44,16 +54,18 @@ graph TD
 | sync | `src/sync` | оценка смещения часов, регулятор рассинхронизации (чистые алгоритмы) |
 | protocol | `src/protocol` | типы снимков, кодек JSON, строгая валидация, версия протокола |
 | room | `src/room` | логика сервера: комнаты, участники, права, очередь, шкала, удержания; без транспорта |
-| server | `src/server` | Boost.Beast WebSocket и HTTP API ресурсов, TLS, `/health`, CLI; `asset_store_t` — контентно-адресуемое хранилище изображений |
+| server | `src/server` | Boost.Beast WebSocket и HTTP API ресурсов, TLS, `/health`, CLI, STUN-ответчик (UDP); `asset_store_t` — контентно-адресуемое хранилище изображений |
 | net | `src/net` | SOCKS5, локальный HTTP→SOCKS5 мост для mpv, HTTP(S)-клиент (GET/POST, фильтр адресов против SSRF), WebSocket-клиент, системные корни TLS, SHA-256; общий для клиента и сервера |
 | image | `src/image` | декодирование PNG/JPEG (stb_image) и WebP (libwebp) после проверки заголовков, уменьшение, размытие |
 | tools | `src/tools` | безопасный запуск процессов, обёртка yt-dlp, поиск/проверка/установка зависимостей (сборка-каталог yt-dlp, распаковка zip) |
-| media | `src/media` | интерфейс `source_t`, возможности, `playback_request_t`, реестр |
+| media | `src/media` | интерфейс `source_t`, возможности, `playback_request_t`, реестр; `byte_pipe_t` — ограниченный канал байтов для `phpipe://` |
 | sources | `src/sources/*` | модули источников, каждый — своя библиотека |
 | player | `src/player` | интерфейсы `player_t` и `gl_video_output_t`, бэкенд libmpv |
 | config | `src/config` | настройки, устойчивое чтение, атомарная запись |
-| client | `src/client` | транспорт (WebSocket или встроенный сервер), `room_client_t`, `media_service_t`, `playback_controller_t` (в т.ч. пропуск вставок), `asset_service_t` (загрузка и кэш изображений фона), `watch_history_t` (локальная история просмотров по комнатам) |
+| client | `src/client` | транспорт (WebSocket или встроенный сервер), `room_client_t`, `live_service_t` (трансляции: запуск, зрители, сигнализация, ленты для плеера), `media_service_t`, `playback_controller_t` (в т.ч. пропуск вставок), `asset_service_t` (загрузка и кэш изображений фона), `watch_history_t` (локальная история просмотров по комнатам) |
 | platform | `src/platform` | каталоги, PiP поверх полноэкранных окон, глобальные клавиши, возможности оконной системы; `update_layout` — состав пакетов обновления и каталог установки по платформам (без SDL, общий с `pshonhub-updater`) |
+| live | `src/live` | кодировщики FFmpeg и выбор кодека, отправитель (группы кодировщиков, зрители), транспорт libdatachannel, сборка кадров и NACK, оценка канала и регулятор задержки, приёмник, мультиплексор NUT |
+| capture | `src/platform/capture` | захват экрана, окон и звука: ScreenCaptureKit, DXGI/`PrintWindow`/WASAPI, X11/портал/PipeWire; тестовый источник; аппаратное декодирование ОС |
 | update | `src/update` | реализация `http_client_i` библиотеки `pshon-updater` поверх HTTP(S)-клиента `net` (потоковое чтение, только HTTPS, прокси) |
 | ui | `src/ui` | окна SDL3, общий GL-контекст, ImGui, система тем (`theme.hpp`), виджеты, представления, миниатюры, фон комнаты (`backdrop_t`), самотест |
 
@@ -65,6 +77,9 @@ graph TD
 | сеть (`net_thread_t`) | WebSocket, SOCKS5-мост, HTTP | результаты → `task_queue_t` → пробуждение GUI |
 | пул (3 потока) | yt-dlp, разбор метаданных, декодирование миниатюр | результаты → `task_queue_t` |
 | потоки mpv | демультиплексор, декодер, аудио | `wakeup`/update-колбэки → пользовательское событие SDL |
+| захват (`platform/capture`) | кадры и звук ОС: очереди ScreenCaptureKit, поток DXGI/WASAPI, поток X11, цикл PipeWire | кадр → отправитель (не ждёт: занят кодировщик — кадр отбрасывается) |
+| кодировщик группы (`sender_t`, по одному на кодек) | масштабирование, кодирование, раздача кадров зрителям группы | очереди отправки зрителей (ограничены) |
+| libdatachannel | ICE, DTLS-SRTP, RTP, NACK, равномерная отправка, приём | приёмник → канал `phpipe://` → mpv; статистика и сигнализация → `task_queue_t` |
 | поток обновлений (`update_manager_t`) | проверка выпуска, загрузка пакета, распаковка и проверка; свой `io_context` на запрос | `set_on_event` → `task_queue_t` (не больше одной задачи в очереди) → пробуждение GUI |
 
 Пробуждение GUI объединяется (не более одного пользовательского события в очереди SDL).
@@ -86,6 +101,42 @@ graph TD
 4. Плеер загрузил кадр → клиент сообщает `ready` → сервер снимает удержание и назначает общий момент старта
    `reference_time = now + 400 мс` → все начинают одновременно по оценке серверного времени.
 5. Дальше регулятор сравнивает позицию плеера со шкалой комнаты и корректирует скорость/позицию.
+
+## Прямые трансляции
+
+Решение — [ADR 0019](adr/0019-live-p2p-streaming.md), сообщения — [protocol.md](protocol.md) (расширение `live`).
+
+```mermaid
+sequenceDiagram
+  participant A as Автор
+  participant S as pshonhub-server
+  participant V as Зритель
+  A->>S: stream_start {w, h, fps, codec, audio}
+  S-->>A: stream_started, stream_session {ice}
+  S-->>V: streams [...]
+  V->>S: stream_watch {decode, audio_only}
+  S-->>A: stream_viewer, stream_session
+  S-->>V: stream_session
+  A->>S: stream_signal {to: V, data: offer}
+  S-->>V: stream_signal {from: A}
+  V->>S: stream_signal {data: answer, кандидаты}
+  S-->>A: stream_signal
+  A-->>V: P2P: SRTP (видео, Opus), канал данных (оценка канала, задержка, PLI)
+```
+
+- **Автор.** `live_service_t` в пуле открывает захват и пробует кодировщики; `sender_t` держит по группе на
+  кодек. Кадр захвата идёт во все группы как общий буфер (macOS — `CVPixelBuffer` без копирования до
+  аппаратного кодировщика; X11 — сегмент SHM; Windows и портал Linux — одна копия в пул буферов), группа
+  масштабирует и кодирует его один раз и кладёт пакеты в очередь каждого своего зрителя. Битрейт группы — минимум оценок
+  её зрителей; зритель с плохим каналом получает пропуски кадров и ключевые кадры по запросу, а не тормозит
+  остальных. Без зрителей с видео захват останавливает кадры, а кодировщик освобождается через 10 с.
+- **Зритель.** Приёмник собирает кадры, запрашивает повторы (NACK) и ключевой кадр, пишет поток NUT в
+  `byte_pipe_t`. Источник `live` отдаёт плееру `playback_request_t` с `phpipe://<лента>`, и дальше трансляция
+  — обычный элемент для `player_t` (PiP, полноэкранный режим, громкость, «только звук», аппаратное
+  декодирование). Регулятор задержки (не чаще раза в 100 мс, по позиции плеера) сравнивает время показа
+  с временем захвата и меняет скорость плеера или переоткрывает ленту.
+- **Без комнаты.** Трансляцию можно смотреть в своём окне (`away: true` в статусе — участник не задерживает
+  общий старт) или поставить в очередь комнаты элементом `live`, тогда её смотрят все.
 
 ## Вывод видео и PiP
 

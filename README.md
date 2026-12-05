@@ -16,6 +16,9 @@ Discord Watch Together и Rave. Каждый участник сам получ�
   режимом масштабирования и позицией — одинаковое у всех участников.
 - **Расширение браузера** PshonHub Companion (Firefox, Zen, Chrome, Edge, Brave): кнопка на YouTube и Twitch
   добавляет видео в очередь комнаты без запущенного приложения. Сопряжение — кодом из «Участников».
+- **Трансляции** экрана, окна, игры и звука (системного или отдельного приложения) другим участникам
+  напрямую (P2P, WebRTC): AV1/HEVC/H.264 с аппаратным кодированием, Opus, низкая задержка, подстройка под
+  канал каждого зрителя. Сервер только сводит соединения и не получает видео.
 - **Фирменный стиль**: чёрный фон, оранжевый акцент, логотип Pshon**Hub**; светлая тема в настройках.
 
 Синхронизация: оценка смещения часов по RTT (фильтр NTP), синхронный старт после загрузки у всех,
@@ -123,12 +126,14 @@ IP-адресу, а общие адреса VPN YouTube иногда откло�
 
 Требования: компилятор C++20 (Clang 17+, GCC 13+), Meson ≥ 1.3, Ninja, pkg-config,
 Boost ≥ 1.88 (для сервера достаточно 1.81), OpenSSL ≥ 3, nlohmann/json, SDL3 ≥ 3.2, libmpv ≥ 0.35, libwebp.
-Dear ImGui (v1.93.0) и doctest подтягиваются как подпроекты Meson.
+Dear ImGui (v1.93.0) и doctest подтягиваются как подпроекты Meson. Для трансляций — FFmpeg ≥ 6 (libavcodec,
+libavformat, libavutil, libswscale, libswresample) и CMake (libdatachannel собирается подпроектом); без них
+клиент собирается без трансляций (`-Dlive=disabled` — выключить явно).
 
 ### macOS
 
 ```bash
-brew install meson ninja mpv sdl3 boost nlohmann-json openssl webp yt-dlp deno
+brew install meson ninja cmake mpv ffmpeg sdl3 boost nlohmann-json openssl webp yt-dlp deno
 ```
 
 ```bash
@@ -144,8 +149,13 @@ ninja -C build && meson test -C build
 ### Linux (Ubuntu 26.04 / Debian testing / Arch)
 
 ```bash
-sudo apt install g++ meson ninja-build pkg-config libboost-dev libboost-process-dev libboost-filesystem-dev libssl-dev nlohmann-json3-dev libsdl3-dev libmpv-dev libx11-dev libgl-dev libwebp-dev zlib1g-dev
+sudo apt install g++ meson ninja-build pkg-config libboost-dev libboost-process-dev libboost-filesystem-dev libssl-dev nlohmann-json3-dev libsdl3-dev libmpv-dev libx11-dev libgl-dev libwebp-dev zlib1g-dev \
+  cmake libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev \
+  libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev libxcb-xfixes0-dev libpipewire-0.3-dev libglib2.0-dev libva-dev
 ```
+
+Вторая и третья строки — трансляции; библиотеки захвата третьей строки необязательны (без них нет
+соответствующего способа захвата).
 
 ```bash
 meson setup build && ninja -C build && meson test -C build
@@ -154,7 +164,7 @@ meson setup build && ninja -C build && meson test -C build
 ### Windows (MSYS2 UCRT64)
 
 ```bash
-pacman -S mingw-w64-ucrt-x86_64-{gcc,meson,ninja,pkgconf,boost,openssl,nlohmann-json,sdl3,mpv,libwebp}
+pacman -S mingw-w64-ucrt-x86_64-{gcc,meson,ninja,cmake,pkgconf,boost,openssl,nlohmann-json,sdl3,mpv,ffmpeg,libwebp}
 ```
 
 ```bash

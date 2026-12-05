@@ -3,12 +3,15 @@
 #include "player/player.hpp"
 
 #include <functional>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 
 struct mpv_handle;
 struct mpv_render_context;
+struct mpv_stream_cb_info;
 
 namespace ph::player {
 
@@ -17,6 +20,8 @@ struct mpv_config_t {
     int m_cache_mib = 150;
     double m_readahead_seconds = 20;
     std::string m_log_level = "warn";
+    std::string m_vo = "libmpv"; // "null" — без вывода изображения (проверки без окна)
+    std::string m_ao;            // пусто — по умолчанию; "null" — без звука
 };
 
 // Бэкенд на libmpv. Видео выводится через Render API в FBO приложения.
@@ -70,6 +75,12 @@ private:
     void set_flag(const char* name, bool value);
     void set_double(const char* name, double value);
     void note_network_error(const std::string& text);
+    static int open_pipe(void* self, char* uri, mpv_stream_cb_info* info);
+
+    // Потоки внутри процесса (playback_request_t::m_pipe) по номеру загрузки: mpv открывает их
+    // по адресу phpipe://<номер> из своего потока демультиплексора.
+    std::mutex m_pipes_mutex;
+    std::map<uint64_t, std::shared_ptr<media::byte_pipe_t>> m_pipes;
 
     mpv_handle* m_mpv = nullptr;
     mpv_render_context* m_render = nullptr;

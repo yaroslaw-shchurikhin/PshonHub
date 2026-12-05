@@ -22,7 +22,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends libssl3t64 ca-c
 COPY --from=build /build/src/pshonhub-server /usr/local/bin/pshonhub-server
 USER pshonhub
 VOLUME ["/data"]
-EXPOSE 8787
+EXPOSE 8787 8787/udp
 HEALTHCHECK --interval=30s --timeout=3s CMD curl -fsS http://127.0.0.1:8787/health || exit 1
 ENTRYPOINT ["/usr/local/bin/pshonhub-server"]
 CMD ["--listen", "0.0.0.0", "--port", "8787", "--data-dir", "/data"]

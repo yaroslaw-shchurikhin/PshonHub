@@ -238,6 +238,11 @@ private:
     void save_geometry();
     int compute_timeout_ms();
     void selftest_step(int64_t now_ms);
+    void selftest_live_step(int64_t now_ms);
+    std::string live_state_text() const {
+        return m_app->playback().phase() == client::local_phase_t::error ? m_app->playback().error()
+                                                                          : ui::live_placeholder_text(*m_app);
+    }
     void update_video_decoding(bool video_visible, int64_t now_ms);
     void save_screenshot(const std::string& path, int width, int height);
 
@@ -254,6 +259,12 @@ private:
         bool m_failed = false;
         std::vector<std::string> m_report;
         std::string m_saved_auth_browser;
+        // Трансляция: «stream» — ведёт трансляцию, «watch» — смотрит её (второй процесс).
+        std::string m_live_role;
+        std::string m_stream_id;
+        std::vector<double> m_latencies;
+        uint64_t m_frames = 0;
+        int64_t m_list_ms = 0;
     };
     std::optional<selftest_t> m_selftest;
     std::string m_screenshot_main;
@@ -590,7 +601,7 @@ void application_t::update_video_decoding(bool video_visible, int64_t now_ms) {
     const auto& st = m_app->player().status();
     if (video_visible || !m_app->settings().m_video_off_when_hidden) {
         m_video_hidden_since_ms = 0;
-        if (!st.m_video_enabled) {
+        if (!st.m_video_enabled && !m_app->playback().audio_only()) {
             m_app->playback().set_video_enabled(true, time::steady_us());
         }
         return;
@@ -707,7 +718,11 @@ void application_t::frame() {
     }
     m_app->tick(now_us);
     if (m_selftest) {
-        selftest_step(now_ms);
+        if (m_selftest->m_live_role.empty()) {
+            selftest_step(now_ms);
+        } else {
+            selftest_live_step(now_ms);
+        }
     }
 
     if (m_pending_hotkey) {
@@ -782,15 +797,21 @@ int application_t::run(int argc, char** argv) {
             m_selftest->m_url = argv[++i];
         } else if (arg == "--selftest-server" && i + 1 < argc && m_selftest) {
             m_selftest->m_server = argv[++i];
+        } else if (arg == "--selftest-live" && i + 1 < argc && m_selftest) {
+            m_selftest->m_live_role = argv[++i];
         }
     }
     if (!init()) {
         shutdown();
         return 1;
     }
-    // Ссылка-приглашение в аргументах командной строки.
+    // Ссылка-приглашение в аргументах командной строки (значения параметров самотеста — не она).
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
+        if (arg == "--selftest" || arg == "--selftest-url" || arg == "--selftest-server" || arg == "--selftest-live") {
+            ++i;
+            continue;
+        }
         if (arg.starts_with("pshonhub://") || arg.starts_with("ws://") || arg.starts_with("wss://")) {
             m_app->join(arg, {});
         }
@@ -1199,6 +1220,328 @@ void application_t::selftest_step(int64_t now_ms) {
         m_running = false;
         break;
     }
+}
+
+// Самотест трансляции: два процесса с общим сервером (--selftest-server обязателен).
+// stream: комната «Самотест трансляции», испытательный источник, ждёт зрителя и его ухода.
+// watch: находит комнату, смотрит у себя, проверяет задержку и частоту, «только звук»,
+// затем ставит трансляцию в очередь для всех и выходит.
+void application_t::selftest_live_step(int64_t now_ms) {
+    auto& t = *m_selftest;
+    const auto elapsed = now_ms - t.m_step_at_ms;
+    const auto next = [&](std::string note = {}) {
+        if (!note.empty()) {
+            log::info("selftest", "live {} step {}: {}", t.m_live_role, t.m_step, note);
+        }
+        ++t.m_step;
+        t.m_step_at_ms = now_ms;
+        m_main.m_dirty = true;
+    };
+    const auto fail = [&](const std::string& why) {
+        log::error("selftest", "live {} FAILED at step {}: {}", t.m_live_role, t.m_step, why);
+        t.m_failed = true;
+        t.m_step = 100;
+    };
+    const auto shot = [&](const char* name) {
+        std::error_code ec;
+        std::filesystem::create_directories(t.m_dir, ec);
+        m_screenshot_main = path_to_utf8(t.m_dir / name);
+    };
+    const auto close_popups = [&] {
+        ImGui::SetCurrentContext(m_main.m_imgui);
+        if (ImGui::GetCurrentContext()->OpenPopupStack.Size > 0) {
+            ImGui::ClosePopupToLevel(0, false);
+        }
+    };
+    constexpr std::string_view k_room = "Самотест трансляции";
+#if !PH_HAVE_LIVE
+    (void)k_room;
+    (void)elapsed;
+    (void)next;
+    (void)shot;
+    (void)close_popups;
+    if (t.m_step < 100) {
+        fail("this build has no live streaming");
+    }
+#else
+    auto* live = m_app->live();
+    auto& room = m_app->room();
+    const auto& st = m_app->player().status();
+    if (t.m_server.empty() || !live) {
+        fail("--selftest-server is required");
+    }
+    if (t.m_live_role == "stream") {
+        switch (t.m_step) {
+        case 0:
+            m_app->connect_server(t.m_server);
+            {
+                client::create_room_options_t options;
+                options.m_name = std::string(k_room);
+                options.m_visibility = protocol::visibility_t::public_room;
+                m_app->create_room(options);
+            }
+            next();
+            break;
+        case 1:
+            if (room.in_room() && room.server_supports("live")) {
+                m_main_state.m_tab = ui::sidebar_tab_t::streams;
+                m_main_state.m_live_source = "test";
+                m_main_state.m_live_open = true;
+                next("room created");
+            } else if (elapsed > 10'000) {
+                fail("could not create a room with live support");
+            }
+            break;
+        case 2:
+            if (live->caps().m_encoders_ready && !live->caps().m_probing && elapsed > 1500) {
+                shot("20-live-dialog.png");
+                next(std::format("dialog captured, {} encoders", live->caps().m_media.m_encoders.size()));
+            } else if (elapsed > 30'000) {
+                fail("encoder probe did not finish");
+            }
+            break;
+        case 3:
+            if (elapsed > 500) {
+                close_popups();
+                // Параметры — из настроек (кодек, кодировщик, звук, частота), источник — испытательный.
+                auto options = ui::live_options_from_settings(*m_app, m_main_state, nullptr);
+                options.m_source_id = "test";
+                options.m_name = "Испытательная трансляция";
+                live->start(options);
+                next("start requested");
+            }
+            break;
+        case 4:
+            if (live->state() == client::live_state_t::live && room.stream(live->stream_id())) {
+                t.m_stream_id = live->stream_id();
+                next("streaming as " + t.m_stream_id);
+            } else if (live->state() == client::live_state_t::idle && elapsed > 1000) {
+                fail("streaming did not start");
+            } else if (elapsed > 20'000) {
+                fail("streaming start timed out");
+            }
+            break;
+        case 5:
+            if (elapsed > 1500) {
+                shot("21-live-streaming.png");
+                next("streaming captured, waiting for a viewer");
+            }
+            break;
+        case 6:
+            if (const auto* s = room.stream(t.m_stream_id); s && !s->m_viewers.empty()) {
+                next("viewer joined");
+            } else if (elapsed > 120'000) {
+                fail("no viewer within 120 s");
+            }
+            break;
+        case 7: {
+            // Зритель показал трансляцию всем: у автора — заглушка вместо своего же потока.
+            const auto* item = room.current_item();
+            if (item && item->m_source == "live" && m_app->playback().phase() == client::local_phase_t::ready &&
+                elapsed > 1000) {
+                shot("23-streamer-placeholder.png");
+                const auto& stats = live->sender_stats();
+                for (const auto& g : stats.m_groups) {
+                    log::info("selftest", "sender group {} via {}, {}x{} {:.0f} fps, encode {:.1f} ms, {} kbit/s",
+                              live::to_string(g.m_codec), g.m_encoder_name, g.m_width, g.m_height, g.m_encoded_fps,
+                              g.m_encode_ms, g.m_actual_bps / 1000);
+                }
+                next("own stream is the room item");
+            } else if (elapsed > 120'000) {
+                fail("stream was not put into the room queue");
+            }
+            break;
+        }
+        case 8:
+            if (const auto* s = room.stream(t.m_stream_id); s && s->m_viewers.empty() && elapsed > 1000) {
+                live->stop();
+                next("viewer left, stopping");
+            } else if (elapsed > 120'000) {
+                fail("viewer did not leave");
+            }
+            break;
+        case 9:
+            if (live->state() == client::live_state_t::idle && room.streams().empty() && elapsed > 500) {
+                t.m_step = 100;
+            } else if (elapsed > 10'000) {
+                fail("stream did not stop");
+            }
+            break;
+        default:
+            log::info("selftest", "{}", t.m_failed ? "RESULT: FAILED" : "RESULT: OK");
+            m_exit_code = t.m_failed ? 1 : 0;
+            m_running = false;
+            break;
+        }
+        return;
+    }
+    // watch
+    const auto diag = [&]() -> std::optional<client::live_watch_diag_t> {
+        for (auto& d : live->watch_diagnostics()) {
+            if (d.m_stream == t.m_stream_id) {
+                return d;
+            }
+        }
+        return std::nullopt;
+    };
+    switch (t.m_step) {
+    case 0:
+        m_app->connect_server(t.m_server);
+        m_app->settings().m_show_diagnostics = true;
+        next();
+        break;
+    case 1:
+        if (room.state() == client::connection_state_t::connected) {
+            for (const auto& r : m_app->public_rooms()) {
+                if (r.m_name == k_room) {
+                    m_app->join(r.m_id, {});
+                    next("joining " + r.m_id);
+                    return;
+                }
+            }
+            if (now_ms - t.m_list_ms > 1000) {
+                t.m_list_ms = now_ms;
+                room.list_rooms();
+            }
+        }
+        if (elapsed > 120'000) {
+            fail("room not found");
+        }
+        break;
+    case 2:
+        if (room.in_room() && !room.streams().empty()) {
+            t.m_stream_id = room.streams().front().m_id;
+            m_main_state.m_tab = ui::sidebar_tab_t::streams;
+            next("stream listed: " + t.m_stream_id);
+        } else if (elapsed > 60'000) {
+            fail("no stream in the room");
+        }
+        break;
+    case 3:
+        if (elapsed > 1200) {
+            shot("30-streams-tab.png");
+            m_app->watch_stream_here(t.m_stream_id);
+            next("watching here");
+        }
+        break;
+    case 4:
+        if (st.m_has_media && st.m_started && st.m_width > 0 && m_app->playback().phase() == client::local_phase_t::ready) {
+            next(std::format("first frame after {} ms, {}x{}, hwdec={}", elapsed, st.m_width, st.m_height,
+                             st.m_hwdec.empty() ? "-" : st.m_hwdec));
+        } else if (elapsed > 30'000) {
+            fail("stream did not start playing: " + live_state_text());
+        }
+        break;
+    case 5: {
+        // Задержка (оценка по часам сервера) и частота кадров после разгона.
+        if (elapsed < 3000) {
+            break;
+        }
+        const auto d = diag();
+        if (d && d->m_latency_ms > 0) {
+            t.m_latencies.push_back(d->m_latency_ms);
+        }
+        if (elapsed > 3000 && elapsed < 3100 && d) {
+            t.m_frames = d->m_stats.m_video.m_frames;
+        }
+        if (elapsed > 8000) {
+            if (!d || t.m_latencies.size() < 10) {
+                fail("no latency measurements");
+                break;
+            }
+            auto sorted = t.m_latencies;
+            std::ranges::sort(sorted);
+            const double p50 = sorted[sorted.size() / 2];
+            const double p95 = sorted[sorted.size() * 95 / 100];
+            const double fps = static_cast<double>(d->m_stats.m_video.m_frames - t.m_frames) / 5.0;
+            shot("31-watching.png");
+            // Ожидаемая частота — объявленная автором (настройки потока могут быть ниже 60).
+            const auto* info = m_app->room().stream(t.m_stream_id);
+            const double expected = info && info->m_fps > 0 ? info->m_fps : 60;
+            if (fps < expected * 0.8) {
+                fail(std::format("only {:.1f} frames per second received", fps));
+            } else if (p50 > 400) {
+                fail(std::format("latency too high: p50 {:.0f} ms", p50));
+            } else {
+                next(std::format("{} via {}, {:.1f} fps received, player latency p50 {:.0f} ms p95 {:.0f} ms (estimate), "
+                                 "mpv decoder {}",
+                                 d->m_stats.m_remote.m_codec, d->m_stats.m_remote.m_encoder, fps, p50, p95,
+                                 st.m_hwdec.empty() ? "-" : st.m_hwdec));
+            }
+        }
+        break;
+    }
+    case 6:
+        m_app->playback().set_audio_only(true, time::steady_us());
+        if (const auto d = diag()) {
+            t.m_frames = d->m_stats.m_video.m_frames;
+        }
+        next("audio only on");
+        break;
+    case 7:
+        if (elapsed > 3000) {
+            const auto d = diag();
+            if (!d) {
+                fail("watch disappeared");
+                break;
+            }
+            // За первую секунду могли дойти кадры, отправленные до переключения.
+            const uint64_t frames = d->m_stats.m_video.m_frames;
+            if (frames > t.m_frames + 90) {
+                fail(std::format("video kept arriving in audio-only mode ({} frames)", frames - t.m_frames));
+                break;
+            }
+            if (st.m_video_enabled) {
+                fail("video decoding stayed enabled");
+                break;
+            }
+            m_app->playback().set_audio_only(false, time::steady_us());
+            const uint64_t after = frames - t.m_frames;
+            t.m_frames = frames;
+            next(std::format("audio only: {} video frames after switching, decoder off", after));
+        }
+        break;
+    case 8:
+        if (const auto d = diag(); d && d->m_stats.m_video.m_frames > t.m_frames + 60 && st.m_video_enabled &&
+                                   st.m_width > 0 && elapsed > 1500) {
+            next("video is back");
+        } else if (elapsed > 10'000) {
+            fail("video did not come back after audio-only");
+        }
+        break;
+    case 9:
+        m_app->play_stream_for_all(t.m_stream_id);
+        next("stream put into the room queue");
+        break;
+    case 10: {
+        const auto* item = room.current_item();
+        if (item && item->m_source == "live" && !m_app->playback().override_item() && st.m_started && st.m_width > 0 &&
+            m_app->playback().phase() == client::local_phase_t::ready && elapsed > 2000) {
+            shot("32-room-live-item.png");
+            next("room plays the stream");
+        } else if (elapsed > 30'000) {
+            fail("room item did not play: " + live_state_text());
+        }
+        break;
+    }
+    case 11:
+        if (elapsed > 3000) {
+            room.leave_room();
+            next("left the room");
+        }
+        break;
+    case 12:
+        if (elapsed > 1500) {
+            t.m_step = 100;
+        }
+        break;
+    default:
+        log::info("selftest", "{}", t.m_failed ? "RESULT: FAILED" : "RESULT: OK");
+        m_exit_code = t.m_failed ? 1 : 0;
+        m_running = false;
+        break;
+    }
+#endif
 }
 
 void application_t::shutdown() {

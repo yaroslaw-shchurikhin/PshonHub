@@ -7,7 +7,9 @@
 #include <mpv/client.h>
 #include <mpv/render.h>
 #include <mpv/render_gl.h>
+#include <mpv/stream_cb.h>
 
+#include <charconv>
 #include <format>
 #include <vector>
 
@@ -96,6 +98,33 @@ std::string edl_escape(const std::string& url) {
     return std::format("%{}%{}", url.size(), url);
 }
 
+constexpr std::string_view k_pipe_scheme = "phpipe://";
+
+// Параметры файла для прямой трансляции: без кэша и упреждения, без анализа потока, один поток
+// декодирования (у многопоточного программного декодера задержка — несколько кадров).
+constexpr std::string_view k_low_latency_options =
+    "cache=no,demuxer-readahead-secs=0,demuxer-lavf-probe-info=nostreams,demuxer-lavf-analyzeduration=0.1,"
+    "demuxer-lavf-o=fflags=+nobuffer,vd-lavc-threads=1,video-latency-hacks=yes,interpolation=no,"
+    "audio-buffer=0.05,stream-buffer-size=4k,cache-pause=no";
+
+struct pipe_cookie_t {
+    std::shared_ptr<media::byte_pipe_t> m_pipe;
+};
+
+int64_t pipe_read(void* cookie, char* buf, uint64_t size) {
+    return static_cast<pipe_cookie_t*>(cookie)->m_pipe->read(reinterpret_cast<uint8_t*>(buf), size);
+}
+
+void pipe_close(void* cookie) {
+    auto* c = static_cast<pipe_cookie_t*>(cookie);
+    c->m_pipe->cancel();
+    delete c;
+}
+
+void pipe_cancel(void* cookie) {
+    static_cast<pipe_cookie_t*>(cookie)->m_pipe->cancel();
+}
+
 } // namespace
 
 std::string mpv_player_t::build_url(const media::playback_request_t& request) {
@@ -133,7 +162,10 @@ mpv_player_t::mpv_player_t(mpv_config_t config, std::function<void()> wakeup) : 
     opt("input-default-bindings", "no");
     opt("input-vo-keyboard", "no");
     opt("ytdl", "no"); // потоки получают модули-источники, mpv только играет
-    opt("vo", "libmpv");
+    opt("vo", config.m_vo);
+    if (!config.m_ao.empty()) {
+        opt("ao", config.m_ao);
+    }
     opt("hwdec", config.m_hwdec);
     opt("keep-open", "yes");
     opt("idle", "yes");
@@ -192,6 +224,9 @@ mpv_player_t::mpv_player_t(mpv_config_t config, std::function<void()> wakeup) : 
     }
     mpv_set_wakeup_callback(
         m_mpv, [](void* self) { static_cast<mpv_player_t*>(self)->m_wakeup(); }, this);
+    if (mpv_stream_cb_add_ro(m_mpv, "phpipe", this, &mpv_player_t::open_pipe) < 0) {
+        log::warn(k_log, "cannot register in-process streams");
+    }
     log::info(k_log, "libmpv {} initialized (hwdec={})", version(), config.m_hwdec);
 }
 
@@ -201,6 +236,32 @@ mpv_player_t::~mpv_player_t() {
         mpv_set_wakeup_callback(m_mpv, nullptr, nullptr);
         mpv_terminate_destroy(m_mpv);
     }
+}
+
+int mpv_player_t::open_pipe(void* self, char* uri, mpv_stream_cb_info* info) {
+    auto* player = static_cast<mpv_player_t*>(self);
+    const std::string_view text(uri);
+    uint64_t generation = 0;
+    const std::string_view number = text.starts_with(k_pipe_scheme) ? text.substr(k_pipe_scheme.size()) : "";
+    const auto [end, ec] = std::from_chars(number.data(), number.data() + number.size(), generation);
+    if (number.empty() || ec != std::errc() || end != number.data() + number.size()) {
+        return MPV_ERROR_LOADING_FAILED;
+    }
+    std::shared_ptr<media::byte_pipe_t> pipe;
+    {
+        std::lock_guard lock(player->m_pipes_mutex);
+        const auto it = player->m_pipes.find(generation);
+        if (it == player->m_pipes.end()) {
+            return MPV_ERROR_LOADING_FAILED;
+        }
+        pipe = std::move(it->second);
+        player->m_pipes.erase(it);
+    }
+    info->cookie = new pipe_cookie_t{std::move(pipe)};
+    info->read_fn = pipe_read;
+    info->close_fn = pipe_close;
+    info->cancel_fn = pipe_cancel;
+    return 0;
 }
 
 std::string mpv_player_t::version() const {
@@ -253,7 +314,18 @@ uint64_t mpv_player_t::load(const media::playback_request_t& request, const load
     m_net_errors = 0;
     m_stream_failing_reported = false;
     m_load_pending = true;
-    if (!m_mpv || request.m_streams.empty()) {
+    {
+        // Неоткрытый поток прошлой загрузки mpv уже не откроет.
+        std::lock_guard lock(m_pipes_mutex);
+        for (auto& [generation, pipe] : m_pipes) {
+            pipe->cancel();
+        }
+        m_pipes.clear();
+        if (request.m_pipe) {
+            m_pipes.emplace(m_status.m_load_generation, request.m_pipe);
+        }
+    }
+    if (!m_mpv || (request.m_streams.empty() && !request.m_pipe)) {
         return m_status.m_load_generation;
     }
 
@@ -277,9 +349,27 @@ uint64_t mpv_player_t::load(const media::playback_request_t& request, const load
     set_flag("pause", options.m_paused);
     m_status.m_paused = options.m_paused;
 
-    const std::string url = build_url(request);
-    const std::string file_options = options.m_start > 0.01 ? std::format("start={:.3f}", options.m_start) : "";
-    const char* args[] = {"loadfile", url.c_str(), "replace", "-1", file_options.c_str(), nullptr};
+    std::string url;
+    std::vector<std::string> file_options;
+    if (request.m_pipe) {
+        url = std::format("{}{}", k_pipe_scheme, m_status.m_load_generation);
+        if (!request.m_pipe_format.empty()) {
+            file_options.push_back("demuxer-lavf-format=" + request.m_pipe_format);
+        }
+    } else {
+        url = build_url(request);
+    }
+    if (request.m_low_latency) {
+        file_options.emplace_back(k_low_latency_options);
+    }
+    if (options.m_start > 0.01 && !request.m_pipe) {
+        file_options.push_back(std::format("start={:.3f}", options.m_start));
+    }
+    std::string file_options_text;
+    for (const auto& option : file_options) {
+        file_options_text += (file_options_text.empty() ? "" : ",") + option;
+    }
+    const char* args[] = {"loadfile", url.c_str(), "replace", "-1", file_options_text.c_str(), nullptr};
     mpv_command_async(m_mpv, k_loadfile_reply + m_status.m_load_generation, args);
     log::debug(k_log, "load generation {} (streams: {}, live: {})", m_status.m_load_generation,
                request.m_streams.size(), request.m_is_live);
@@ -287,6 +377,13 @@ uint64_t mpv_player_t::load(const media::playback_request_t& request, const load
 }
 
 void mpv_player_t::stop() {
+    {
+        std::lock_guard lock(m_pipes_mutex);
+        for (auto& [generation, pipe] : m_pipes) {
+            pipe->cancel();
+        }
+        m_pipes.clear();
+    }
     ++m_status.m_load_generation;
     m_status.m_has_media = false;
     m_status.m_started = false;

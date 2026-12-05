@@ -3,6 +3,7 @@
 #include "core/cancel.hpp"
 #include "core/media_item.hpp"
 #include "core/result.hpp"
+#include "media/byte_pipe.hpp"
 #include "net/proxy.hpp"
 
 #include <cstdint>
@@ -95,6 +96,25 @@ struct stream_t {
     stream_kind_t m_kind = stream_kind_t::combined;
 };
 
+// Прямая трансляция участника внутри процесса: плеер читает pipe(). Новый поток (после
+// восстановления с опорного кадра, смены кодека) — рост generation(), поток загружается заново.
+// Методы потокобезопасны.
+class live_feed_t {
+public:
+    virtual ~live_feed_t() = default;
+    virtual std::shared_ptr<byte_pipe_t> pipe() const = 0;
+    virtual uint64_t generation() const = 0; // 0 — поток ещё не начался
+    // Позиция плеера в текущем потоке (с) -> скорость воспроизведения, удерживающая малую задержку.
+    virtual double on_position(int64_t now_us, double position) = 0;
+    // Начать новый поток с ближайшего опорного кадра (после паузы, при отставании).
+    virtual void resync() = 0;
+    // Только звук: отправитель перестаёт присылать видео.
+    virtual void set_audio_only(bool audio_only) = 0;
+    // Пусто — всё в порядке; иначе — почему потока нет («Подключение…», «Трансляция завершена»).
+    virtual std::string state_text() const = 0;
+    virtual bool failed() const = 0;
+};
+
 // Результат работы источника: всё, что нужно плееру для воспроизведения.
 // Содержит временные персонализированные URL — никогда не передаётся на сервер.
 struct playback_request_t {
@@ -116,6 +136,17 @@ struct playback_request_t {
     // даже к только что полученной ссылке.
     std::string m_access_hint;
     std::vector<chapter_t> m_chapters;
+    // Поток внутри процесса вместо URL (прямая трансляция участника): плеер читает его сам,
+    // m_streams при этом не используются. Формат контейнера — имя демультиплексора FFmpeg.
+    std::shared_ptr<byte_pipe_t> m_pipe;
+    std::string m_pipe_format;
+    // Минимальная задержка: без кэша и упреждающего чтения, без анализа потока.
+    bool m_low_latency = false;
+    // Прямая трансляция: m_pipe берётся из m_feed при каждой загрузке.
+    std::shared_ptr<live_feed_t> m_feed;
+    // Воспроизводить нечего (например, своя трансляция): плеер остановлен, интерфейс
+    // показывает этот текст, участник считается готовым.
+    std::string m_placeholder;
 };
 
 struct playback_preferences_t {

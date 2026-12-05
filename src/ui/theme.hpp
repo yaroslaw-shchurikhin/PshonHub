@@ -121,6 +121,8 @@ inline constexpr float lobby_rooms_h = 200.0f;
 
 // Диалоги
 inline constexpr float dialog_room_w = 560.0f;
+inline constexpr float dialog_live_w = 640.0f;
+inline constexpr float dialog_live_label_w = 190.0f;
 inline constexpr float settings_w = 820.0f;
 inline constexpr float settings_h = 580.0f;
 inline constexpr float settings_nav_w = 190.0f;

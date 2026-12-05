@@ -4,6 +4,7 @@
 
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
+#include <openssl/hmac.h>
 #include <openssl/rand.h>
 
 #include <charconv>
@@ -90,6 +91,17 @@ crypto_t make_openssl_crypto() {
             throw std::runtime_error("SHA-256 failed");
         }
         return to_hex(digest, size);
+    };
+    crypto.m_hmac_sha1_base64 = [](std::string_view key, std::string_view data) {
+        unsigned char digest[EVP_MAX_MD_SIZE];
+        unsigned int size = 0;
+        if (!HMAC(EVP_sha1(), key.data(), static_cast<int>(key.size()), reinterpret_cast<const unsigned char*>(data.data()),
+                  data.size(), digest, &size)) {
+            throw std::runtime_error("HMAC-SHA1 failed");
+        }
+        unsigned char encoded[64] = {};
+        const int length = EVP_EncodeBlock(encoded, digest, static_cast<int>(size));
+        return std::string(reinterpret_cast<const char*>(encoded), static_cast<size_t>(length));
     };
     return crypto;
 }

@@ -1,6 +1,9 @@
 #pragma once
 
 #include "client/asset_service.hpp"
+#if PH_HAVE_LIVE
+#include "client/live_service.hpp"
+#endif
 #include "client/media_service.hpp"
 #include "client/playback_controller.hpp"
 #include "client/room_client.hpp"
@@ -91,6 +94,14 @@ public:
     client::playback_controller_t& playback() { return *m_playback; }
     player::mpv_player_t& player() { return *m_player; }
     client::media_service_t& media() { return *m_media; }
+#if PH_HAVE_LIVE
+    client::live_service_t* live() { return m_live.get(); }
+#endif
+    // Смотреть трансляцию участника у себя, не меняя очередь комнаты (nullopt — вернуться).
+    void watch_stream_here(const std::string& stream_id);
+    void stop_watching_here();
+    // Поставить трансляцию в очередь комнаты и включить её (для всех).
+    void play_stream_for_all(const std::string& stream_id);
     thumbnail_cache_t& thumbnails() { return *m_thumbnails; }
     const paths_t& paths() const { return m_paths; }
 
@@ -191,6 +202,9 @@ private:
     std::unique_ptr<client::media_service_t> m_media;
     std::unique_ptr<client::room_client_t> m_room;
     std::unique_ptr<client::playback_controller_t> m_playback;
+#if PH_HAVE_LIVE
+    std::unique_ptr<client::live_service_t> m_live;
+#endif
     std::unique_ptr<thumbnail_cache_t> m_thumbnails;
     std::unique_ptr<client::asset_service_t> m_assets;
     std::unique_ptr<backdrop_t> m_backdrop;

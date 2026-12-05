@@ -3,7 +3,13 @@
 | Компонент | Версия (проверено) | Лицензия | Где используется | Как поставляется |
 |---|---|---|---|---|
 | libmpv | 0.42 (API 2.6) | GPLv2+ (LGPLv2.1+ при сборке `-Dgpl=false`) | клиент, плеер | динамическая библиотека в пакете |
-| FFmpeg | 9.x | LGPL/GPL (по сборке) | через libmpv | в пакете вместе с libmpv |
+| FFmpeg (libavcodec, libavformat, libavutil, libswscale, libswresample) | 9.x (libavcodec ≥ 60) | LGPL/GPL (по сборке) | через libmpv; напрямую — кодирование и мультиплексирование трансляций | в пакете вместе с libmpv |
+| libdatachannel | 0.25.0 | MPL-2.0 | трансляции: ICE, DTLS-SRTP, RTP, NACK | исходники, подпроект CMake (статически); внутри — libjuice (MPL-2.0), libsrtp (BSD-3-Clause), usrsctp (BSD-3-Clause), plog (MIT) |
+| XCB (xcb, shm, randr, xfixes) | 1.17 | MIT | Linux: захват экрана и окон X11 (опционально) | система (как остальные X11-библиотеки) |
+| PipeWire | 1.6 | MIT | Linux: захват звука, портал ScreenCast (опционально) | система |
+| GLib/GIO | 2.88 | LGPL-2.1+ | Linux: D-Bus портала XDG (опционально) | система |
+| libva, libva-drm | 2.23 | MIT | Linux: проверка аппаратного декодирования для выбора кодека (опционально) | система |
+| CMake | 4.x | BSD-3-Clause | сборка libdatachannel | только при сборке |
 | SDL3 | 3.4 | zlib | клиент | динамическая библиотека |
 | Dear ImGui | 1.93.0 | MIT | клиент | исходники, подпроект Meson |
 | Boost (Asio, Beast, Process v2) | 1.92 (сервер ≥ 1.81, клиент ≥ 1.88) | BSL-1.0 | сеть, процессы | заголовки + `libboost_process` |
@@ -22,6 +28,17 @@
 клиента должны соответствовать GPL (исходный код открыт, лицензия проекта GPL-совместима). Альтернатива —
 собирать libmpv и FFmpeg в LGPL-конфигурации. Сервер от libmpv не зависит. Лицензия самого проекта пока
 не выбрана — это решение владельца репозитория (см. [roadmap](roadmap.md)).
+
+## Прямые трансляции
+
+Трансляции (`-Dlive`, по умолчанию `auto`) включаются, если найдены FFmpeg-библиотеки и CMake;
+libdatachannel скачивается как подпроект (`subprojects/libdatachannel.wrap`, с подмодулями) и собирается
+статически с OpenSSL проекта. Без них клиент собирается без трансляций, сервер от них не зависит
+(STUN-ответчик сервера — свой, `src/net/stun.cpp`). На Linux каждый способ захвата включается, только если
+найдены его библиотеки (сводка Meson «Live capture»): XCB — экран и окна X11, PipeWire — звук,
+PipeWire + GIO — портал (Wayland), libva — проверка аппаратного декодирования. На macOS захват —
+ScreenCaptureKit, VideoToolbox, CoreMedia (системные фреймворки), на Windows — D3D11, DXGI, WASAPI, GDI
+(системные библиотеки).
 
 ## yt-dlp и YouTube
 

@@ -65,6 +65,13 @@ public:
         }
         m_callback = std::move(callback);
         const Window root = DefaultRootWindow(m_display);
+        // Сочетание уже занято другой программой (или вторым экземпляром PshonHub) — BadAccess.
+        // Обработчик Xlib по умолчанию завершает процесс: на время захвата ошибки только считаются.
+        s_grab_errors = 0;
+        const auto previous = XSetErrorHandler([](Display*, XErrorEvent*) {
+            ++s_grab_errors;
+            return 0;
+        });
         for (const auto& b : bindings()) {
             const KeyCode code = XKeysymToKeycode(m_display, b.m_sym);
             for (const unsigned extra : k_lock_variants) {
@@ -72,6 +79,10 @@ public:
             }
         }
         XSync(m_display, False);
+        XSetErrorHandler(previous);
+        if (s_grab_errors > 0) {
+            log::warn("platform", "некоторые глобальные сочетания клавиш заняты другой программой");
+        }
         s_instance = this;
         SDL_SetX11EventHook(&x11_hotkeys_t::hook, nullptr);
         return true;
@@ -126,6 +137,7 @@ private:
     }
 
     static inline x11_hotkeys_t* s_instance = nullptr;
+    static inline int s_grab_errors = 0;
     Display* m_display = nullptr;
     callback_t m_callback;
 };

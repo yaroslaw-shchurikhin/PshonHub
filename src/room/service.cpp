@@ -69,6 +69,24 @@ struct pairing_code_t {
     int64_t m_expires_ms = 0;
 };
 
+struct stream_viewer_t {
+    std::string m_member_id;
+    json_t m_decode = json_t::array(); // [{codec, hw}] — что зритель декодирует
+    bool m_audio_only = false;
+};
+
+struct stream_rec_t {
+    stream_info_t m_info;
+    std::vector<stream_viewer_t> m_viewers;
+};
+
+// Что играла комната до показа трансляции всем: после её окончания комната возвращается сюда.
+struct live_return_t {
+    std::string m_item;
+    double m_position = 0;
+    bool m_playing = false;
+};
+
 struct room_t {
     std::string m_id;
     room_settings_t m_settings;
@@ -89,7 +107,13 @@ struct room_t {
     // mutable: отмечается в рассылках, которые принимают комнату по константной ссылке.
     mutable bool m_state_dirty = false;
     int64_t m_state_saved_ms = 0;
+    std::vector<stream_rec_t> m_streams;
+    std::optional<live_return_t> m_live_return;
 };
+
+bool is_live_item(const media_item_t& item) {
+    return item.m_source == k_live_source;
+}
 
 std::string sanitize_name(std::string_view raw, std::string_view fallback, size_t max_bytes) {
     std::string out;
@@ -330,6 +354,9 @@ struct service_t::impl_t {
                 continue;
             }
             const auto& st = member.m_status;
+            if (st.m_away) {
+                continue; // смотрит трансляцию отдельно от комнаты
+            }
             if (st.m_item_id == item_id && st.m_revision >= min_revision && st.m_state == member_state_t::error) {
                 continue; // не может воспроизвести — не блокирует остальных
             }
@@ -356,6 +383,15 @@ struct service_t::impl_t {
 
     void start_item(room_t& room, const media_item_t* item, bool play) {
         auto& pb = room.m_playback;
+        if (item && is_live_item(*item)) {
+            const media_item_t* current = find_item(room, pb.m_timeline.m_item_id);
+            if (current && !is_live_item(*current)) {
+                room.m_live_return = live_return_t{current->m_id, pb.m_timeline.position_at(m_now_ms),
+                                                   !pb.m_timeline.m_paused || room.m_resume_playing};
+            }
+        } else {
+            room.m_live_return.reset();
+        }
         pb.m_timeline.m_item_id = item ? item->m_id : std::string();
         pb.m_timeline.m_position = 0;
         pb.m_timeline.m_reference_time = m_now_ms;
@@ -556,6 +592,8 @@ struct service_t::impl_t {
             on_companion_revoke(session, room, member, seq);
         } else if (type == msg::k_reload) {
             on_reload(session, room, member, j, seq);
+        } else if (type.starts_with("stream_")) {
+            on_stream_command(session, room, member, type, j, seq);
         } else {
             violation(session);
             send_error(session.m_id, error_code::k_bad_message, std::format("unknown type '{}'", type), seq);
@@ -589,7 +627,7 @@ struct service_t::impl_t {
                              {"max_members", m_config.m_max_members_per_room}};
         // Совместимые расширения протокола 1: клиент включает их, только если сервер их назвал.
         welcome["features"] = {"queue_update", "queue_shuffle", "repeat", "skip_sponsors", "reload", "companion",
-                               "request_id"};
+                               "request_id", "live"};
         if (seq) {
             welcome["seq"] = *seq;
         }
@@ -741,6 +779,8 @@ struct service_t::impl_t {
             j["seq"] = *seq;
         }
         send(session.m_id, j);
+        // Старые клиенты незнакомый тип сообщения пропускают.
+        send(session.m_id, streams_message(room));
     }
 
     void on_join_room(session_t& session, const json_t& j, std::optional<int64_t> seq) {
@@ -857,7 +897,7 @@ struct service_t::impl_t {
 
         auto& pb = room.m_playback;
         const bool current_item = status.m_item_id == pb.m_timeline.m_item_id && !pb.m_timeline.m_item_id.empty();
-        if (current_item && status.m_state == member_state_t::buffering && pb.m_hold == hold_t::none &&
+        if (current_item && !status.m_away && status.m_state == member_state_t::buffering && pb.m_hold == hold_t::none &&
             !pb.m_timeline.m_paused && !pb.m_is_live &&
             room.m_settings.m_buffering_policy == buffering_policy_t::pause_all &&
             status.m_revision >= pb.m_revision) {
@@ -1076,6 +1116,20 @@ struct service_t::impl_t {
                 if (!item) {
                     send_error(session.m_id, error_code::k_bad_message, item.error().m_message, seq);
                     return;
+                }
+                if (is_live_item(*item)) {
+                    // Показ трансляции всей комнате: только существующая трансляция этой комнаты.
+                    const auto stream_id = parse_live_locator(item->m_locator);
+                    const stream_rec_t* stream = stream_id ? find_stream(room, *stream_id) : nullptr;
+                    if (!stream) {
+                        send_error(session.m_id, error_code::k_not_found, "stream not found", seq);
+                        return;
+                    }
+                    item->m_is_live = true;
+                    item->m_duration = 0;
+                    if (item->m_title.empty()) {
+                        item->m_title = stream->m_info.m_name;
+                    }
                 }
                 if (unique) {
                     const auto same = [&](const media_item_t& other) {
@@ -1388,6 +1442,9 @@ struct service_t::impl_t {
             if (target->companion()) {
                 save_companions(room);
             }
+            if (!perms->m_stream && target->m_info.m_role != role_t::owner) {
+                end_member_streams(room, target_id, "permission revoked");
+            }
         } else if (type == msg::k_transfer_owner) {
             if (target->companion()) {
                 send_error(session.m_id, error_code::k_permission_denied, "a browser extension cannot own a room", seq);
@@ -1657,6 +1714,337 @@ struct service_t::impl_t {
         send(session.m_id, make_message(msg::k_left));
     }
 
+
+    // ---- прямые трансляции (расширение live) -----------------------------------
+
+    static stream_rec_t* find_stream(room_t& room, std::string_view id) {
+        const auto it = std::ranges::find_if(room.m_streams, [&](const auto& s) { return s.m_info.m_id == id; });
+        return it == room.m_streams.end() ? nullptr : &*it;
+    }
+
+    json_t streams_message(const room_t& room) const {
+        json_t j = make_message(msg::k_streams);
+        j["streams"] = json_t::array();
+        for (const auto& stream : room.m_streams) {
+            j["streams"].push_back(to_json(stream.m_info));
+        }
+        return j;
+    }
+
+    void broadcast_streams(const room_t& room) {
+        broadcast(room, streams_message(room));
+    }
+
+    void send_to_member(room_t& room, std::string_view member_id, const json_t& message) {
+        if (member_rec_t* member = find_member(room, member_id); member && member->m_session) {
+            send(*member->m_session, message);
+        }
+    }
+
+    // Серверы ICE для соединений участника. Учётные данные TURN временные (TURN REST API):
+    // имя — «срок:участник», пароль — HMAC-SHA1(секрет, имя); сервер TURN проверяет их сам.
+    json_t ice_servers(const room_t& room, const member_rec_t& member) const {
+        json_t list = json_t::array();
+        if (m_config.m_stun_port != 0) {
+            list.push_back(to_json(ice_server_info_t{std::format("stun::{}", m_config.m_stun_port), {}, {}}));
+        }
+        if (!m_config.m_turn_urls.empty() && !m_config.m_turn_secret.empty() && m_crypto.m_hmac_sha1_base64 &&
+            m_config.m_unix_seconds) {
+            const int64_t expires = m_config.m_unix_seconds() + m_config.m_turn_ttl_s;
+            const std::string username = std::format("{}:{}-{}", expires, room.m_id, member.m_info.m_id);
+            const std::string credential = m_crypto.m_hmac_sha1_base64(m_config.m_turn_secret, username);
+            for (const auto& url : m_config.m_turn_urls) {
+                list.push_back(to_json(ice_server_info_t{url, username, credential}));
+            }
+        }
+        return list;
+    }
+
+    void send_session(const room_t& room, const member_rec_t& member, std::string_view stream_id) {
+        if (!member.m_session) {
+            return;
+        }
+        json_t j = make_message(msg::k_stream_session);
+        j["stream"] = stream_id;
+        j["ice"] = ice_servers(room, member);
+        j["ttl"] = m_config.m_turn_ttl_s;
+        send(*member.m_session, j);
+    }
+
+    void on_stream_command(session_t& session, room_t& room, member_rec_t& member, const std::string& type,
+                           const json_t& j, std::optional<int64_t> seq) {
+        field_reader_t r(j);
+        if (type == msg::k_stream_start) {
+            if (!can(member, &permissions_t::m_stream)) {
+                send_error(session.m_id, error_code::k_permission_denied, "no stream permission", seq);
+                return;
+            }
+            stream_info_t info;
+            info.m_name = sanitize_name(r.string("name", limits::k_max_stream_name * 4, false), member.m_info.m_name,
+                                        limits::k_max_stream_name);
+            read_stream_fields(r, info);
+            if (!r.ok()) {
+                send_error(session.m_id, error_code::k_bad_message, r.error(), seq);
+                return;
+            }
+            const auto own = std::ranges::count_if(room.m_streams,
+                                                   [&](const auto& s) { return s.m_info.m_owner == member.m_info.m_id; });
+            if (room.m_streams.size() >= m_config.m_max_streams_per_room ||
+                static_cast<size_t>(own) >= m_config.m_max_streams_per_member) {
+                send_error(session.m_id, error_code::k_limit, "too many streams", seq);
+                return;
+            }
+            info.m_id = "s" + m_crypto.m_random_hex(4);
+            info.m_owner = member.m_info.m_id;
+            info.m_started = m_now_ms;
+            room.m_streams.push_back(stream_rec_t{info, {}});
+            log::info(k_log, "room {}: member {} started stream {}", room.m_id, member.m_info.m_id, info.m_id);
+            json_t started = make_message(msg::k_stream_started);
+            started["stream"] = info.m_id;
+            if (seq) {
+                started["seq"] = *seq;
+            }
+            send(session.m_id, started);
+            m_ack["stream"] = info.m_id;
+            send_session(room, member, info.m_id);
+            broadcast_streams(room);
+            return;
+        }
+
+        const std::string stream_id = r.string("stream", limits::k_max_id);
+        stream_rec_t* stream = r.ok() ? find_stream(room, stream_id) : nullptr;
+        if (!r.ok()) {
+            send_error(session.m_id, error_code::k_bad_message, r.error(), seq);
+            return;
+        }
+        if (!stream) {
+            send_error(session.m_id, error_code::k_not_found, "stream not found", seq);
+            return;
+        }
+        const bool is_owner = stream->m_info.m_owner == member.m_info.m_id;
+
+        if (type == msg::k_stream_update) {
+            if (!is_owner) {
+                send_error(session.m_id, error_code::k_permission_denied, "not your stream", seq);
+                return;
+            }
+            stream_info_t info = stream->m_info;
+            if (const auto name = r.optional_string("name", limits::k_max_stream_name * 4)) {
+                info.m_name = sanitize_name(*name, info.m_name, limits::k_max_stream_name);
+            }
+            read_stream_fields(r, info);
+            if (!r.ok()) {
+                send_error(session.m_id, error_code::k_bad_message, r.error(), seq);
+                return;
+            }
+            if (info != stream->m_info) {
+                stream->m_info = std::move(info);
+                broadcast_streams(room);
+            }
+        } else if (type == msg::k_stream_stop) {
+            // Остановить может автор и владелец комнаты (модерация).
+            if (!is_owner && member.m_info.m_role != role_t::owner) {
+                send_error(session.m_id, error_code::k_permission_denied, "not your stream", seq);
+                return;
+            }
+            end_stream(room, stream_id, is_owner ? "stopped" : "stopped by room owner");
+        } else if (type == msg::k_stream_watch) {
+            if (is_owner) {
+                send_error(session.m_id, error_code::k_bad_message, "cannot watch own stream", seq);
+                return;
+            }
+            stream_viewer_t viewer;
+            viewer.m_member_id = member.m_info.m_id;
+            viewer.m_audio_only = r.boolean("audio_only", false, false);
+            if (const json_t* decode = r.array("decode", limits::k_max_decoders, false)) {
+                for (const auto& entry : *decode) {
+                    field_reader_t dr(entry);
+                    const std::string codec = dr.string("codec", limits::k_max_stream_codec);
+                    const bool hw = dr.boolean("hw", false, false);
+                    if (!dr.ok() || (codec != "h264" && codec != "hevc" && codec != "av1")) {
+                        r.fail("decode: bad codec");
+                        break;
+                    }
+                    viewer.m_decode.push_back(json_t{{"codec", codec}, {"hw", hw}});
+                }
+            }
+            if (!r.ok()) {
+                send_error(session.m_id, error_code::k_bad_message, r.error(), seq);
+                return;
+            }
+            auto existing = std::ranges::find_if(stream->m_viewers,
+                                                 [&](const auto& v) { return v.m_member_id == member.m_info.m_id; });
+            if (existing == stream->m_viewers.end() && stream->m_viewers.size() >= m_config.m_max_viewers_per_stream) {
+                send_error(session.m_id, error_code::k_limit, "too many viewers", seq);
+                return;
+            }
+            if (existing != stream->m_viewers.end()) {
+                *existing = viewer; // повторный запрос — новое соединение (смена сети, перезапуск)
+            } else {
+                stream->m_viewers.push_back(viewer);
+                stream->m_info.m_viewers.push_back(member.m_info.m_id);
+            }
+            send_session(room, member, stream_id);
+            // Автору — свежие учётные данные TURN для нового соединения со зрителем.
+            if (member_rec_t* owner = find_member(room, stream->m_info.m_owner)) {
+                send_session(room, *owner, stream_id);
+            }
+            json_t notice = make_message(msg::k_stream_viewer);
+            notice["stream"] = stream_id;
+            notice["viewer"] = member.m_info.m_id;
+            notice["on"] = true;
+            notice["decode"] = viewer.m_decode;
+            notice["audio_only"] = viewer.m_audio_only;
+            send_to_member(room, stream->m_info.m_owner, notice);
+            broadcast_streams(room);
+        } else if (type == msg::k_stream_unwatch) {
+            if (remove_viewer(room, *stream, member.m_info.m_id)) {
+                broadcast_streams(room);
+            }
+        } else if (type == msg::k_stream_signal) {
+            const json_t* data = r.object("data");
+            std::string to = r.string("to", limits::k_max_id, false);
+            if (!r.ok() || !data) {
+                send_error(session.m_id, error_code::k_bad_message, r.ok() ? "data expected" : r.error(), seq);
+                return;
+            }
+            if (serialize(*data).size() > limits::k_max_signal_bytes) {
+                send_error(session.m_id, error_code::k_limit, "signal too large", seq);
+                return;
+            }
+            // Сигнализация только между автором и его зрителем: другим участникам её не переслать.
+            const bool to_viewer = is_owner && std::ranges::any_of(stream->m_viewers, [&](const auto& v) {
+                                       return v.m_member_id == to;
+                                   });
+            const bool from_viewer = !is_owner && std::ranges::any_of(stream->m_viewers, [&](const auto& v) {
+                                         return v.m_member_id == member.m_info.m_id;
+                                     });
+            if (from_viewer) {
+                to = stream->m_info.m_owner;
+            }
+            if (!to_viewer && !from_viewer) {
+                send_error(session.m_id, error_code::k_permission_denied, "not a participant of this stream", seq);
+                return;
+            }
+            json_t forward = make_message(msg::k_stream_signal);
+            forward["stream"] = stream_id;
+            forward["from"] = member.m_info.m_id;
+            forward["data"] = *data;
+            send_to_member(room, to, forward);
+        } else {
+            violation(session);
+            send_error(session.m_id, error_code::k_bad_message, std::format("unknown type '{}'", type), seq);
+        }
+    }
+
+    static void read_stream_fields(field_reader_t& r, stream_info_t& info) {
+        if (const auto w = r.optional_integer("w", 0, limits::k_max_stream_dim)) {
+            info.m_width = *w;
+        }
+        if (const auto h = r.optional_integer("h", 0, limits::k_max_stream_dim)) {
+            info.m_height = *h;
+        }
+        if (const auto fps = r.optional_number("fps", 0, limits::k_max_stream_fps)) {
+            info.m_fps = *fps;
+        }
+        if (const auto codec = r.optional_string("codec", limits::k_max_stream_codec)) {
+            if (!codec->empty() && *codec != "h264" && *codec != "hevc" && *codec != "av1") {
+                r.fail("codec: unknown");
+            }
+            info.m_codec = *codec;
+        }
+        if (const auto video = r.optional_boolean("video")) {
+            info.m_video = *video;
+        }
+        if (const auto audio = r.optional_boolean("audio")) {
+            info.m_audio = *audio;
+        }
+        if (const auto hdr = r.optional_boolean("hdr")) {
+            info.m_hdr = *hdr;
+        }
+    }
+
+    bool remove_viewer(room_t& room, stream_rec_t& stream, std::string_view member_id) {
+        const auto it = std::ranges::find_if(stream.m_viewers, [&](const auto& v) { return v.m_member_id == member_id; });
+        if (it == stream.m_viewers.end()) {
+            return false;
+        }
+        stream.m_viewers.erase(it);
+        std::erase(stream.m_info.m_viewers, std::string(member_id));
+        json_t notice = make_message(msg::k_stream_viewer);
+        notice["stream"] = stream.m_info.m_id;
+        notice["viewer"] = member_id;
+        notice["on"] = false;
+        send_to_member(room, stream.m_info.m_owner, notice);
+        return true;
+    }
+
+    void remove_viewer_everywhere(room_t& room, std::string_view member_id) {
+        bool changed = false;
+        for (auto& stream : room.m_streams) {
+            changed = remove_viewer(room, stream, member_id) || changed;
+        }
+        if (changed) {
+            broadcast_streams(room);
+        }
+    }
+
+    void end_member_streams(room_t& room, std::string_view member_id, const std::string& reason) {
+        std::vector<std::string> ids;
+        for (const auto& stream : room.m_streams) {
+            if (stream.m_info.m_owner == member_id) {
+                ids.push_back(stream.m_info.m_id);
+            }
+        }
+        for (const auto& id : ids) {
+            end_stream(room, id, reason);
+        }
+    }
+
+    // Конец трансляции: зрителям и автору — stream_ended, элементы очереди с ней удаляются;
+    // если её смотрела вся комната — возврат к тому, что играло до неё.
+    void end_stream(room_t& room, const std::string& stream_id, const std::string& reason) {
+        const auto it = std::ranges::find_if(room.m_streams, [&](const auto& s) { return s.m_info.m_id == stream_id; });
+        if (it == room.m_streams.end()) {
+            return;
+        }
+        json_t ended = make_message(msg::k_stream_ended);
+        ended["stream"] = stream_id;
+        ended["reason"] = str::truncate_utf8(reason, limits::k_max_error_text);
+        for (const auto& viewer : it->m_viewers) {
+            send_to_member(room, viewer.m_member_id, ended);
+        }
+        send_to_member(room, it->m_info.m_owner, ended);
+        log::info(k_log, "room {}: stream {} ended ({})", room.m_id, stream_id, reason);
+        room.m_streams.erase(it);
+
+        const std::string locator = live_locator(stream_id);
+        auto& items = room.m_queue.m_items;
+        const std::string current = room.m_playback.m_timeline.m_item_id;
+        const media_item_t* current_item = find_item(room, current);
+        const bool was_current = current_item && is_live_item(*current_item) && current_item->m_locator == locator;
+        const auto current_index = item_index(room, current);
+        const size_t before = items.size();
+        std::erase_if(items, [&](const media_item_t& item) { return is_live_item(item) && item.m_locator == locator; });
+        if (items.size() != before) {
+            ++room.m_queue.m_revision;
+            broadcast_queue(room);
+        }
+        if (was_current) {
+            const auto back = room.m_live_return;
+            const media_item_t* previous = back ? find_item(room, back->m_item) : nullptr;
+            if (previous) {
+                start_item(room, previous, back->m_playing);
+                room.m_playback.m_timeline.m_position = back->m_position;
+                broadcast_playback(room);
+            } else {
+                const size_t next = current_index ? std::min(*current_index, items.size()) : items.size();
+                start_item(room, next < items.size() ? &items[next] : nullptr, false);
+            }
+        }
+        broadcast_streams(room);
+    }
+
     // ---- жизненный цикл участников --------------------------------------------
 
     void remove_member(room_t& room, const std::string& member_id, std::string_view reason) {
@@ -1667,6 +2055,8 @@ struct service_t::impl_t {
         const bool was_owner = it->m_info.m_role == role_t::owner;
         const bool was_companion = it->companion();
         room.m_members.erase(it);
+        end_member_streams(room, member_id, std::string(reason));
+        remove_viewer_everywhere(room, member_id);
         log::debug(k_log, "room {}: member {} removed ({})", room.m_id, member_id, reason);
         if (was_owner) {
             promote_new_owner(room);
@@ -1814,6 +2204,8 @@ void restore_queue(room_t& room, const persistent_state_t& saved) {
             }
         }
     }
+    // Трансляции не переживают перезапуск сервера: их элементы в очереди уже ни к чему.
+    std::erase_if(room.m_queue.m_items, [](const media_item_t& item) { return is_live_item(item); });
     const auto item = std::ranges::find_if(room.m_queue.m_items,
                                            [&](const media_item_t& i) { return i.m_id == saved.m_current_item; });
     if (saved.m_current_item.empty() || item == room.m_queue.m_items.end()) {

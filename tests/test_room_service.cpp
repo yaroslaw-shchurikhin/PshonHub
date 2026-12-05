@@ -31,7 +31,8 @@ struct harness_t {
     std::map<session_id_t, std::vector<json_t>> m_inbox;
     std::vector<session_id_t> m_closed;
 
-    explicit harness_t(service_config_t config = {}) : m_service(config, fake_crypto()) {}
+    explicit harness_t(service_config_t config = {}, crypto_t crypto = fake_crypto())
+        : m_service(config, std::move(crypto)) {}
 
     void pump() {
         for (auto& out : m_service.take_outbound()) {
@@ -1346,4 +1347,295 @@ TEST_CASE("saved state of version 1 and a damaged queue still restore the settin
     h.join(1, "laundry");
     CHECK((*h.last(1, "joined"))["snapshot"]["playback"]["timeline"]["item"] == "");
     CHECK((*h.last(1, "joined"))["snapshot"]["queue"]["items"].size() == 1);
+}
+
+namespace {
+
+std::string start_stream(harness_t& h, session_id_t id, json_t extra = json_t::object()) {
+    json_t m = {{"type", "stream_start"}, {"name", "Экран"}, {"w", 1920}, {"h", 1080}, {"fps", 60}, {"codec", "hevc"}};
+    m.update(extra);
+    h.send(id, m);
+    const json_t* started = h.last(id, "stream_started");
+    REQUIRE(started);
+    return (*started)["stream"].get<std::string>();
+}
+
+json_t streams(const harness_t& h, session_id_t id) {
+    const json_t* m = h.last(id, "streams");
+    REQUIRE(m);
+    return (*m)["streams"];
+}
+
+} // namespace
+
+TEST_CASE("live: stream lifecycle, sessions and signaling between owner and viewer only") {
+    service_config_t config;
+    config.m_stun_port = 8787;
+    harness_t h(config);
+    h.connect(1, "Аня");
+    h.connect(2, "Боря");
+    h.connect(3, "Вера");
+    const auto room = h.create_room(1);
+    h.join(2, room);
+    h.join(3, room);
+    CHECK(streams(h, 2).empty());
+
+    const std::string id = start_stream(h, 1);
+    const json_t* session = h.last(1, "stream_session");
+    REQUIRE(session);
+    CHECK((*session)["stream"] == id);
+    REQUIRE((*session)["ice"].size() == 1);
+    CHECK((*session)["ice"][0]["urls"] == "stun::8787");
+    auto list = streams(h, 3);
+    REQUIRE(list.size() == 1);
+    CHECK(list[0]["owner"] == "m1");
+    CHECK(list[0]["codec"] == "hevc");
+    CHECK(list[0]["w"] == 1920);
+
+    h.send(2, {{"type", "stream_watch"},
+               {"stream", id},
+               {"decode", json_t::array({{{"codec", "av1"}, {"hw", true}}, {{"codec", "h264"}, {"hw", true}}})}});
+    REQUIRE(h.last(2, "stream_session"));
+    const json_t* viewer = h.last(1, "stream_viewer");
+    REQUIRE(viewer);
+    CHECK((*viewer)["viewer"] == "m2");
+    CHECK((*viewer)["on"] == true);
+    CHECK((*viewer)["decode"].size() == 2);
+    CHECK(streams(h, 3)[0]["viewers"] == json_t::array({"m2"}));
+
+    // Предложение от автора зрителю и ответ обратно; адресат ответа — всегда автор.
+    h.send(1, {{"type", "stream_signal"}, {"stream", id}, {"to", "m2"}, {"data", {{"sdp", "offer"}}}});
+    const json_t* offer = h.last(2, "stream_signal");
+    REQUIRE(offer);
+    CHECK((*offer)["from"] == "m1");
+    CHECK((*offer)["data"]["sdp"] == "offer");
+    h.send(2, {{"type", "stream_signal"}, {"stream", id}, {"to", "m3"}, {"data", {{"sdp", "answer"}}}});
+    REQUIRE(h.last(1, "stream_signal"));
+    CHECK((*h.last(1, "stream_signal"))["data"]["sdp"] == "answer");
+    CHECK(h.count(3, "stream_signal") == 0);
+
+    // Посторонний участник не может ни слать, ни получать сигнализацию.
+    h.send(3, {{"type", "stream_signal"}, {"stream", id}, {"to", "m1"}, {"data", {{"x", 1}}}});
+    CHECK((*h.last(3, "error"))["code"] == "permission_denied");
+    h.send(1, {{"type", "stream_signal"}, {"stream", id}, {"to", "m3"}, {"data", {{"x", 1}}}});
+    CHECK((*h.last(1, "error"))["code"] == "permission_denied");
+    CHECK(h.count(3, "stream_signal") == 0);
+
+    h.send(1, {{"type", "stream_signal"}, {"stream", id}, {"to", "m2"}, {"data", {{"big", std::string(20'000, 'x')}}}});
+    CHECK((*h.last(1, "error"))["code"] == "limit");
+
+    h.send(2, {{"type", "stream_unwatch"}, {"stream", id}});
+    CHECK(streams(h, 1)[0]["viewers"].empty());
+    h.send(2, {{"type", "stream_signal"}, {"stream", id}, {"data", {{"x", 1}}}});
+    CHECK((*h.last(2, "error"))["code"] == "permission_denied");
+
+    h.send(2, {{"type", "stream_watch"}, {"stream", id}, {"audio_only", true}});
+    CHECK((*h.last(1, "stream_viewer"))["audio_only"] == true);
+
+    h.send(1, {{"type", "stream_update"}, {"stream", id}, {"codec", "av1"}, {"hdr", true}});
+    CHECK(streams(h, 3)[0]["codec"] == "av1");
+    CHECK(streams(h, 3)[0]["hdr"] == true);
+    h.send(2, {{"type", "stream_update"}, {"stream", id}, {"codec", "h264"}});
+    CHECK((*h.last(2, "error"))["code"] == "permission_denied");
+
+    h.send(3, {{"type", "stream_stop"}, {"stream", id}});
+    CHECK((*h.last(3, "error"))["code"] == "permission_denied");
+    h.send(1, {{"type", "stream_stop"}, {"stream", id}});
+    REQUIRE(h.last(2, "stream_ended"));
+    REQUIRE(h.last(1, "stream_ended"));
+    CHECK(h.count(3, "stream_ended") == 0);
+    CHECK(streams(h, 3).empty());
+}
+
+TEST_CASE("live: validation and limits") {
+    service_config_t config;
+    config.m_max_streams_per_member = 1;
+    config.m_max_viewers_per_stream = 1;
+    harness_t h(config);
+    h.connect(1);
+    h.connect(2);
+    h.connect(3);
+    const auto room = h.create_room(1);
+    h.join(2, room);
+    h.join(3, room);
+
+    h.send(1, {{"type", "stream_start"}, {"codec", "vp8"}});
+    CHECK((*h.last(1, "error"))["code"] == "bad_message");
+    h.send(1, {{"type", "stream_start"}, {"w", 100'000}});
+    CHECK((*h.last(1, "error"))["code"] == "bad_message");
+
+    const std::string id = start_stream(h, 1);
+    h.send(1, {{"type", "stream_start"}});
+    CHECK((*h.last(1, "error"))["code"] == "limit");
+    CHECK(streams(h, 1).size() == 1);
+
+    h.send(1, {{"type", "stream_watch"}, {"stream", id}});
+    CHECK((*h.last(1, "error"))["code"] == "bad_message");
+    h.send(2, {{"type", "stream_watch"}, {"stream", "nope"}});
+    CHECK((*h.last(2, "error"))["code"] == "not_found");
+    h.send(2, {{"type", "stream_watch"}, {"stream", id}, {"decode", json_t::array({{{"codec", "mpeg2"}}})}});
+    CHECK((*h.last(2, "error"))["code"] == "bad_message");
+
+    h.send(2, {{"type", "stream_watch"}, {"stream", id}});
+    h.send(3, {{"type", "stream_watch"}, {"stream", id}});
+    CHECK((*h.last(3, "error"))["code"] == "limit");
+    // Повторный запрос того же зрителя (новое соединение) не упирается в лимит.
+    h.send(2, {{"type", "stream_watch"}, {"stream", id}});
+    CHECK(h.count(2, "error") == 2);
+    CHECK(h.count(2, "stream_session") == 2);
+    CHECK(h.count(1, "stream_session") == 3); // при старте и на каждый запрос зрителя
+    CHECK(streams(h, 1)[0]["viewers"].size() == 1);
+}
+
+TEST_CASE("live: stream permission, room owner moderation, leave and kick end streams") {
+    harness_t h;
+    h.connect(1);
+    h.connect(2);
+    h.connect(3);
+    const auto room = h.create_room(1);
+    h.join(2, room);
+    h.join(3, room);
+
+    const std::string a = start_stream(h, 2);
+    h.send(3, {{"type", "stream_watch"}, {"stream", a}});
+    h.send(1, {{"type", "set_permissions"},
+               {"member", "m2"},
+               {"perms", {{"control", true}, {"queue", true}, {"stream", false}}}});
+    REQUIRE(h.last(3, "stream_ended"));
+    CHECK(streams(h, 1).empty());
+    h.send(2, {{"type", "stream_start"}});
+    CHECK((*h.last(2, "error"))["code"] == "permission_denied");
+
+    const std::string b = start_stream(h, 3);
+    h.send(2, {{"type", "stream_watch"}, {"stream", b}});
+    h.send(1, {{"type", "stream_stop"}, {"stream", b}});
+    CHECK((*h.last(2, "stream_ended"))["stream"] == b);
+    CHECK((*h.last(3, "stream_ended"))["stream"] == b);
+
+    const std::string c = start_stream(h, 3);
+    h.send(2, {{"type", "stream_watch"}, {"stream", c}});
+    h.send(2, {{"type", "leave_room"}});
+    CHECK(streams(h, 1)[0]["viewers"].empty());
+    h.send(1, {{"type", "kick"}, {"member", "m3"}});
+    CHECK(streams(h, 1).empty());
+}
+
+TEST_CASE("live: queue item points to a stream and ending the stream returns to the previous item") {
+    harness_t h;
+    h.connect(1);
+    h.connect(2);
+    const auto room = h.create_room(1);
+    h.join(2, room);
+    h.send(1, {{"type", "queue_add"}, {"items", json_t::array({harness_t::item("a"), harness_t::item("b")})}});
+    auto pb = h.playback(1);
+    h.report(1, "ready", pb);
+    h.report(2, "ready", pb);
+    h.advance_ms(10'000);
+    REQUIRE_FALSE(h.playback(1).m_timeline.m_paused);
+
+    const std::string id = start_stream(h, 2, {{"name", "Игра"}});
+    h.send(1, {{"type", "queue_add"},
+               {"items", json_t::array({{{"source", "live"}, {"locator", "stream:missing"}}})}});
+    CHECK((*h.last(1, "error"))["code"] == "not_found");
+    h.send(1, {{"type", "queue_add"}, {"items", json_t::array({{{"source", "live"}, {"locator", "stream:" + id}}})}});
+    const auto queue = h.queue(1);
+    REQUIRE(queue.m_items.size() == 3);
+    const auto& live = queue.m_items[2];
+    CHECK(live.m_is_live);
+    CHECK(live.m_title == "Игра");
+    CHECK(live.m_duration == 0);
+
+    const double before = h.playback(1).m_timeline.position_at(h.now_ms());
+    h.send(1, {{"type", "queue_play"}, {"item", live.m_id}});
+    CHECK(h.playback(1).m_timeline.m_item_id == live.m_id);
+    h.advance_ms(3000);
+
+    h.send(2, {{"type", "stream_stop"}, {"stream", id}});
+    CHECK(h.queue(1).m_items.size() == 2);
+    pb = h.playback(1);
+    CHECK(pb.m_timeline.m_item_id == "i1");
+    CHECK(pb.m_timeline.m_position == doctest::Approx(before).epsilon(0.05));
+}
+
+TEST_CASE("live: stream items of a persistent room do not survive a server restart") {
+    service_config_t config;
+    config.m_persistent_rooms = {{"laundry", "Прачечная", {}}};
+    persistent_state_t saved;
+    saved.m_settings.m_name = "Прачечная";
+    saved.m_configured_name = "Прачечная";
+    saved.m_queue.m_revision = 4;
+    saved.m_queue.m_items = {
+        media_item_t{.m_id = "i1", .m_source = "direct", .m_locator = "https://example.org/a.mp4", .m_duration = 60},
+        media_item_t{.m_id = "i2", .m_source = "live", .m_locator = "stream:s1", .m_title = "Игра", .m_is_live = true},
+    };
+    saved.m_current_item = "i2";
+    saved.m_position = 0;
+    // Как на диске: JSON и обратно.
+    const auto reparsed = parse_persistent_state(json_t::parse(to_json(saved).dump()));
+    REQUIRE(reparsed);
+    config.m_persistent_rooms[0].m_saved_state = *reparsed;
+
+    harness_t h(config);
+    h.connect(1);
+    h.join(1, "laundry");
+    const json_t snapshot = (*h.last(1, "joined"))["snapshot"];
+    const auto queue = parse_queue(snapshot["queue"]);
+    REQUIRE(queue);
+    REQUIRE(queue->m_items.size() == 1);
+    CHECK(queue->m_items[0].m_id == "i1");
+    const auto pb = parse_playback(snapshot["playback"]);
+    REQUIRE(pb);
+    // Текущей была трансляция — после перезапуска ничего не выбрано, а не элемент, которого нет.
+    CHECK(pb->m_timeline.m_item_id.empty());
+    const json_t* streams = h.last(1, "streams");
+    CHECK((streams == nullptr || (*streams)["streams"].empty()));
+    // Номера новых элементов не повторяют удалённый.
+    h.send(1, {{"type", "queue_add"}, {"items", json_t::array({harness_t::item("d")})}});
+    CHECK(h.queue(1).m_items.back().m_id == "i3");
+}
+
+TEST_CASE("live: away members do not hold a synchronized start") {
+    harness_t h;
+    h.connect(1);
+    h.connect(2);
+    const auto room = h.create_room(1);
+    h.join(2, room);
+    h.send(2, {{"type", "status"},
+               {"status", {{"state", "idle"}, {"item", ""}, {"pos", 0}, {"rev", 0}, {"away", true}}}});
+    h.send(1, {{"type", "queue_add"}, {"items", json_t::array({harness_t::item("a")})}});
+    auto pb = h.playback(1);
+    CHECK(pb.m_hold == hold_t::loading);
+    h.report(1, "ready", pb);
+    CHECK(h.playback(1).m_hold == hold_t::none);
+}
+
+TEST_CASE("live: TURN credentials are temporary and bound to the member") {
+    service_config_t config;
+    config.m_turn_urls = {"turn:turn.example.org:3478?transport=udp"};
+    config.m_turn_secret = "secret";
+    config.m_turn_ttl_s = 600;
+    config.m_unix_seconds = [] { return int64_t{1'700'000'000}; };
+    crypto_t crypto = fake_crypto();
+    crypto.m_hmac_sha1_base64 = [](std::string_view key, std::string_view data) {
+        return std::format("hmac({},{})", key, data);
+    };
+    harness_t h(config, crypto);
+    h.connect(1);
+    const auto room = h.create_room(1);
+    start_stream(h, 1);
+    const json_t* session = h.last(1, "stream_session");
+    REQUIRE(session);
+    REQUIRE((*session)["ice"].size() == 1);
+    const auto& turn = (*session)["ice"][0];
+    CHECK(turn["urls"] == "turn:turn.example.org:3478?transport=udp");
+    CHECK(turn["username"] == "1700000600:" + room + "-m1");
+    CHECK(turn["credential"] == "hmac(secret,1700000600:" + room + "-m1)");
+    CHECK((*session)["ttl"] == 600);
+}
+
+TEST_CASE("live: welcome lists the live extension") {
+    harness_t h;
+    h.connect(1);
+    const auto features = (*h.last(1, "welcome"))["features"].get<std::vector<std::string>>();
+    CHECK(std::ranges::find(features, "live") != features.end());
 }

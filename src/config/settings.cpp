@@ -94,6 +94,18 @@ std::string serialize(const settings_t& s) {
         {"ytdlp_path", s.m_ytdlp_path},
         {"js_runtime_path", s.m_js_runtime_path},
         {"ytdlp_remote_components", s.m_ytdlp_remote_components},
+        {"live_fps", s.m_live_fps},
+        {"live_height", s.m_live_height},
+        {"live_bitrate_kbps", s.m_live_bitrate_kbps},
+        {"live_codec", s.m_live_codec},
+        {"live_encoder", s.m_live_encoder},
+        {"live_hardware", s.m_live_hardware},
+        {"live_mode", s.m_live_mode},
+        {"live_hdr", s.m_live_hdr},
+        {"live_audio", s.m_live_audio},
+        {"live_audio_kbps", s.m_live_audio_kbps},
+        {"live_cursor", s.m_live_cursor},
+        {"live_relay_only", s.m_live_relay_only},
         {"update_check_automatically", s.m_update_check_automatically},
         {"update_download_automatically", s.m_update_download_automatically},
     };
@@ -157,6 +169,22 @@ settings_t deserialize(std::string_view text) {
     s.m_sync_seek_threshold = std::clamp(s.m_sync_seek_threshold, 0.3, 30.0);
     s.m_sync_max_rate_adjust = std::clamp(s.m_sync_max_rate_adjust, 0.0, 0.25);
     read(j, "show_diagnostics", s.m_show_diagnostics);
+    read(j, "live_fps", s.m_live_fps);
+    read(j, "live_height", s.m_live_height);
+    read(j, "live_bitrate_kbps", s.m_live_bitrate_kbps);
+    read(j, "live_codec", s.m_live_codec);
+    read(j, "live_encoder", s.m_live_encoder);
+    read(j, "live_hardware", s.m_live_hardware);
+    read(j, "live_mode", s.m_live_mode);
+    read(j, "live_hdr", s.m_live_hdr);
+    read(j, "live_audio", s.m_live_audio);
+    read(j, "live_audio_kbps", s.m_live_audio_kbps);
+    read(j, "live_cursor", s.m_live_cursor);
+    read(j, "live_relay_only", s.m_live_relay_only);
+    s.m_live_fps = std::clamp(s.m_live_fps, 1.0, 240.0);
+    s.m_live_height = std::clamp(s.m_live_height, 0, 4320);
+    s.m_live_bitrate_kbps = std::clamp(s.m_live_bitrate_kbps, 0, 500'000);
+    s.m_live_audio_kbps = std::clamp(s.m_live_audio_kbps, 32, 510);
     if (const auto it = j.find("main_window"); it != j.end()) {
         geometry_from_json(*it, s.m_main_window);
     }

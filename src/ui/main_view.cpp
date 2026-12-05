@@ -391,6 +391,7 @@ void draw_top_bar(app_t& app, main_ui_state_t& state, window_requests_t& request
             }
             ImGui::SameLine(0, scaled(tok::space_md));
             draw_members_chip(app, state, id_mid_y);
+            draw_live_indicator(app, state);
         } else {
             ImGui::SameLine();
             ImGui::AlignTextToFramePadding();
@@ -474,9 +475,13 @@ void draw_placeholder(app_t& app, main_ui_state_t& state, ImVec2 min, ImVec2 max
     const ImVec2 center((min.x + max.x) * 0.5f, (min.y + max.y) * 0.5f);
     auto& pb = app.playback();
     std::string text;
+    const bool has_item = app.room().current_item() || pb.override_item();
+    const std::string live_text = live_placeholder_text(app);
     if (state.m_in_pip) {
         text = "Видео воспроизводится в окне «картинка в картинке»";
-    } else if (!app.room().current_item()) {
+    } else if (!live_text.empty() && pb.phase() != client::local_phase_t::error) {
+        text = live_text;
+    } else if (!has_item) {
         text = "Очередь пуста — добавьте видео по ссылке или найдите его";
     } else if (pb.phase() == client::local_phase_t::error) {
         text = pb.error();
@@ -485,7 +490,7 @@ void draw_placeholder(app_t& app, main_ui_state_t& state, ImVec2 min, ImVec2 max
     } else {
         text = "Загрузка…";
     }
-    const bool loading = !state.m_in_pip && app.room().current_item() &&
+    const bool loading = !state.m_in_pip && has_item &&
                          (pb.phase() == client::local_phase_t::resolving || pb.phase() == client::local_phase_t::loading);
     if (loading) {
         const float r = scaled(tok::spinner_large);
@@ -515,7 +520,8 @@ void draw_controls(app_t& app, main_ui_state_t& state, window_requests_t& reques
     const auto& st = app.player().status();
     const palette_t& p = palette();
     const bool control = room.can_control();
-    const bool has_item = room.current_item() != nullptr;
+    const bool away = pb.override_item().has_value(); // смотрим трансляцию у себя, не комнату
+    const bool has_item = room.current_item() != nullptr && !away;
     const int64_t now_us = time::steady_us();
     const double position = pb.display_position(now_us);
     const double duration = pb.duration();
@@ -580,10 +586,16 @@ void draw_controls(app_t& app, main_ui_state_t& state, window_requests_t& reques
     if (live) {
         status_dot(color(p.m_danger), tok::dot_md);
         ImGui::SameLine();
-        ImGui::TextUnformatted("ПРЯМОЙ ЭФИР");
+        ImGui::TextUnformatted(away ? "ТРАНСЛЯЦИЯ У ВАС" : "ПРЯМОЙ ЭФИР");
         ImGui::SameLine();
         if (ImGui::SmallButton("К эфиру")) {
             pb.return_to_live();
+        }
+        if (away) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Вернуться к комнате")) {
+                app.stop_watching_here();
+            }
         }
     } else {
         ImGui::TextUnformatted(std::format("{} / {}", str::format_duration(position),
@@ -598,7 +610,7 @@ void draw_controls(app_t& app, main_ui_state_t& state, window_requests_t& reques
     ImGui::SameLine(std::max(after_time, ImGui::GetWindowWidth() - right_w - ImGui::GetStyle().WindowPadding.x));
 
     // Настройки потока: скорость, качество, аудио, субтитры.
-    if (icon_button("##stream_menu", icon_t::chevron_down, opts("Качество, скорость, субтитры", !has_item))) {
+    if (icon_button("##stream_menu", icon_t::chevron_down, opts("Качество, скорость, субтитры", !has_item && !away))) {
         ImGui::OpenPopup("##stream_popup");
     }
     if (ImGui::BeginPopup("##stream_popup")) {
@@ -644,6 +656,13 @@ void draw_controls(app_t& app, main_ui_state_t& state, window_requests_t& reques
                 }
             }
         }
+        if (request && request->m_feed) {
+            bool audio_only = pb.audio_only();
+            if (ImGui::Checkbox("Только звук", &audio_only)) {
+                pb.set_audio_only(audio_only, time::steady_us());
+            }
+            ImGui::SetItemTooltip("Видео не декодируется, автор трансляции перестаёт его вам присылать");
+        }
         if (!request) {
             text_dim("Поток ещё не загружен");
         }
@@ -682,12 +701,17 @@ void draw_diagnostics(app_t& app, ImVec2 min) {
         "RTT {:.0f} мс (джиттер {:.0f}) · смещение часов {:+.0f} мс{}\n"
         "ожидается {:.2f} · локально {:.2f} · Δ {:+.0f} мс\n"
         "скорость {:.3f}{} · перемоток {} · упреждение {:.0f} мс\n"
-        "кэш {:.1f} с · декодер {} · {}×{} {:.0f} к/с · пропущено {}\n"
-        "состояние: {}{}",
+        "кэш {:.1f} с · декодер {} · {}×{}{} · пропущено {}\n"
+        "состояние: {}{}{}",
         d.m_rtt_ms, d.m_jitter_ms, d.m_clock_offset_ms, d.m_clock_synced ? "" : " (нет синхронизации)", d.m_expected,
         d.m_local, d.m_drift * 1000.0, d.m_rate, d.m_correcting ? " (коррекция)" : "", d.m_correction_seeks,
         d.m_seek_compensation * 1000.0, d.m_cache_seconds, st.m_hwdec.empty() ? "—" : st.m_hwdec, st.m_width,
-        st.m_height, st.m_fps, st.m_dropped_frames, to_string(d.m_reported), d.m_live ? " · эфир" : "");
+        // У прямой трансляции в контейнере нет частоты кадров: фактическая — в строке трансляции.
+        st.m_height, st.m_fps > 0 ? std::format(" {:.0f} к/с", st.m_fps) : std::string(), st.m_dropped_frames, to_string(d.m_reported), d.m_live ? " · эфир" : "",
+        [&] {
+            const std::string live = live_diagnostics_text(app);
+            return live.empty() ? live : "\n" + live;
+        }());
     const ImVec2 ts = ImGui::CalcTextSize(text.c_str());
     const ImVec2 a(min.x + scaled(tok::space_lg), min.y + scaled(tok::space_lg));
     dl->AddRectFilled(a, ImVec2(a.x + ts.x + scaled(tok::space_3xl), a.y + ts.y + scaled(tok::space_xl)), color(palette().m_overlay), scaled(tok::space_md));
@@ -717,7 +741,7 @@ void draw_video_area(app_t& app, main_ui_state_t& state, const video_frame_t& fr
     } else {
         draw_placeholder(app, state, min, max);
     }
-    if (app.settings().m_show_diagnostics && app.room().current_item()) {
+    if (app.settings().m_show_diagnostics && (app.room().current_item() || app.playback().override_item())) {
         draw_diagnostics(app, min);
     }
 
@@ -1232,7 +1256,10 @@ void draw_members_tab(app_t& app, main_ui_state_t& state) {
         ImGui::TextUnformatted(member.m_id == room.member_id() ? (member.m_name + " (вы)").c_str() : member.m_name.c_str());
         ImGui::PopFont();
         ImGui::SameLine();
-        std::string meta = member.m_companion ? "расширение браузера" : member.m_connected ? state_label(ms) : "нет связи";
+        std::string meta = member.m_companion ? "расширение браузера"
+                           : !member.m_connected      ? "нет связи"
+                           : status && status->m_away ? "смотрит трансляцию"
+                                                      : state_label(ms);
         if (status && member.m_connected && status->m_rtt_ms > 0) {
             meta += std::format(" · {} мс", status->m_rtt_ms);
         }
@@ -1279,6 +1306,9 @@ void draw_members_tab(app_t& app, main_ui_state_t& state) {
                 permissions_t perms = member.m_perms;
                 if (ImGui::Checkbox("Управление воспроизведением", &perms.m_control) ||
                     ImGui::Checkbox("Изменение очереди", &perms.m_queue)) {
+                    room.set_permissions(member.m_id, perms);
+                }
+                if (!member.m_companion && room.server_supports("live") && ImGui::Checkbox("Трансляции", &perms.m_stream)) {
                     room.set_permissions(member.m_id, perms);
                 }
                 ImGui::Separator();
@@ -1528,6 +1558,9 @@ void draw_sidebar(app_t& app, main_ui_state_t& state, ImVec2 size) {
     tab_button("##tab_search", icon_t::search, sidebar_tab_t::search, "Поиск");
     tab_button("##tab_history", icon_t::history, sidebar_tab_t::history, "Уже смотрели");
     tab_button("##tab_members", icon_t::users, sidebar_tab_t::members, "Участники");
+    if (app.room().server_supports("live")) {
+        tab_button("##tab_streams", icon_t::live, sidebar_tab_t::streams, "Трансляции");
+    }
     ImGui::AlignTextToFramePadding();
     ImGui::SetCursorPosY(ImGui::GetCursorPosY() + scaled(tok::space_xs));
     ImGui::PushFont(fonts().m_semibold, 0);
@@ -1538,6 +1571,11 @@ void draw_sidebar(app_t& app, main_ui_state_t& state, ImVec2 size) {
     case sidebar_tab_t::members:
         ImGui::TextUnformatted(std::format("Участники · {}", app.room().room().m_members.size()).c_str());
         break;
+    case sidebar_tab_t::streams:
+        ImGui::TextUnformatted(app.room().streams().empty()
+                                   ? "Трансляции"
+                                   : std::format("Трансляции · {}", app.room().streams().size()).c_str());
+        break;
     }
     ImGui::PopFont();
     ImGui::Separator();
@@ -1546,6 +1584,7 @@ void draw_sidebar(app_t& app, main_ui_state_t& state, ImVec2 size) {
     case sidebar_tab_t::search: draw_search_tab(app, state); break;
     case sidebar_tab_t::history: draw_history_tab(app); break;
     case sidebar_tab_t::members: draw_members_tab(app, state); break;
+    case sidebar_tab_t::streams: draw_streams_tab(app, state); break;
     }
     ImGui::EndChild();
 }
@@ -1649,9 +1688,9 @@ void handle_shortcuts(app_t& app, main_ui_state_t& state, window_requests_t& req
 
 bool main_needs_animation(app_t& app, const main_ui_state_t& state) {
     const auto phase = app.playback().phase();
-    const bool loading = app.room().current_item() &&
+    const bool loading = (app.room().current_item() || app.playback().override_item()) &&
                          (phase == client::local_phase_t::resolving || phase == client::local_phase_t::loading);
-    return loading || app.adding() || app.search().m_busy || app.deps().m_installing || app.deps().m_checking ||
+    return loading || live_needs_animation(app) || app.adding() || app.search().m_busy || app.deps().m_installing || app.deps().m_checking ||
            app.background_upload().m_busy || app.backdrop().animating(ImGui::GetTime()) ||
            (state.m_fullscreen && time::steady_ms() < state.m_controls_until_ms + 50) || state.m_click_pause_at_ms != 0 ||
            app.room().state() == client::connection_state_t::reconnecting;
@@ -1730,6 +1769,7 @@ void draw_main_window(app_t& app, main_ui_state_t& state, const video_frame_t& f
     }
     handle_shortcuts(app, state, requests);
     draw_room_settings(app, state, requests);
+    draw_live_dialog(app, state);
     draw_settings(app, state, requests);
     draw_toasts(app);
     ImGui::End();

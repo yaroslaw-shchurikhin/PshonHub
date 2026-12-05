@@ -203,3 +203,63 @@ TEST_CASE("member client version and status error: round trip and older peers") 
     status.m_error.clear();
     CHECK_FALSE(to_json(status).contains("error"));
 }
+
+TEST_CASE("live: stream info and ICE servers round trip and validation") {
+    stream_info_t info;
+    info.m_id = "s0001";
+    info.m_owner = "m1";
+    info.m_name = "Экран";
+    info.m_width = 3440;
+    info.m_height = 1440;
+    info.m_fps = 120;
+    info.m_codec = "av1";
+    info.m_hdr = true;
+    info.m_viewers = {"m2", "m3"};
+    info.m_started = 123;
+    const auto back = parse_stream_info(to_json(info));
+    REQUIRE(back);
+    CHECK(*back == info);
+
+    json_t bad = to_json(info);
+    bad["w"] = limits::k_max_stream_dim + 1;
+    CHECK_FALSE(parse_stream_info(bad));
+    bad = to_json(info);
+    bad["codec"] = "verylongcodec";
+    CHECK_FALSE(parse_stream_info(bad));
+    // Незнакомый кодек нового клиента читается: старый клиент просто не сможет его смотреть.
+    bad["codec"] = "vvc";
+    CHECK(parse_stream_info(bad));
+
+    const ice_server_info_t turn{"turn:t.example:3478?transport=udp", "1:r-m1", "abc="};
+    const auto turn_back = parse_ice_server(to_json(turn));
+    REQUIRE(turn_back);
+    CHECK(turn_back->m_urls == turn.m_urls);
+    CHECK(turn_back->m_credential == "abc=");
+    CHECK(parse_ice_server(json_t{{"urls", "stun::8787"}}));
+    CHECK_FALSE(parse_ice_server(json_t{{"urls", "http://evil"}}));
+}
+
+TEST_CASE("live: locator, stream permission and away status are optional for older peers") {
+    CHECK(live_locator("s00ab") == "stream:s00ab");
+    CHECK(parse_live_locator("stream:s00ab") == "s00ab");
+    CHECK_FALSE(parse_live_locator("stream:"));
+    CHECK_FALSE(parse_live_locator("stream:../x"));
+    CHECK_FALSE(parse_live_locator("https://example.org"));
+
+    const auto old_perms = parse_permissions(json_t{{"control", true}, {"queue", false}});
+    REQUIRE(old_perms);
+    CHECK(old_perms->m_stream);
+    permissions_t perms;
+    perms.m_stream = false;
+    CHECK(to_json(perms)["stream"] == false);
+    CHECK_FALSE(parse_permissions(to_json(perms))->m_stream);
+
+    member_status_t status;
+    status.m_away = true;
+    const auto status_back = parse_member_status(to_json(status));
+    REQUIRE(status_back);
+    CHECK(status_back->m_away);
+    json_t old_status = to_json(status);
+    old_status.erase("away");
+    CHECK_FALSE(parse_member_status(old_status)->m_away);
+}

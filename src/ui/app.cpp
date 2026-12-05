@@ -6,6 +6,7 @@
 #include "core/strings.hpp"
 #include "core/time.hpp"
 #include "platform/update_layout.hpp"
+#include "sources/live/live_source.hpp"
 #include "sources/local/local_source.hpp"
 #include "update/http_client.hpp"
 
@@ -102,6 +103,9 @@ app_t::~app_t() {
     save_settings();
     m_room->disconnect();
     m_playback.reset();
+#if PH_HAVE_LIVE
+    m_live.reset();
+#endif
     m_room.reset();
     m_pool.shutdown(); // задачи пула ссылаются на сервисы ниже
     if (m_bridge) {
@@ -147,7 +151,26 @@ void app_t::build_services() {
     cb.m_on_room_list = [this](std::vector<protocol::room_summary_t> rooms) { m_public_rooms = std::move(rooms); };
     cb.m_on_membership = [this](const std::string& server, const std::string& room, const std::string& member,
                                 const std::string& token) { remember_room(server, room, member, token); };
+    cb.m_on_stream = [this](const std::string& type, const protocol::json_t& message) {
+#if PH_HAVE_LIVE
+        if (m_live) {
+            m_live->on_stream_message(type, message);
+        }
+#else
+        (void)this;
+        (void)type;
+        (void)message;
+#endif
+    };
     m_room = std::make_unique<client::room_client_t>(std::move(cb));
+#if PH_HAVE_LIVE
+    m_live = std::make_unique<client::live_service_t>(*m_room, m_pool, m_queue, [this](const std::string& text, bool error) {
+        notify(text, error ? toast_level_t::error : toast_level_t::info);
+    });
+    m_registry.add(std::make_unique<sources::live_source_t>(m_live->hub()));
+#else
+    m_registry.add(std::make_unique<sources::live_source_t>(nullptr));
+#endif
 
     client::controller_hooks_t hooks;
     hooks.m_preferences = [this] { return preferences(); };
@@ -183,6 +206,18 @@ void app_t::save_settings() {
 
 void app_t::tick(int64_t now_us) {
     m_room->tick(now_us);
+#if PH_HAVE_LIVE
+    m_live->tick(now_us);
+    // Смотрим трансляцию у себя, а её больше нет — возвращаемся к комнате.
+    if (const auto& over = m_playback->override_item(); over && m_room->in_room() &&
+        m_room->state() == client::connection_state_t::connected) {
+        const auto id = protocol::parse_live_locator(over->m_locator);
+        if (!id || !m_room->stream(*id)) {
+            m_playback->set_override(std::nullopt);
+            notify("Трансляция завершена", toast_level_t::info);
+        }
+    }
+#endif
     // Смена роли (ключ владельца, передача прав) — сообщаем один раз.
     const bool owner = m_room->in_room() && m_room->is_owner();
     if (owner && !m_was_owner && m_room->in_room() && m_room_seen) {
@@ -205,6 +240,9 @@ void app_t::tick(int64_t now_us) {
 
 int64_t app_t::next_wakeup_ms(int64_t now_us) const {
     int64_t wake = m_playback->next_wakeup_ms(now_us);
+#if PH_HAVE_LIVE
+    wake = std::min(wake, m_live->next_wakeup_ms());
+#endif
     if (m_room->state() != client::connection_state_t::offline) {
         wake = std::min<int64_t>(wake, 500); // пинги и переподключение
     }
@@ -860,6 +898,38 @@ void app_t::install_update_on_exit() {
         return;
     }
     m_update_installer_started = true;
+}
+
+void app_t::watch_stream_here(const std::string& stream_id) {
+    const auto* info = m_room->stream(stream_id);
+    if (!info) {
+        return;
+    }
+    media_item_t item;
+    item.m_id = "live:" + stream_id;
+    item.m_source = std::string(protocol::k_live_source);
+    item.m_locator = protocol::live_locator(stream_id);
+    item.m_title = info->m_name;
+    item.m_is_live = true;
+    m_playback->set_override(std::move(item));
+}
+
+void app_t::stop_watching_here() {
+    m_playback->set_override(std::nullopt);
+}
+
+void app_t::play_stream_for_all(const std::string& stream_id) {
+    const auto* info = m_room->stream(stream_id);
+    if (!info || !m_room->can_edit_queue()) {
+        return;
+    }
+    media_item_t item;
+    item.m_source = std::string(protocol::k_live_source);
+    item.m_locator = protocol::live_locator(stream_id);
+    item.m_title = info->m_name;
+    item.m_is_live = true;
+    m_playback->set_override(std::nullopt);
+    add_items({item}, m_room->can_control() ? "play" : "next");
 }
 
 } // namespace ph::ui

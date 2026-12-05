@@ -272,7 +272,7 @@ json_t to_json(const media_item_t& item) {
 }
 
 json_t to_json(const permissions_t& perms) {
-    return {{"control", perms.m_control}, {"queue", perms.m_queue}};
+    return {{"control", perms.m_control}, {"queue", perms.m_queue}, {"stream", perms.m_stream}};
 }
 
 json_t to_json(const member_t& member) {
@@ -304,6 +304,9 @@ json_t to_json(const member_status_t& status) {
     };
     if (!status.m_error.empty()) {
         j["error"] = status.m_error;
+    }
+    if (status.m_away) {
+        j["away"] = true;
     }
     return j;
 }
@@ -437,6 +440,8 @@ result_t<permissions_t> parse_permissions(const json_t& value) {
     permissions_t perms;
     perms.m_control = r.boolean("control");
     perms.m_queue = r.boolean("queue");
+    // Поля нет у старых клиентов и серверов: по умолчанию трансляции разрешены.
+    perms.m_stream = r.boolean("stream", false, true);
     return finish(r, perms, "permissions");
 }
 
@@ -475,6 +480,7 @@ result_t<member_status_t> parse_member_status(const json_t& value) {
     status.m_rtt_ms = static_cast<int32_t>(r.integer("rtt", 0, 600'000, false, 0));
     status.m_drift = r.number("drift", -limits::k_max_duration, limits::k_max_duration, false, 0);
     status.m_error = r.string("error", limits::k_max_status_error, false);
+    status.m_away = r.boolean("away", false, false);
     if (r.ok() && !state) {
         r.fail("unknown state");
     }
@@ -651,6 +657,79 @@ result_t<room_snapshot_t> parse_room_snapshot(const json_t& value) {
         parsed ? void(snapshot.m_playback = std::move(*parsed)) : r.fail(parsed.error().m_message);
     }
     return finish(r, std::move(snapshot), "room snapshot");
+}
+
+json_t to_json(const stream_info_t& stream) {
+    json_t j = {{"id", stream.m_id},       {"owner", stream.m_owner}, {"name", stream.m_name},
+                {"w", stream.m_width},      {"h", stream.m_height},    {"fps", stream.m_fps},
+                {"codec", stream.m_codec},  {"video", stream.m_video}, {"audio", stream.m_audio},
+                {"hdr", stream.m_hdr},      {"viewers", stream.m_viewers}, {"started", stream.m_started}};
+    return j;
+}
+
+json_t to_json(const ice_server_info_t& server) {
+    json_t j = {{"urls", server.m_urls}};
+    if (!server.m_username.empty()) {
+        j["username"] = server.m_username;
+        j["credential"] = server.m_credential;
+    }
+    return j;
+}
+
+result_t<stream_info_t> parse_stream_info(const json_t& value) {
+    field_reader_t r(value);
+    stream_info_t stream;
+    stream.m_id = r.string("id", limits::k_max_id);
+    stream.m_owner = r.string("owner", limits::k_max_id);
+    stream.m_name = r.string("name", limits::k_max_stream_name, false);
+    stream.m_width = r.integer("w", 0, limits::k_max_stream_dim, false, 0);
+    stream.m_height = r.integer("h", 0, limits::k_max_stream_dim, false, 0);
+    stream.m_fps = r.number("fps", 0, limits::k_max_stream_fps, false, 0);
+    stream.m_codec = r.string("codec", limits::k_max_stream_codec, false);
+    stream.m_video = r.boolean("video", false, true);
+    stream.m_audio = r.boolean("audio", false, false);
+    stream.m_hdr = r.boolean("hdr", false, false);
+    stream.m_started = r.integer("started", 0, std::numeric_limits<int64_t>::max(), false, 0);
+    if (const json_t* viewers = r.array("viewers", 1000, false)) {
+        for (const auto& viewer : *viewers) {
+            if (!viewer.is_string() || viewer.get_ref<const std::string&>().size() > limits::k_max_id) {
+                r.fail("viewers: bad member id");
+                break;
+            }
+            stream.m_viewers.push_back(viewer.get<std::string>());
+        }
+    }
+    return finish(r, std::move(stream), "stream");
+}
+
+result_t<ice_server_info_t> parse_ice_server(const json_t& value) {
+    field_reader_t r(value);
+    ice_server_info_t server;
+    server.m_urls = r.string("urls", 256);
+    server.m_username = r.string("username", 256, false);
+    server.m_credential = r.string("credential", 256, false);
+    if (r.ok() && !server.m_urls.starts_with("stun:") && !server.m_urls.starts_with("turn:") &&
+        !server.m_urls.starts_with("turns:")) {
+        r.fail("ice server: unsupported scheme");
+    }
+    return finish(r, std::move(server), "ice server");
+}
+
+std::string live_locator(std::string_view stream_id) {
+    return "stream:" + std::string(stream_id);
+}
+
+std::optional<std::string> parse_live_locator(std::string_view locator) {
+    constexpr std::string_view prefix = "stream:";
+    if (!locator.starts_with(prefix) || locator.size() == prefix.size() ||
+        locator.size() > prefix.size() + limits::k_max_id) {
+        return std::nullopt;
+    }
+    const std::string_view id = locator.substr(prefix.size());
+    if (!std::ranges::all_of(id, [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'); })) {
+        return std::nullopt;
+    }
+    return std::string(id);
 }
 
 json_t make_message(std::string_view type) {

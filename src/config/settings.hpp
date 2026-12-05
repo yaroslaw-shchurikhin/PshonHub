@@ -73,6 +73,20 @@ struct settings_t {
     std::string m_js_runtime_path;
     bool m_ytdlp_remote_components = false;
 
+    // Трансляция: последние выбранные параметры (источник выбирается каждый раз заново).
+    double m_live_fps = 60;
+    int m_live_height = 0;         // 0 — исходный размер
+    int m_live_bitrate_kbps = 0;   // 0 — автоматически
+    std::string m_live_codec = "auto";
+    std::string m_live_encoder;    // пусто — автоматически
+    bool m_live_hardware = true;
+    std::string m_live_mode = "balanced";
+    bool m_live_hdr = false;
+    std::string m_live_audio = "system"; // none, system, application
+    int m_live_audio_kbps = 128;
+    bool m_live_cursor = true;
+    bool m_live_relay_only = false;
+
     bool m_update_check_automatically = true;
     bool m_update_download_automatically = false;
 
