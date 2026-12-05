@@ -1141,8 +1141,15 @@ void draw_members_tab(app_t& app, main_ui_state_t& state) {
             ImGui::PopFont();
             text_dim(std::format("Сервер: {}", room.server_label()));
             text_dim("Код действует 5 минут и только один раз.");
-            if (accent_button("Скопировать ссылку", ImVec2(scaled(tok::button_lg), 0))) {
+            const float half_w = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+            if (accent_button("Скопировать ссылку", ImVec2(half_w, 0))) {
                 ImGui::SetClipboardText(client::make_companion_link(room.server_label(), code.m_code).c_str());
+                app.notify("Ссылка скопирована", toast_level_t::success);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Скопировать код", ImVec2(half_w, 0))) {
+                ImGui::SetClipboardText(code.m_code.c_str());
+                app.notify("Код скопирован", toast_level_t::success);
             }
         }
         ImGui::Spacing();
