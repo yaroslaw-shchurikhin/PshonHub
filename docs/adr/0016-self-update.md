@@ -14,6 +14,8 @@
   `yaroslaw-shchurikhin/PshonHub-releases`), анонимные запросы без токенов. Исходный репозиторий остаётся
   закрытым; опубликованный выпуск копируется в публичный workflow `publish-releases.yml` (секрет
   `PSHONHUB_RELEASES_TOKEN`). Черновики не предлагаются, канал — только стабильные выпуски.
+  *Дополнено после 0.4.1: исходный репозиторий открыт (2026-12-05), но канал обновлений остаётся в
+  `PshonHub-releases` — установленные 0.4.0 и 0.4.1 ищут выпуски там.*
 - Пакеты — те же архивы, что публикует CI, имена не меняются: `PshonHub-{version}-macos-{arch}.zip`
   (внутри `PshonHub.app`), `PshonHub-{version}-windows-{arch}.zip` (внутри каталог `PshonHub/`),
   `PshonHub-{version}-linux-{arch}.tar.gz` (внутри `PshonHub-{version}-linux-{arch}/`). `{arch}` — `arm64`
