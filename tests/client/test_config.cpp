@@ -102,3 +102,11 @@ TEST_CASE("update settings defaults, round trip and old files") {
     CHECK(broken.m_update_check_automatically);
     CHECK_FALSE(broken.m_update_download_automatically);
 }
+
+TEST_CASE("video decoding is off in a hidden window by default and the choice is saved") {
+    CHECK(config::settings_t{}.m_video_off_when_hidden);
+    CHECK(config::deserialize("{}").m_video_off_when_hidden);
+    config::settings_t s;
+    s.m_video_off_when_hidden = false;
+    CHECK_FALSE(config::deserialize(config::serialize(s)).m_video_off_when_hidden);
+}

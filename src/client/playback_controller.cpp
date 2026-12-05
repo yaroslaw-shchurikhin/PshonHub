@@ -1,6 +1,7 @@
 #include "client/playback_controller.hpp"
 
 #include "core/log.hpp"
+#include "core/strings.hpp"
 #include "core/time.hpp"
 
 #include <algorithm>
@@ -24,6 +25,9 @@ constexpr int k_max_retries = 3;
 constexpr int k_max_fast_retries = 4;
 constexpr int64_t k_fast_retry_step_us = 300'000;
 constexpr int64_t k_live_edge_after_pause_us = 10'000'000;
+// После возврата видеодорожки mpv подгружает видео с текущей позиции — обычно за доли секунды,
+// через медленную сеть дольше. Это время подгрузка не считается буферизацией (не держит комнату).
+constexpr int64_t k_video_return_grace_us = 6'000'000;
 
 } // namespace
 
@@ -343,6 +347,18 @@ void playback_controller_t::update(int64_t now_us) {
     if (item->m_id != m_item_id) {
         start_item(*item, now_us);
     }
+    // До отчёта о состоянии: иначе ушла бы готовность к новой ревизии удержания со старым потоком.
+    if (const auto& reload = m_room.reload_request(); reload.m_serial != m_reload_seen) {
+        m_reload_seen = reload.m_serial;
+        if (reload.m_item_id == m_item_id && m_item) {
+            const auto* by = m_room.member(reload.m_by);
+            log::info(k_log, "reload of {} requested by {}", m_item_id, reload.m_by);
+            if (m_hooks.m_on_notice && reload.m_by != m_room.member_id()) {
+                m_hooks.m_on_notice(by ? by->m_name + " перезагружает видео у всех" : "Видео перезагружается у всех");
+            }
+            retry();
+        }
+    }
 
     handle_player_events(now_us);
 
@@ -571,7 +587,8 @@ member_state_t playback_controller_t::compute_state(int64_t now_us) const {
     }
     // Короткие подгрузки после перемотки не останавливают всю комнату.
     if (st.m_buffering && m_buffering_since_us > 0 && now_us - m_buffering_since_us >= k_buffering_debounce_us) {
-        return member_state_t::buffering;
+        const bool video_returning = m_video_enabled_us > 0 && now_us - m_video_enabled_us < k_video_return_grace_us;
+        return video_returning ? member_state_t::loading : member_state_t::buffering;
     }
     if (!st.m_started || st.m_seeking) {
         return member_state_t::loading;
@@ -604,6 +621,9 @@ void playback_controller_t::report_status(int64_t now_us, bool force) {
     status.m_revision = pb.m_revision;
     status.m_rtt_ms = static_cast<int32_t>(m_room.clock().rtt_us() / 1000);
     status.m_drift = m_diag.m_drift;
+    if (state == member_state_t::error) {
+        status.m_error = str::truncate_utf8(m_error, protocol::limits::k_max_status_error);
+    }
     m_room.send_status(status);
     m_last_reported = state;
     m_last_report_revision = pb.m_revision;
@@ -697,6 +717,17 @@ void playback_controller_t::select_audio(const std::string& audio_id) {
     }
     m_audio_override = audio_id;
     resolve(*m_item, expected_position(m_room.server_now_ms()), true);
+}
+
+void playback_controller_t::set_video_enabled(bool enabled, int64_t now_us) {
+    if (m_player.status().m_video_enabled == enabled) {
+        return;
+    }
+    m_player.set_video_enabled(enabled);
+    if (enabled) {
+        m_video_enabled_us = now_us;
+        m_drift.notify_external_seek(now_us / 1000);
+    }
 }
 
 void playback_controller_t::select_subtitle(const std::string& subtitle_id) {

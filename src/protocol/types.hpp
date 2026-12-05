@@ -37,6 +37,8 @@ inline constexpr size_t k_max_origin = 512;
 inline constexpr size_t k_max_request_id = 64;
 inline constexpr size_t k_max_pairing_code = 32;
 inline constexpr size_t k_max_companion_token = 128;
+inline constexpr size_t k_max_client = 32;       // «pshonhub/0.4.1» из hello
+inline constexpr size_t k_max_status_error = 160; // текст ошибки участника в status
 } // namespace limits
 
 enum class visibility_t { public_room, private_room };
@@ -63,6 +65,8 @@ struct member_t {
     permissions_t m_perms;
     bool m_connected = true;
     bool m_companion = false;
+    // Программа и версия из hello («pshonhub/0.4.1»); пусто — сервер старше и не сообщает.
+    std::string m_client;
     bool operator==(const member_t&) const = default;
 };
 
@@ -74,6 +78,7 @@ struct member_status_t {
     int64_t m_revision = 0; // ревизия воспроизведения, к которой относится состояние
     int32_t m_rtt_ms = 0;
     double m_drift = 0;     // отклонение от шкалы комнаты, с (диагностика)
+    std::string m_error;    // почему не играет (при state = error), для списка участников
     bool operator==(const member_status_t&) const = default;
 };
 

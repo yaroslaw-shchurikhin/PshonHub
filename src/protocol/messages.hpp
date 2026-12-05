@@ -38,6 +38,7 @@ inline constexpr std::string_view k_companion_code = "companion_code";
 inline constexpr std::string_view k_companion_pair = "companion_pair";
 inline constexpr std::string_view k_companion_auth = "companion_auth";
 inline constexpr std::string_view k_companion_revoke = "companion_revoke";
+inline constexpr std::string_view k_reload = "reload"; // и клиент -> сервер, и сервер -> клиент
 
 // сервер -> клиент
 inline constexpr std::string_view k_welcome = "welcome";

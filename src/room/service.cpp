@@ -33,6 +33,7 @@ struct session_t {
     std::string m_ip;
     bool m_hello = false;
     std::string m_name;
+    std::string m_client; // программа и версия из hello, показывается в списке участников
     std::string m_room_id;
     std::string m_member_id;
     double m_tokens = 0;
@@ -84,6 +85,10 @@ struct room_t {
     uint64_t m_next_member = 1;
     bool m_persistent = false; // не истекает, когда пустеет
     std::string m_configured_name; // название из --room (для постоянных комнат)
+    // Очередь или воспроизведение постоянной комнаты изменились после последнего сохранения.
+    // mutable: отмечается в рассылках, которые принимают комнату по константной ссылке.
+    mutable bool m_state_dirty = false;
+    int64_t m_state_saved_ms = 0;
 };
 
 std::string sanitize_name(std::string_view raw, std::string_view fallback, size_t max_bytes) {
@@ -98,6 +103,21 @@ std::string sanitize_name(std::string_view raw, std::string_view fallback, size_
     out = str::truncate_utf8(out, max_bytes);
     if (out.empty()) {
         return std::string(fallback);
+    }
+    return out;
+}
+
+// Версия клиента идёт в список участников — оставляем только безобидные символы.
+std::string sanitize_client(std::string_view raw) {
+    std::string out;
+    for (const char c : raw) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '/' ||
+            c == '-' || c == '+' || c == '_') {
+            out.push_back(c);
+        }
+        if (out.size() >= limits::k_max_client) {
+            break;
+        }
     }
     return out;
 }
@@ -152,6 +172,7 @@ struct service_t::impl_t {
     }
 
     void broadcast_playback(const room_t& room) {
+        room.m_state_dirty = room.m_persistent;
         json_t j = make_message(msg::k_playback);
         j["playback"] = to_json(room.m_playback);
         j["server_time"] = m_now_ms;
@@ -159,6 +180,7 @@ struct service_t::impl_t {
     }
 
     void broadcast_queue(const room_t& room) {
+        room.m_state_dirty = room.m_persistent;
         json_t j = make_message(msg::k_queue);
         j["queue"] = to_json(room.m_queue);
         broadcast(room, j);
@@ -170,12 +192,50 @@ struct service_t::impl_t {
         broadcast(room, j);
     }
 
-    void broadcast_settings(const room_t& room) {
+    void broadcast_settings(room_t& room) {
         json_t j = make_message(msg::k_settings);
         j["settings"] = to_json(room.m_settings);
         broadcast(room, j);
-        if (room.m_persistent && m_state_listener) {
-            m_state_listener(room.m_id, persistent_state_t{room.m_settings, room.m_password_hash, room.m_configured_name});
+        save_state(room);
+    }
+
+    persistent_state_t persistent_state(const room_t& room) const {
+        persistent_state_t state{room.m_settings, room.m_password_hash, room.m_configured_name};
+        state.m_queue = room.m_queue;
+        for (auto& item : state.m_queue.m_items) {
+            item.m_added_by.clear();
+        }
+        const auto& tl = room.m_playback.m_timeline;
+        if (const auto* item = find_item(room, tl.m_item_id)) {
+            state.m_current_item = item->m_id;
+            if (!item->m_is_live) {
+                const double pos = std::max(0.0, tl.position_at(m_now_ms));
+                state.m_position = item->m_duration > 0 ? std::min(pos, item->m_duration) : pos;
+            }
+            state.m_rate = tl.m_rate;
+        }
+        return state;
+    }
+
+    void save_state(room_t& room) {
+        if (!room.m_persistent || !m_state_listener) {
+            return;
+        }
+        m_state_listener(room.m_id, persistent_state(room));
+        room.m_state_dirty = false;
+        room.m_state_saved_ms = m_now_ms;
+    }
+
+    void save_state_if_due(room_t& room) {
+        if (!room.m_persistent) {
+            return;
+        }
+        const int64_t since = m_now_ms - room.m_state_saved_ms;
+        const auto& tl = room.m_playback.m_timeline;
+        const bool playing = !tl.m_paused && !tl.m_item_id.empty();
+        if ((room.m_state_dirty && since >= m_config.m_state_save_debounce_ms) ||
+            (playing && since >= m_config.m_state_save_playing_ms)) {
+            save_state(room);
         }
     }
 
@@ -494,6 +554,8 @@ struct service_t::impl_t {
             on_companion_code(session, room, member, seq);
         } else if (type == msg::k_companion_revoke) {
             on_companion_revoke(session, room, member, seq);
+        } else if (type == msg::k_reload) {
+            on_reload(session, room, member, j, seq);
         } else {
             violation(session);
             send_error(session.m_id, error_code::k_bad_message, std::format("unknown type '{}'", type), seq);
@@ -504,6 +566,7 @@ struct service_t::impl_t {
         field_reader_t r(j);
         const int64_t version = r.integer("protocol", 0, 1'000'000);
         const std::string name = r.string("name", limits::k_max_name * 4, false);
+        const std::string client = r.string("client", 256, false);
         if (!r.ok()) {
             send_error(session.m_id, error_code::k_bad_message, r.error(), seq);
             m_closures.push_back(session.m_id);
@@ -517,6 +580,7 @@ struct service_t::impl_t {
         }
         session.m_hello = true;
         session.m_name = sanitize_name(name, "Гость", limits::k_max_name);
+        session.m_client = sanitize_client(client);
         json_t welcome = make_message(msg::k_welcome);
         welcome["protocol"] = std::min<int64_t>(version, k_protocol_version);
         welcome["server_time_us"] = m_now_us;
@@ -524,7 +588,8 @@ struct service_t::impl_t {
                              {"max_queue", limits::k_max_queue},
                              {"max_members", m_config.m_max_members_per_room}};
         // Совместимые расширения протокола 1: клиент включает их, только если сервер их назвал.
-        welcome["features"] = {"queue_update", "queue_shuffle", "repeat", "skip_sponsors", "companion", "request_id"};
+        welcome["features"] = {"queue_update", "queue_shuffle", "repeat", "skip_sponsors", "reload", "companion",
+                               "request_id"};
         if (seq) {
             welcome["seq"] = *seq;
         }
@@ -653,6 +718,7 @@ struct service_t::impl_t {
         member.m_info.m_role = role;
         member.m_info.m_perms = role == role_t::owner ? permissions_t{true, true} : room.m_settings.m_default_perms;
         member.m_info.m_connected = true;
+        member.m_info.m_client = session.m_client;
         member.m_token = m_crypto.m_random_hex(k_token_bytes);
         member.m_session = session.m_id;
         member.m_status.m_member_id = member.m_info.m_id;
@@ -747,6 +813,8 @@ struct service_t::impl_t {
         }
         member->m_session = session.m_id;
         member->m_info.m_connected = true;
+        // После обновления участник возвращается в комнату уже новой версией.
+        member->m_info.m_client = session.m_client;
         member->m_disconnected_at_ms = 0;
         member->m_status.m_state = member_state_t::loading;
         session.m_room_id = room_id;
@@ -899,6 +967,39 @@ struct service_t::impl_t {
             tl.m_rate = *rate;
         }
         bump_playback(room);
+        broadcast_playback(room);
+    }
+
+    // «Перезагрузить у всех»: каждый клиент заново получает ссылки потока и открывает его с текущей
+    // позиции. Комната ждёт загрузки у всех (удержание loading), как при смене элемента, — так все
+    // продолжают одновременно. Нужен, когда у участников пропал звук или видео, а сами клиенты сбой
+    // не распознали.
+    void on_reload(session_t& session, room_t& room, member_rec_t& member, const json_t& j,
+                   std::optional<int64_t> seq) {
+        if (!can(member, &permissions_t::m_control)) {
+            send_error(session.m_id, error_code::k_permission_denied, "no playback control permission", seq);
+            return;
+        }
+        field_reader_t r(j);
+        const std::string item_id = r.string("item", limits::k_max_id);
+        if (!r.ok()) {
+            send_error(session.m_id, error_code::k_bad_message, r.error(), seq);
+            return;
+        }
+        auto& pb = room.m_playback;
+        if (item_id != pb.m_timeline.m_item_id || item_id.empty()) {
+            send_error(session.m_id, error_code::k_stale, "item changed", seq);
+            return;
+        }
+        const bool was_playing = !pb.m_timeline.m_paused || (pb.m_hold != hold_t::none && room.m_resume_playing);
+        log::info(k_log, "room {}: member {} reloads {} for everyone", room.m_id, member.m_info.m_id, item_id);
+        enter_hold(room, hold_t::loading, was_playing);
+        json_t message = make_message(msg::k_reload);
+        message["item"] = item_id;
+        message["by"] = member.m_info.m_id;
+        // Сначала reload, затем playback: клиент начинает перезагрузку до того, как сообщит готовность
+        // к новой ревизии удержания.
+        broadcast(room, message);
         broadcast_playback(room);
     }
 
@@ -1638,6 +1739,7 @@ struct service_t::impl_t {
                 remove_member(room, id, "grace expired");
             }
             check_hold(room);
+            save_state_if_due(room);
             if (!room.m_persistent && room.m_empty_since_ms != 0 &&
                 m_now_ms - room.m_empty_since_ms > m_config.m_empty_room_ttl_ms) {
                 log::info(k_log, "room {} expired", room.m_id);
@@ -1697,6 +1799,37 @@ void restore_companions(room_t& room, const std::vector<companion_record_t>& rec
     }
 }
 
+// Очередь и текущий элемент постоянной комнаты после перезапуска сервера. Элемент стоит на паузе
+// в сохранённой позиции: участники вернутся не сразу, и продолжить должен кто-то из них.
+void restore_queue(room_t& room, const persistent_state_t& saved) {
+    room.m_queue = saved.m_queue;
+    room.m_queue.m_revision = std::max<int64_t>(room.m_queue.m_revision, 1);
+    // Новые элементы — с номерами после сохранённых (id вида i<N>).
+    for (const auto& item : room.m_queue.m_items) {
+        if (item.m_id.size() > 1 && item.m_id[0] == 'i') {
+            uint64_t n = 0;
+            const auto [end, ec] = std::from_chars(item.m_id.data() + 1, item.m_id.data() + item.m_id.size(), n);
+            if (ec == std::errc{} && end == item.m_id.data() + item.m_id.size() && n < (1ULL << 53)) {
+                room.m_next_item = std::max(room.m_next_item, n + 1);
+            }
+        }
+    }
+    const auto item = std::ranges::find_if(room.m_queue.m_items,
+                                           [&](const media_item_t& i) { return i.m_id == saved.m_current_item; });
+    if (saved.m_current_item.empty() || item == room.m_queue.m_items.end()) {
+        return;
+    }
+    auto& pb = room.m_playback;
+    pb.m_timeline.m_item_id = item->m_id;
+    pb.m_timeline.m_paused = true;
+    pb.m_timeline.m_position = item->m_is_live ? 0.0 : saved.m_position;
+    pb.m_timeline.m_rate = saved.m_rate;
+    pb.m_timeline.m_reference_time = 0;
+    pb.m_is_live = item->m_is_live;
+    pb.m_hold = hold_t::none;
+    pb.m_revision = 1;
+}
+
 } // namespace
 
 service_t::service_t(service_config_t config, crypto_t crypto)
@@ -1711,6 +1844,7 @@ service_t::service_t(service_config_t config, crypto_t crypto)
             if (saved->m_configured_name != configured_name || room.m_settings.m_name.empty()) {
                 room.m_settings.m_name = configured_name;
             }
+            restore_queue(room, *saved);
         } else {
             room.m_settings.m_name = configured_name;
         }
@@ -1721,16 +1855,22 @@ service_t::service_t(service_config_t config, crypto_t crypto)
         room.m_settings.m_has_owner_key = !persistent.m_owner_key_hash.empty();
         restore_companions(room, persistent.m_companions);
         log::info(k_log, "persistent room {} ({}){}", persistent.m_id, room.m_settings.m_name,
-                  persistent.m_saved_state ? ", settings restored" : "");
+                  persistent.m_saved_state ? std::format(", state restored ({} in queue)", room.m_queue.m_items.size())
+                                           : std::string());
         m_impl->m_rooms.emplace(room.m_id, std::move(room));
     }
 }
 
 json_t to_json(const persistent_state_t& state) {
-    return {{"version", 1},
-            {"settings", to_json(state.m_settings)},
-            {"password_hash", state.m_password_hash},
-            {"configured_name", state.m_configured_name}};
+    json_t j = {{"version", 2},
+                {"settings", to_json(state.m_settings)},
+                {"password_hash", state.m_password_hash},
+                {"configured_name", state.m_configured_name},
+                {"queue", to_json(state.m_queue)}};
+    if (!state.m_current_item.empty()) {
+        j["playback"] = {{"item", state.m_current_item}, {"pos", state.m_position}, {"rate", state.m_rate}};
+    }
+    return j;
 }
 
 std::optional<persistent_state_t> parse_persistent_state(const json_t& value) {
@@ -1750,6 +1890,33 @@ std::optional<persistent_state_t> parse_persistent_state(const json_t& value) {
         return std::nullopt;
     }
     state.m_settings = std::move(*settings);
+    // Очередь и позиция — с версии 2; файл версии 1 (только настройки) читается как раньше.
+    // Испорченная очередь не мешает восстановить настройки.
+    if (const auto it = value.find("queue"); it != value.end()) {
+        if (auto queue = parse_queue(*it)) {
+            std::set<std::string> ids;
+            const bool valid = std::ranges::all_of(queue->m_items, [&](const media_item_t& item) {
+                return !item.m_id.empty() && ids.insert(item.m_id).second;
+            });
+            if (valid) {
+                state.m_queue = std::move(*queue);
+                for (auto& item : state.m_queue.m_items) {
+                    item.m_added_by.clear();
+                }
+            }
+        }
+    }
+    if (const auto it = value.find("playback"); it != value.end() && it->is_object()) {
+        field_reader_t p(*it);
+        const std::string item = p.string("item", limits::k_max_id);
+        const double pos = p.number("pos", 0, limits::k_max_duration, false, 0);
+        const double rate = p.number("rate", limits::k_min_rate, limits::k_max_rate, false, 1.0);
+        if (p.ok()) {
+            state.m_current_item = item;
+            state.m_position = pos;
+            state.m_rate = rate;
+        }
+    }
     state.m_settings.m_name = sanitize_name(state.m_settings.m_name, "", limits::k_max_room_name);
     state.m_settings.m_background.m_origin =
         sanitize_name(state.m_settings.m_background.m_origin, "", limits::k_max_origin);
@@ -1853,6 +2020,13 @@ void service_t::tick(int64_t now_us) {
 
 std::vector<outbound_t> service_t::take_outbound() {
     return std::exchange(m_impl->m_outbound, {});
+}
+
+void service_t::flush_state(int64_t now_us) {
+    m_impl->set_time(now_us);
+    for (auto& [id, room] : m_impl->m_rooms) {
+        m_impl->save_state(room);
+    }
 }
 
 std::vector<session_id_t> service_t::take_closures() {

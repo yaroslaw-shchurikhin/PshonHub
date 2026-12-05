@@ -58,7 +58,8 @@ std::filesystem::path state_path(const std::filesystem::path& data_dir, const st
     return data_dir / "rooms" / (room_id + ".state.json");
 }
 
-constexpr std::streamsize k_max_state_file = 64 * 1024;
+// Очередь до 500 элементов со ссылками до 2 КБ — до ~1,5 МБ JSON.
+constexpr std::streamsize k_max_state_file = 4 * 1024 * 1024;
 
 std::filesystem::path companions_path(const std::filesystem::path& data_dir, const std::string& room_id) {
     return data_dir / "rooms" / (room_id + ".companions.json");
@@ -182,7 +183,8 @@ void save_companions(const std::filesystem::path& data_dir, const std::string& r
 
 void save_state(const std::filesystem::path& data_dir, const std::string& room_id,
                 const room::persistent_state_t& state) {
-    save_private_file(state_path(data_dir, room_id), room::to_json(state).dump(2) + "\n", "settings", room_id);
+    const std::string text = room::to_json(state).dump(2, ' ', false, protocol::json_t::error_handler_t::replace);
+    save_private_file(state_path(data_dir, room_id), text + "\n", "state", room_id);
 }
 
 } // namespace
@@ -652,6 +654,12 @@ uint16_t ws_server_t::start() {
     asio::co_spawn(impl.m_io, impl.accept_loop(), asio::detached);
     asio::co_spawn(impl.m_io, impl.tick_loop(), asio::detached);
     return port;
+}
+
+void ws_server_t::flush_state() {
+    if (m_impl) {
+        m_impl->m_service.flush_state(time::steady_us());
+    }
 }
 
 void ws_server_t::stop() {

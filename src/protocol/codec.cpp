@@ -286,11 +286,14 @@ json_t to_json(const member_t& member) {
     if (member.m_companion) {
         j["companion"] = true;
     }
+    if (!member.m_client.empty()) {
+        j["client"] = member.m_client;
+    }
     return j;
 }
 
 json_t to_json(const member_status_t& status) {
-    return {
+    json_t j = {
         {"member", status.m_member_id},
         {"state", to_string(status.m_state)},
         {"item", status.m_item_id},
@@ -299,6 +302,10 @@ json_t to_json(const member_status_t& status) {
         {"rtt", status.m_rtt_ms},
         {"drift", status.m_drift},
     };
+    if (!status.m_error.empty()) {
+        j["error"] = status.m_error;
+    }
+    return j;
 }
 
 json_t to_json(const background_t& b) {
@@ -441,6 +448,7 @@ result_t<member_t> parse_member(const json_t& value) {
     const auto role = parse_role(r.string("role", 16));
     member.m_connected = r.boolean("connected", false, true);
     member.m_companion = r.boolean("companion", false, false);
+    member.m_client = r.string("client", limits::k_max_client, false);
     if (const json_t* perms = r.object("perms")) {
         auto parsed = parse_permissions(*perms);
         if (!parsed) {
@@ -466,6 +474,7 @@ result_t<member_status_t> parse_member_status(const json_t& value) {
     status.m_revision = r.integer("rev", 0, std::numeric_limits<int64_t>::max(), false, 0);
     status.m_rtt_ms = static_cast<int32_t>(r.integer("rtt", 0, 600'000, false, 0));
     status.m_drift = r.number("drift", -limits::k_max_duration, limits::k_max_duration, false, 0);
+    status.m_error = r.string("error", limits::k_max_status_error, false);
     if (r.ok() && !state) {
         r.fail("unknown state");
     }
