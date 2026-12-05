@@ -276,13 +276,17 @@ json_t to_json(const permissions_t& perms) {
 }
 
 json_t to_json(const member_t& member) {
-    return {
+    json_t j = {
         {"id", member.m_id},
         {"name", member.m_name},
         {"role", to_string(member.m_role)},
         {"perms", to_json(member.m_perms)},
         {"connected", member.m_connected},
     };
+    if (member.m_companion) {
+        j["companion"] = true;
+    }
+    return j;
 }
 
 json_t to_json(const member_status_t& status) {
@@ -436,6 +440,7 @@ result_t<member_t> parse_member(const json_t& value) {
     member.m_name = r.string("name", limits::k_max_name * 4);
     const auto role = parse_role(r.string("role", 16));
     member.m_connected = r.boolean("connected", false, true);
+    member.m_companion = r.boolean("companion", false, false);
     if (const json_t* perms = r.object("perms")) {
         auto parsed = parse_permissions(*perms);
         if (!parsed) {

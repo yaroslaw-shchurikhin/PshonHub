@@ -34,6 +34,10 @@ inline constexpr std::string_view k_set_permissions = "set_permissions";
 inline constexpr std::string_view k_transfer_owner = "transfer_owner";
 inline constexpr std::string_view k_kick = "kick";
 inline constexpr std::string_view k_claim_owner = "claim_owner";
+inline constexpr std::string_view k_companion_code = "companion_code";
+inline constexpr std::string_view k_companion_pair = "companion_pair";
+inline constexpr std::string_view k_companion_auth = "companion_auth";
+inline constexpr std::string_view k_companion_revoke = "companion_revoke";
 
 // сервер -> клиент
 inline constexpr std::string_view k_welcome = "welcome";
@@ -49,5 +53,6 @@ inline constexpr std::string_view k_members = "members";
 inline constexpr std::string_view k_member_status = "member_status";
 inline constexpr std::string_view k_settings = "settings";
 inline constexpr std::string_view k_kicked = "kicked";
+inline constexpr std::string_view k_companion_token = "companion_token";
 
 } // namespace ph::protocol::msg

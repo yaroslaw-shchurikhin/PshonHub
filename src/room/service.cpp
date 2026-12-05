@@ -5,6 +5,7 @@
 #include "protocol/messages.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <deque>
 #include <format>
@@ -20,6 +21,12 @@ namespace {
 constexpr std::string_view k_log = "room";
 constexpr size_t k_room_id_bytes = 6;   // 12 hex-символов — неугадываемо для приватных комнат
 constexpr size_t k_token_bytes = 16;
+constexpr size_t k_companion_token_bytes = 32;
+constexpr size_t k_pairing_code_chars = 8;
+constexpr size_t k_max_recent_requests = 64;
+constexpr int64_t k_request_memory_ms = 10 * 60'000;
+constexpr int64_t k_companion_save_step_ms = 24LL * 3600 * 1000;
+constexpr std::string_view k_code_alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 struct session_t {
     session_id_t m_id = 0;
@@ -44,6 +51,21 @@ struct member_rec_t {
     member_status_t m_status;
     int64_t m_last_status_broadcast_ms = 0;
     member_state_t m_last_broadcast_state = member_state_t::idle;
+    std::string m_companion_token_hash;
+    int64_t m_companion_expires_ms = 0;
+    int64_t m_companion_saved_expiry_ms = 0;
+    std::deque<std::pair<std::string, int64_t>> m_recent_requests;
+
+    bool companion() const { return m_info.m_companion; }
+    bool present() const { return m_session.has_value() && !m_info.m_companion; }
+};
+
+struct pairing_code_t {
+    std::string m_room_id;
+    std::string m_issuer_id;
+    std::string m_issuer_name;
+    permissions_t m_perms;
+    int64_t m_expires_ms = 0;
 };
 
 struct room_t {
@@ -100,6 +122,11 @@ struct service_t::impl_t {
     asset_lookup_t m_asset_lookup;
     owner_key_listener_t m_owner_key_listener;
     state_listener_t m_state_listener;
+    companion_listener_t m_companion_listener;
+    std::unordered_map<std::string, pairing_code_t> m_pairing_codes;
+    std::unordered_map<std::string, std::deque<int64_t>> m_pairing_attempts;
+    size_t m_errors_sent = 0;
+    json_t m_ack;
 
     impl_t(service_config_t config, crypto_t crypto) : m_config(config), m_crypto(std::move(crypto)) {}
 
@@ -111,6 +138,7 @@ struct service_t::impl_t {
 
     void send_error(session_id_t session, std::string_view code, std::string_view text,
                     std::optional<int64_t> seq) {
+        ++m_errors_sent;
         send(session, make_error_message(code, text, seq));
     }
 
@@ -238,7 +266,7 @@ struct service_t::impl_t {
     bool all_ready(const room_t& room, int64_t min_revision) const {
         const auto& item_id = room.m_playback.m_timeline.m_item_id;
         for (const auto& member : room.m_members) {
-            if (!member.m_session) {
+            if (!member.present()) {
                 continue;
             }
             const auto& st = member.m_status;
@@ -365,6 +393,10 @@ struct service_t::impl_t {
             on_resume(session, j, seq);
         } else if (type == msg::k_set_name) {
             on_set_name(session, j, seq);
+        } else if (type == msg::k_companion_pair) {
+            on_companion_pair(session, j, seq);
+        } else if (type == msg::k_companion_auth) {
+            on_companion_auth(session, j, seq);
         } else {
             room_t* room = room_of(session);
             member_rec_t* member = room ? find_member(*room, session.m_member_id) : nullptr;
@@ -376,9 +408,69 @@ struct service_t::impl_t {
         }
     }
 
+    static bool companion_allowed(std::string_view type) {
+        return type == msg::k_leave_room || type == msg::k_play || type == msg::k_pause || type == msg::k_seek ||
+               type == msg::k_set_rate || type.starts_with("queue_") || type == msg::k_set_repeat ||
+               type == msg::k_companion_revoke;
+    }
+
     void handle_room_message(session_t& session, room_t& room, member_rec_t& member, const std::string& type,
                              const json_t& j, std::optional<int64_t> seq) {
-        if (type == msg::k_leave_room) {
+        field_reader_t r(j);
+        const auto request_id = r.optional_string("request_id", limits::k_max_request_id);
+        if (!r.ok()) {
+            send_error(session.m_id, error_code::k_bad_message, r.error(), seq);
+            return;
+        }
+        if (member.companion() && !companion_allowed(type)) {
+            send_error(session.m_id, error_code::k_permission_denied, "not available to browser extensions", seq);
+            return;
+        }
+        auto& recent = member.m_recent_requests;
+        while (!recent.empty() && m_now_ms - recent.front().second > k_request_memory_ms) {
+            recent.pop_front();
+        }
+        if (request_id && !request_id->empty() &&
+            std::ranges::any_of(recent, [&](const auto& entry) { return entry.first == *request_id; })) {
+            send_ack(session, *request_id, seq, json_t{{"duplicate", true}});
+            return;
+        }
+        const size_t errors_before = m_errors_sent;
+        m_ack = json_t::object();
+        dispatch_room_message(session, room, member, type, j, seq);
+        if (!request_id || request_id->empty() || m_errors_sent != errors_before) {
+            return;
+        }
+        if (member_rec_t* still = find_member(room, session.m_member_id); still && still == &member) {
+            recent.emplace_back(*request_id, m_now_ms);
+            if (recent.size() > k_max_recent_requests) {
+                recent.pop_front();
+            }
+        }
+        send_ack(session, *request_id, seq, m_ack);
+    }
+
+    void send_ack(const session_t& session, const std::string& request_id, std::optional<int64_t> seq,
+                  const json_t& extra) {
+        json_t ack = make_message(msg::k_ack);
+        ack["request_id"] = request_id;
+        if (seq) {
+            ack["seq"] = *seq;
+        }
+        for (const auto& [key, value] : extra.items()) {
+            ack[key] = value;
+        }
+        send(session.m_id, ack);
+    }
+
+    void dispatch_room_message(session_t& session, room_t& room, member_rec_t& member, const std::string& type,
+                               const json_t& j, std::optional<int64_t> seq) {
+        if (type == msg::k_leave_room && member.companion()) {
+            member.m_session.reset();
+            session.m_room_id.clear();
+            session.m_member_id.clear();
+            send(session.m_id, make_message(msg::k_left));
+        } else if (type == msg::k_leave_room) {
             remove_member(room, member.m_info.m_id, "left");
             session.m_room_id.clear();
             session.m_member_id.clear();
@@ -398,6 +490,10 @@ struct service_t::impl_t {
             on_claim_owner(session, room, member, j, seq);
         } else if (type == msg::k_set_repeat) {
             on_set_repeat(session, room, member, j, seq);
+        } else if (type == msg::k_companion_code) {
+            on_companion_code(session, room, member, seq);
+        } else if (type == msg::k_companion_revoke) {
+            on_companion_revoke(session, room, member, seq);
         } else {
             violation(session);
             send_error(session.m_id, error_code::k_bad_message, std::format("unknown type '{}'", type), seq);
@@ -428,7 +524,7 @@ struct service_t::impl_t {
                              {"max_queue", limits::k_max_queue},
                              {"max_members", m_config.m_max_members_per_room}};
         // Совместимые расширения протокола 1: клиент включает их, только если сервер их назвал.
-        welcome["features"] = {"queue_update", "queue_shuffle", "repeat", "skip_sponsors"};
+        welcome["features"] = {"queue_update", "queue_shuffle", "repeat", "skip_sponsors", "companion", "request_id"};
         if (seq) {
             welcome["seq"] = *seq;
         }
@@ -458,7 +554,7 @@ struct service_t::impl_t {
             summary.m_id = id;
             summary.m_name = room.m_settings.m_name;
             summary.m_members = static_cast<size_t>(
-                std::ranges::count_if(room.m_members, [](const auto& m) { return m.m_session.has_value(); }));
+                std::ranges::count_if(room.m_members, [](const auto& m) { return m.present(); }));
             summary.m_has_password = room.m_settings.m_has_password;
             if (const auto* item = find_item(room, room.m_playback.m_timeline.m_item_id)) {
                 summary.m_now_playing = item->m_title;
@@ -617,7 +713,8 @@ struct service_t::impl_t {
         detach_from_room(session);
         // Новичок, подключившийся к воспроизводимому видео, не останавливает остальных:
         // он загрузит поток и догонит шкалу комнаты самостоятельно.
-        add_member(session, room, room.m_members.empty() ? role_t::owner : role_t::member, seq);
+        const bool first = std::ranges::none_of(room.m_members, [](const auto& m) { return !m.companion(); });
+        add_member(session, room, first ? role_t::owner : role_t::member, seq);
     }
 
     void on_resume(session_t& session, const json_t& j, std::optional<int64_t> seq) {
@@ -631,7 +728,7 @@ struct service_t::impl_t {
         }
         const auto it = m_rooms.find(room_id);
         member_rec_t* member = it == m_rooms.end() ? nullptr : find_member(it->second, member_id);
-        if (!member || !m_crypto.m_constant_time_equal(member->m_token, token)) {
+        if (!member || member->companion() || !m_crypto.m_constant_time_equal(member->m_token, token)) {
             violation(session);
             send_error(session.m_id, error_code::k_resume_failed, "cannot resume membership", seq);
             return;
@@ -669,7 +766,7 @@ struct service_t::impl_t {
         }
         session.m_name = sanitize_name(name, "Гость", limits::k_max_name);
         if (room_t* room = room_of(session)) {
-            if (member_rec_t* member = find_member(*room, session.m_member_id)) {
+            if (member_rec_t* member = find_member(*room, session.m_member_id); member && !member->companion()) {
                 member->m_info.m_name = session.m_name;
                 broadcast_members(*room);
             }
@@ -862,6 +959,7 @@ struct service_t::impl_t {
         if (type == msg::k_queue_add) {
             const json_t* list = r.array("items", limits::k_max_items_per_add);
             const std::string mode = r.string("mode", 8, false, "end");
+            const bool unique = r.boolean("unique", false, false);
             if (!r.ok() || !list || (mode != "end" && mode != "next" && mode != "play")) {
                 send_error(session.m_id, error_code::k_bad_message, r.ok() ? "bad mode" : r.error(), seq);
                 return;
@@ -871,11 +969,24 @@ struct service_t::impl_t {
                 return;
             }
             std::vector<media_item_t> added;
+            std::vector<std::string> existing;
             for (const auto& entry : *list) {
                 auto item = parse_media_item(entry);
                 if (!item) {
                     send_error(session.m_id, error_code::k_bad_message, item.error().m_message, seq);
                     return;
+                }
+                if (unique) {
+                    const auto same = [&](const media_item_t& other) {
+                        return other.m_source == item->m_source && other.m_locator == item->m_locator;
+                    };
+                    if (const auto it = std::ranges::find_if(items, same); it != items.end()) {
+                        existing.push_back(it->m_id);
+                        continue;
+                    }
+                    if (std::ranges::any_of(added, same)) {
+                        continue;
+                    }
                 }
                 item->m_id = std::format("i{}", room.m_next_item++);
                 item->m_added_by = member.m_info.m_id;
@@ -883,9 +994,24 @@ struct service_t::impl_t {
                                                    limits::k_max_title);
                 added.push_back(std::move(*item));
             }
+            if (added.empty() && !existing.empty()) {
+                if (mode == "play" && can(member, &permissions_t::m_control)) {
+                    m_ack["items"] = json_t::array();
+                    m_ack["existing"] = existing;
+                    start_item(room, find_item(room, existing.front()), true);
+                    return;
+                }
+                send_error(session.m_id, error_code::k_duplicate, "already in queue", seq);
+                return;
+            }
             if (added.empty()) {
                 return;
             }
+            m_ack["items"] = json_t::array();
+            for (const auto& item : added) {
+                m_ack["items"].push_back(item.m_id);
+            }
+            m_ack["existing"] = existing;
             auto insert_at = items.end();
             if (mode != "end") {
                 const auto index = item_index(room, current);
@@ -1158,7 +1284,14 @@ struct service_t::impl_t {
                 return;
             }
             target->m_info.m_perms = *perms;
+            if (target->companion()) {
+                save_companions(room);
+            }
         } else if (type == msg::k_transfer_owner) {
+            if (target->companion()) {
+                send_error(session.m_id, error_code::k_permission_denied, "a browser extension cannot own a room", seq);
+                return;
+            }
             member.m_info.m_role = role_t::member;
             member.m_info.m_perms = permissions_t{true, true};
             target->m_info.m_role = role_t::owner;
@@ -1211,6 +1344,218 @@ struct service_t::impl_t {
         broadcast_members(room);
     }
 
+    std::vector<companion_record_t> companion_records(const room_t& room) const {
+        std::vector<companion_record_t> out;
+        for (const auto& member : room.m_members) {
+            if (member.companion()) {
+                out.push_back({member.m_info.m_id, member.m_info.m_name, member.m_info.m_perms,
+                               member.m_companion_token_hash, member.m_companion_expires_ms});
+            }
+        }
+        return out;
+    }
+
+    void save_companions(room_t& room) {
+        for (auto& member : room.m_members) {
+            member.m_companion_saved_expiry_ms = member.m_companion_expires_ms;
+        }
+        if (room.m_persistent && m_companion_listener) {
+            m_companion_listener(room.m_id, companion_records(room));
+        }
+    }
+
+    static size_t companion_count(const room_t& room) {
+        return static_cast<size_t>(std::ranges::count_if(room.m_members, [](const auto& m) { return m.companion(); }));
+    }
+
+    std::string make_pairing_code() {
+        const std::string hex = m_crypto.m_random_hex(k_pairing_code_chars);
+        std::string code;
+        for (size_t i = 0; i + 1 < hex.size() && code.size() < k_pairing_code_chars; i += 2) {
+            int value = 0;
+            std::from_chars(hex.data() + i, hex.data() + i + 2, value, 16);
+            code.push_back(k_code_alphabet[static_cast<size_t>(value) % k_code_alphabet.size()]);
+        }
+        return code;
+    }
+
+    static std::string normalize_pairing_code(std::string_view text) {
+        std::string out;
+        for (char c : text) {
+            if (c >= 'a' && c <= 'z') {
+                c = static_cast<char>(c - 'a' + 'A');
+            }
+            if (c == 'O') {
+                c = '0';
+            } else if (c == 'I' || c == 'L') {
+                c = '1';
+            }
+            if (k_code_alphabet.find(c) != std::string_view::npos) {
+                out.push_back(c);
+            } else if (c != '-' && c != ' ') {
+                return {};
+            }
+        }
+        return out;
+    }
+
+    bool pairing_attempt_allowed(session_t& session) {
+        auto& times = m_pairing_attempts[session.m_ip];
+        while (!times.empty() && m_now_ms - times.front() > 60'000) {
+            times.pop_front();
+        }
+        if (times.size() >= m_config.m_pairing_attempts_per_ip_per_minute || !password_attempt_allowed(session)) {
+            return false;
+        }
+        times.push_back(m_now_ms);
+        return true;
+    }
+
+    void on_companion_code(session_t& session, room_t& room, member_rec_t& member, std::optional<int64_t> seq) {
+        if (companion_count(room) >= m_config.m_max_companions_per_room) {
+            send_error(session.m_id, error_code::k_limit, "too many browser extensions in this room", seq);
+            return;
+        }
+        std::erase_if(m_pairing_codes, [&](const auto& entry) {
+            return entry.second.m_room_id == room.m_id && entry.second.m_issuer_id == member.m_info.m_id;
+        });
+        std::string code;
+        do {
+            code = make_pairing_code();
+        } while (m_pairing_codes.contains(code));
+        const permissions_t perms = member.m_info.m_role == role_t::owner ? permissions_t{true, true}
+                                                                            : member.m_info.m_perms;
+        m_pairing_codes[code] = {room.m_id, member.m_info.m_id, member.m_info.m_name, perms,
+                                 m_now_ms + m_config.m_pairing_code_ttl_ms};
+        json_t j = make_message(msg::k_companion_code);
+        j["code"] = std::format("{}-{}", code.substr(0, 4), code.substr(4));
+        j["expires_in"] = m_config.m_pairing_code_ttl_ms / 1000;
+        if (seq) {
+            j["seq"] = *seq;
+        }
+        send(session.m_id, j);
+    }
+
+    void on_companion_pair(session_t& session, const json_t& j, std::optional<int64_t> seq) {
+        field_reader_t r(j);
+        const std::string code = normalize_pairing_code(r.string("code", limits::k_max_pairing_code));
+        if (!r.ok()) {
+            send_error(session.m_id, error_code::k_bad_message, r.error(), seq);
+            return;
+        }
+        if (!pairing_attempt_allowed(session)) {
+            send_error(session.m_id, error_code::k_rate_limited, "too many pairing attempts", seq);
+            return;
+        }
+        const auto it = m_pairing_codes.find(code);
+        if (it == m_pairing_codes.end() || m_now_ms > it->second.m_expires_ms) {
+            violation(session);
+            send_error(session.m_id, error_code::k_unauthorized, "invalid or expired pairing code", seq);
+            return;
+        }
+        const pairing_code_t pairing = it->second;
+        m_pairing_codes.erase(it);
+        const auto room_it = m_rooms.find(pairing.m_room_id);
+        if (room_it == m_rooms.end()) {
+            send_error(session.m_id, error_code::k_room_not_found, "room not found", seq);
+            return;
+        }
+        room_t& room = room_it->second;
+        if (companion_count(room) >= m_config.m_max_companions_per_room ||
+            room.m_members.size() >= m_config.m_max_members_per_room) {
+            send_error(session.m_id, error_code::k_room_full, "room is full", seq);
+            return;
+        }
+        const std::string token = m_crypto.m_random_hex(k_companion_token_bytes);
+        member_rec_t member;
+        member.m_info.m_id = std::format("m{}", room.m_next_member++);
+        member.m_info.m_name =
+            sanitize_name(std::format("{} (браузер)", pairing.m_issuer_name), "Браузер", limits::k_max_name);
+        member.m_info.m_role = role_t::member;
+        member.m_info.m_perms = pairing.m_perms;
+        member.m_info.m_connected = false;
+        member.m_info.m_companion = true;
+        member.m_status.m_member_id = member.m_info.m_id;
+        member.m_companion_token_hash = m_crypto.m_hash_token(token);
+        member.m_companion_expires_ms = m_now_ms + m_config.m_companion_idle_ttl_ms;
+        const std::string member_id = member.m_info.m_id;
+        const std::string name = member.m_info.m_name;
+        room.m_members.push_back(std::move(member));
+        log::info(k_log, "room {}: browser extension {} paired by {}", room.m_id, member_id, pairing.m_issuer_id);
+        save_companions(room);
+        broadcast_members(room);
+        json_t reply = make_message(msg::k_companion_token);
+        reply["room"] = room.m_id;
+        reply["room_name"] = room.m_settings.m_name;
+        reply["member_id"] = member_id;
+        reply["name"] = name;
+        reply["token"] = token;
+        reply["expires_in"] = m_config.m_companion_idle_ttl_ms / 1000;
+        if (seq) {
+            reply["seq"] = *seq;
+        }
+        send(session.m_id, reply);
+    }
+
+    void on_companion_auth(session_t& session, const json_t& j, std::optional<int64_t> seq) {
+        field_reader_t r(j);
+        const std::string room_id = str::to_lower(r.string("room", limits::k_max_id));
+        const std::string member_id = r.string("member_id", limits::k_max_id);
+        const std::string token = r.string("token", limits::k_max_companion_token);
+        if (!r.ok()) {
+            send_error(session.m_id, error_code::k_bad_message, r.error(), seq);
+            return;
+        }
+        const auto it = m_rooms.find(room_id);
+        if (it == m_rooms.end()) {
+            send_error(session.m_id, error_code::k_room_not_found, "room not found", seq);
+            return;
+        }
+        room_t& room = it->second;
+        member_rec_t* member = find_member(room, member_id);
+        if (!member || !member->companion() || token.empty() ||
+            !m_crypto.m_constant_time_equal(member->m_companion_token_hash, m_crypto.m_hash_token(token))) {
+            violation(session);
+            send_error(session.m_id, error_code::k_unauthorized, "access is revoked", seq);
+            return;
+        }
+        if (m_now_ms > member->m_companion_expires_ms) {
+            remove_member(room, member_id, "access expired");
+            send_error(session.m_id, error_code::k_token_expired, "access expired", seq);
+            return;
+        }
+        if (session.m_room_id != room_id || session.m_member_id != member_id) {
+            detach_from_room(session);
+        }
+        if (member->m_session && *member->m_session != session.m_id) {
+            if (auto old = m_sessions.find(*member->m_session); old != m_sessions.end()) {
+                old->second.m_room_id.clear();
+                old->second.m_member_id.clear();
+                m_closures.push_back(old->first);
+            }
+        }
+        member->m_session = session.m_id;
+        member->m_companion_expires_ms = m_now_ms + m_config.m_companion_idle_ttl_ms;
+        session.m_room_id = room_id;
+        session.m_member_id = member_id;
+        if (member->m_companion_expires_ms - member->m_companion_saved_expiry_ms >= k_companion_save_step_ms) {
+            save_companions(room);
+        }
+        send_joined(session, room, *member, seq);
+    }
+
+    void on_companion_revoke(session_t& session, room_t& room, member_rec_t& member, std::optional<int64_t> seq) {
+        if (!member.companion()) {
+            send_error(session.m_id, error_code::k_bad_message, "not a browser extension", seq);
+            return;
+        }
+        log::info(k_log, "room {}: browser extension {} revoked its access", room.m_id, member.m_info.m_id);
+        session.m_room_id.clear();
+        session.m_member_id.clear();
+        remove_member(room, member.m_info.m_id, "revoked");
+        send(session.m_id, make_message(msg::k_left));
+    }
+
     // ---- жизненный цикл участников --------------------------------------------
 
     void remove_member(room_t& room, const std::string& member_id, std::string_view reason) {
@@ -1219,12 +1564,16 @@ struct service_t::impl_t {
             return;
         }
         const bool was_owner = it->m_info.m_role == role_t::owner;
+        const bool was_companion = it->companion();
         room.m_members.erase(it);
         log::debug(k_log, "room {}: member {} removed ({})", room.m_id, member_id, reason);
         if (was_owner) {
             promote_new_owner(room);
         }
-        if (std::ranges::none_of(room.m_members, [](const auto& m) { return m.m_session.has_value(); }) &&
+        if (was_companion) {
+            save_companions(room);
+        }
+        if (std::ranges::none_of(room.m_members, [](const auto& m) { return m.present(); }) &&
             room.m_empty_since_ms == 0) {
             room.m_empty_since_ms = m_now_ms;
         }
@@ -1234,9 +1583,9 @@ struct service_t::impl_t {
 
     void promote_new_owner(room_t& room) {
         // Владельцем становится самый «старый» подключённый участник, иначе — самый старый вообще.
-        auto candidate = std::ranges::find_if(room.m_members, [](const auto& m) { return m.m_session.has_value(); });
+        auto candidate = std::ranges::find_if(room.m_members, [](const auto& m) { return m.present(); });
         if (candidate == room.m_members.end()) {
-            candidate = room.m_members.begin();
+            candidate = std::ranges::find_if(room.m_members, [](const auto& m) { return !m.companion(); });
         }
         if (candidate != room.m_members.end()) {
             candidate->m_info.m_role = role_t::owner;
@@ -1253,10 +1602,14 @@ struct service_t::impl_t {
         if (!member || member->m_session != session.m_id) {
             return;
         }
+        if (member->companion()) {
+            member->m_session.reset();
+            return;
+        }
         member->m_session.reset();
         member->m_info.m_connected = false;
         member->m_disconnected_at_ms = m_now_ms;
-        if (std::ranges::none_of(room->m_members, [](const auto& m) { return m.m_session.has_value(); })) {
+        if (std::ranges::none_of(room->m_members, [](const auto& m) { return m.present(); })) {
             room->m_empty_since_ms = m_now_ms;
         }
         broadcast_members(*room);
@@ -1275,7 +1628,9 @@ struct service_t::impl_t {
             // Истечение окна переподключения.
             std::vector<std::string> expired;
             for (const auto& member : room.m_members) {
-                if (!member.m_session && m_now_ms - member.m_disconnected_at_ms > m_config.m_resume_grace_ms) {
+                if (member.companion() ? m_now_ms > member.m_companion_expires_ms && !member.m_session
+                                       : !member.m_session &&
+                                             m_now_ms - member.m_disconnected_at_ms > m_config.m_resume_grace_ms) {
                     expired.push_back(member.m_info.m_id);
                 }
             }
@@ -1291,6 +1646,15 @@ struct service_t::impl_t {
                 ++it;
             }
         }
+        std::erase_if(m_pairing_codes, [this](const auto& entry) {
+            return m_now_ms > entry.second.m_expires_ms || !m_rooms.contains(entry.second.m_room_id);
+        });
+        for (auto it = m_pairing_attempts.begin(); it != m_pairing_attempts.end();) {
+            while (!it->second.empty() && m_now_ms - it->second.front() > 60'000) {
+                it->second.pop_front();
+            }
+            it = it->second.empty() ? m_pairing_attempts.erase(it) : std::next(it);
+        }
         for (auto it = m_room_creations.begin(); it != m_room_creations.end();) {
             while (!it->second.empty() && m_now_ms - it->second.front() > 60'000) {
                 it->second.pop_front();
@@ -1304,6 +1668,36 @@ struct service_t::impl_t {
         m_now_ms = now_us / 1000;
     }
 };
+
+namespace {
+
+void restore_companions(room_t& room, const std::vector<companion_record_t>& records) {
+    for (const auto& record : records) {
+        if (std::ranges::any_of(room.m_members, [&](const auto& m) { return m.m_info.m_id == record.m_member_id; })) {
+            continue;
+        }
+        member_rec_t member;
+        member.m_info.m_id = record.m_member_id;
+        member.m_info.m_name = record.m_name;
+        member.m_info.m_role = role_t::member;
+        member.m_info.m_perms = record.m_perms;
+        member.m_info.m_connected = false;
+        member.m_info.m_companion = true;
+        member.m_status.m_member_id = record.m_member_id;
+        member.m_companion_token_hash = record.m_token_hash;
+        member.m_companion_expires_ms = record.m_expires_ms;
+        member.m_companion_saved_expiry_ms = record.m_expires_ms;
+        room.m_members.push_back(std::move(member));
+        uint64_t n = 0;
+        const auto& id = record.m_member_id;
+        const auto [end, ec] = std::from_chars(id.data() + 1, id.data() + id.size(), n);
+        if (ec == std::errc{} && end == id.data() + id.size() && n < (1ULL << 53)) {
+            room.m_next_member = std::max(room.m_next_member, n + 1);
+        }
+    }
+}
+
+} // namespace
 
 service_t::service_t(service_config_t config, crypto_t crypto)
     : m_impl(std::make_unique<impl_t>(config, std::move(crypto))) {
@@ -1325,6 +1719,7 @@ service_t::service_t(service_config_t config, crypto_t crypto)
         room.m_persistent = true;
         room.m_owner_key_hash = persistent.m_owner_key_hash;
         room.m_settings.m_has_owner_key = !persistent.m_owner_key_hash.empty();
+        restore_companions(room, persistent.m_companions);
         log::info(k_log, "persistent room {} ({}){}", persistent.m_id, room.m_settings.m_name,
                   persistent.m_saved_state ? ", settings restored" : "");
         m_impl->m_rooms.emplace(room.m_id, std::move(room));
@@ -1359,6 +1754,38 @@ std::optional<persistent_state_t> parse_persistent_state(const json_t& value) {
     state.m_settings.m_background.m_origin =
         sanitize_name(state.m_settings.m_background.m_origin, "", limits::k_max_origin);
     return state;
+}
+
+json_t to_json(const companion_record_t& record) {
+    return {{"member_id", record.m_member_id},
+            {"name", record.m_name},
+            {"perms", to_json(record.m_perms)},
+            {"token_hash", record.m_token_hash},
+            {"expires", record.m_expires_ms}};
+}
+
+std::optional<companion_record_t> parse_companion_record(const json_t& value) {
+    if (!value.is_object()) {
+        return std::nullopt;
+    }
+    field_reader_t r(value);
+    companion_record_t record;
+    record.m_member_id = r.string("member_id", limits::k_max_id);
+    record.m_name = sanitize_name(r.string("name", limits::k_max_name * 4), "Браузер", limits::k_max_name);
+    record.m_token_hash = r.string("token_hash", 64);
+    record.m_expires_ms = r.integer("expires", std::numeric_limits<int64_t>::min() / 4,
+                                    std::numeric_limits<int64_t>::max() / 4);
+    const json_t* perms = r.object("perms");
+    if (!r.ok() || !perms || record.m_token_hash.size() != 64 || record.m_member_id.size() < 2 ||
+        record.m_member_id[0] != 'm') {
+        return std::nullopt;
+    }
+    auto parsed = parse_permissions(*perms);
+    if (!parsed) {
+        return std::nullopt;
+    }
+    record.m_perms = *parsed;
+    return record;
 }
 
 std::optional<persistent_room_t> parse_persistent_room(std::string_view text) {
@@ -1459,6 +1886,10 @@ void service_t::set_asset_lookup(asset_lookup_t lookup) {
     }
 }
 
+void service_t::set_companion_listener(companion_listener_t listener) {
+    m_impl->m_companion_listener = std::move(listener);
+}
+
 void service_t::set_state_listener(state_listener_t listener) {
     m_impl->m_state_listener = std::move(listener);
 }
@@ -1471,7 +1902,8 @@ auth_result_t service_t::authorize_owner(std::string_view room_id, std::string_v
     }
     const auto& members = it->second.m_members;
     const auto member = std::ranges::find_if(members, [&](const auto& m) { return m.m_info.m_id == member_id; });
-    if (member == members.end() || !m_impl->m_crypto.m_constant_time_equal(member->m_token, token)) {
+    if (member == members.end() || member->companion() ||
+        !m_impl->m_crypto.m_constant_time_equal(member->m_token, token)) {
         return auth_result_t::unknown_member;
     }
     return member->m_info.m_role == role_t::owner ? auth_result_t::ok : auth_result_t::forbidden;

@@ -160,6 +160,31 @@ sequenceDiagram
   --version <версия>` в CI проверяет пакет так же, как приложение.
 - Прокси: флаг «Миниатюры, загрузка yt-dlp и обновлений» (`m_proxy_for_downloads`).
 
+## Расширение браузера
+
+Расширение `pshonhub-companion` — отдельный проект; решение — [ADR 0017](adr/0017-browser-companion.md),
+сообщения — [protocol.md](protocol.md) (возможности `companion` и `request_id`).
+
+```mermaid
+sequenceDiagram
+  participant C as PshonHub (участник)
+  participant S as pshonhub-server
+  participant E as Расширение
+  C->>S: companion_code
+  S-->>C: код XXXX-XXXX (5 минут, один раз)
+  E->>S: companion_pair {code}
+  S-->>E: companion_token (сервер хранит SHA-256)
+  E->>S: companion_auth {room, member_id, token}
+  S-->>E: joined, затем room_state
+  E->>S: queue_add {request_id, unique}
+  S-->>E: ack
+```
+
+- `room::service_t` создаёт участника с `companion: true` и правами выдавшего код, проверяет белый список
+  команд, срок токена и ограничения попыток; транспорт только передаёт сообщения.
+- Записи расширений постоянной комнаты сохраняет `ws_server` через `companion_listener_t`
+  (`<data-dir>/rooms/<id>.companions.json`), так же, как настройки (ADR 0015).
+
 ## Расширяемость
 
 - Новый источник — новая библиотека в `src/sources/<id>` и одна строка в `src/app/sources_setup.hpp`

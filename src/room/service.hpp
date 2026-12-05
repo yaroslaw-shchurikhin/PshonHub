@@ -33,6 +33,18 @@ protocol::json_t to_json(const persistent_state_t& state);
 // Файл состояния — недоверенные данные: всё проверяется так же, как сообщения протокола.
 std::optional<persistent_state_t> parse_persistent_state(const protocol::json_t& value);
 
+struct companion_record_t {
+    std::string m_member_id;
+    std::string m_name;
+    protocol::permissions_t m_perms;
+    std::string m_token_hash;
+    int64_t m_expires_ms = 0;
+    bool operator==(const companion_record_t&) const = default;
+};
+
+protocol::json_t to_json(const companion_record_t& record);
+std::optional<companion_record_t> parse_companion_record(const protocol::json_t& value);
+
 // Постоянная комната: создаётся при старте сервера, не удаляется, когда пустеет, и сохраняет
 // идентификатор (а значит, и ссылку-приглашение), ключ владельца и настройки между перезапусками.
 // Владельцем становится первый вошедший участник.
@@ -41,12 +53,15 @@ struct persistent_room_t {
     std::string m_name;
     std::string m_owner_key_hash; // сохранённый хеш ключа владельца (пусто — не задан)
     std::optional<persistent_state_t> m_saved_state;
+    std::vector<companion_record_t> m_companions;
 };
 
 // Вызывается при смене ключа владельца постоянной комнаты, чтобы транспорт сохранил хеш на диск.
 using owner_key_listener_t = std::function<void(const std::string& room_id, const std::string& key_hash)>;
 // Вызывается при смене настроек постоянной комнаты, чтобы транспорт сохранил их на диск.
 using state_listener_t = std::function<void(const std::string& room_id, const persistent_state_t& state)>;
+using companion_listener_t =
+    std::function<void(const std::string& room_id, const std::vector<companion_record_t>& companions)>;
 
 struct service_config_t {
     std::vector<persistent_room_t> m_persistent_rooms;
@@ -66,6 +81,10 @@ struct service_config_t {
     int64_t m_start_lead_ms = 400;  // запланированный старт с упреждением, чтобы все начали одновременно
     int64_t m_status_broadcast_interval_ms = 2000;
     double m_ended_tolerance = 5.0; // сек: отчёт о конце принимается, если ожидаемая позиция близка к концу
+    int64_t m_pairing_code_ttl_ms = 5 * 60'000;
+    int64_t m_companion_idle_ttl_ms = 30LL * 24 * 3600 * 1000;
+    size_t m_max_companions_per_room = 20;
+    size_t m_pairing_attempts_per_ip_per_minute = 10;
 };
 
 // Внедряемые зависимости, чтобы логику можно было тестировать детерминированно.
@@ -74,6 +93,7 @@ struct crypto_t {
     std::function<std::string(std::string_view password)> m_hash_password;
     std::function<bool(std::string_view password, std::string_view stored_hash)> m_verify_password;
     std::function<bool(std::string_view a, std::string_view b)> m_constant_time_equal;
+    std::function<std::string(std::string_view token)> m_hash_token;
 };
 
 crypto_t make_openssl_crypto();
@@ -119,6 +139,7 @@ public:
     void set_asset_lookup(asset_lookup_t lookup);
     void set_owner_key_listener(owner_key_listener_t listener);
     void set_state_listener(state_listener_t listener);
+    void set_companion_listener(companion_listener_t listener);
     // Может ли участник управлять ресурсами комнаты (загружать фон) — только владелец.
     auth_result_t authorize_owner(std::string_view room, std::string_view member_id, std::string_view token) const;
     // Ресурсы, на которые ссылаются существующие комнаты (для удаления неиспользуемых файлов).

@@ -316,7 +316,8 @@ void draw_members_chip(app_t& app, main_ui_state_t& state, float text_mid_y) {
                 ImGui::TextUnformatted(m.m_name.c_str());
             }
         }
-        if (const auto away = static_cast<std::ptrdiff_t>(members.size()) - online; away > 0) {
+        const auto companions = std::ranges::count_if(members, [](const auto& m) { return m.m_companion; });
+        if (const auto away = static_cast<std::ptrdiff_t>(members.size()) - online - companions; away > 0) {
             text_dim(std::format("нет связи: {}", away));
         }
         ImGui::EndTooltip();
@@ -1112,6 +1113,48 @@ void draw_members_tab(app_t& app, main_ui_state_t& state) {
         }
         ImGui::EndPopup();
     }
+    if (room.server_supports("companion") && !room.is_local()) {
+        if (ImGui::Button("Подключить расширение браузера…", ImVec2(-1, 0))) {
+            room.request_companion_code();
+            state.m_companion_open = true;
+        }
+    }
+    if (state.m_companion_open) {
+        ImGui::OpenPopup("Расширение браузера");
+        state.m_companion_open = false;
+    }
+    ImGui::SetNextWindowSize(ImVec2(scaled(tok::field_2xl) + scaled(tok::space_6xl), 0));
+    if (ImGui::BeginPopupModal("Расширение браузера", nullptr, ImGuiWindowFlags_NoResize)) {
+        const auto& code = room.companion_code();
+        ImGui::PushTextWrapPos(0);
+        text_dim("В настройках PshonHub Companion вставьте ссылку или введите адрес сервера и код. Расширение "
+                 "получит ваши права в этой комнате и будет работать без запущенного приложения.");
+        ImGui::PopTextWrapPos();
+        ImGui::Spacing();
+        if (code.m_code.empty()) {
+            text_dim("Получение кода…");
+        } else if (code.m_expires_us <= time::steady_us()) {
+            text_dim("Срок действия кода истёк — получите новый.");
+        } else {
+            ImGui::PushFont(fonts().m_semibold, tok::font_hero);
+            ImGui::TextUnformatted(code.m_code.c_str());
+            ImGui::PopFont();
+            text_dim(std::format("Сервер: {}", room.server_label()));
+            text_dim("Код действует 5 минут и только один раз.");
+            if (accent_button("Скопировать ссылку", ImVec2(scaled(tok::button_lg), 0))) {
+                ImGui::SetClipboardText(client::make_companion_link(room.server_label(), code.m_code).c_str());
+            }
+        }
+        ImGui::Spacing();
+        if (ImGui::Button("Новый код", ImVec2(scaled(tok::button_md), 0))) {
+            room.request_companion_code();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Закрыть", ImVec2(scaled(tok::button_md), 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
     text_dim(std::format("{} · {} · {}", settings.m_visibility == visibility_t::public_room ? "публичная" : "приватная",
                          settings.m_buffering_policy == buffering_policy_t::pause_all ? "ждать отстающих" : "не ждать",
                          settings.m_default_perms.m_control ? "управляют все" : "управляет владелец"));
@@ -1135,7 +1178,7 @@ void draw_members_tab(app_t& app, main_ui_state_t& state) {
         ImGui::TextUnformatted(member.m_id == room.member_id() ? (member.m_name + " (вы)").c_str() : member.m_name.c_str());
         ImGui::PopFont();
         ImGui::SameLine();
-        std::string meta = member.m_connected ? state_label(ms) : "нет связи";
+        std::string meta = member.m_companion ? "расширение браузера" : member.m_connected ? state_label(ms) : "нет связи";
         if (status && member.m_connected && status->m_rtt_ms > 0) {
             meta += std::format(" · {} мс", status->m_rtt_ms);
         }
@@ -1155,11 +1198,11 @@ void draw_members_tab(app_t& app, main_ui_state_t& state) {
                     room.set_permissions(member.m_id, perms);
                 }
                 ImGui::Separator();
-                if (ImGui::MenuItem("Сделать владельцем")) {
+                if (!member.m_companion && ImGui::MenuItem("Сделать владельцем")) {
                     room.transfer_owner(member.m_id);
                 }
                 ImGui::PushStyleColor(ImGuiCol_Text, p.m_danger);
-                if (ImGui::MenuItem("Удалить из комнаты")) {
+                if (ImGui::MenuItem(member.m_companion ? "Отозвать доступ" : "Удалить из комнаты")) {
                     room.kick(member.m_id);
                 }
                 ImGui::PopStyleColor();

@@ -35,6 +35,12 @@ struct join_target_t {
 // Разбор ссылки-приглашения: pshonhub://join?server=...&room=..., ws(s)://host/ws?room=..., или id.
 std::optional<join_target_t> parse_join_target(std::string_view text);
 std::string make_invite_link(std::string_view server, std::string_view room);
+std::string make_companion_link(std::string_view server, std::string_view code);
+
+struct companion_code_t {
+    std::string m_code;
+    int64_t m_expires_us = 0;
+};
 
 // Клиент протокола комнат. Однопоточный (GUI-поток). Держит зеркало состояния комнаты,
 // оценку часов сервера и автоматически переподключается с восстановлением членства.
@@ -98,6 +104,8 @@ public:
     void kick(const std::string& member_id);
     // Стать владельцем по ключу владельца комнаты (например, с другого компьютера).
     void claim_owner(const std::string& key);
+    void request_companion_code();
+    const companion_code_t& companion_code() const { return m_companion_code; }
 
     connection_state_t state() const { return m_state; }
     bool in_room() const { return m_in_room; }
@@ -126,6 +134,7 @@ public:
 
 private:
     std::vector<std::string> m_server_features;
+    companion_code_t m_companion_code;
     void open_transport();
     void on_open();
     void on_close(const std::string& reason);

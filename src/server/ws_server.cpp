@@ -60,6 +60,46 @@ std::filesystem::path state_path(const std::filesystem::path& data_dir, const st
 
 constexpr std::streamsize k_max_state_file = 64 * 1024;
 
+std::filesystem::path companions_path(const std::filesystem::path& data_dir, const std::string& room_id) {
+    return data_dir / "rooms" / (room_id + ".companions.json");
+}
+
+int64_t service_to_system_ms(int64_t service_ms) {
+    return service_ms - time::steady_ms() + time::system_ms();
+}
+
+int64_t system_to_service_ms(int64_t system_ms) {
+    return system_ms - time::system_ms() + time::steady_ms();
+}
+
+std::vector<room::companion_record_t> load_companions(const std::filesystem::path& path) {
+    std::vector<room::companion_record_t> out;
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        return out;
+    }
+    std::string text(static_cast<size_t>(k_max_state_file) + 1, '\0');
+    in.read(text.data(), k_max_state_file + 1);
+    if (in.gcount() > k_max_state_file) {
+        log::warn(k_log, "{} is too large, ignored", path.string());
+        return out;
+    }
+    text.resize(static_cast<size_t>(in.gcount()));
+    const auto json = protocol::json_t::parse(text, nullptr, false);
+    const auto list = json.is_object() ? json.find("companions") : json.end();
+    if (list == json.end() || !list->is_array()) {
+        log::warn(k_log, "{} is damaged, ignored", path.string());
+        return out;
+    }
+    for (const auto& entry : *list) {
+        if (auto record = room::parse_companion_record(entry)) {
+            record->m_expires_ms = system_to_service_ms(record->m_expires_ms);
+            out.push_back(std::move(*record));
+        }
+    }
+    return out;
+}
+
 std::optional<room::persistent_state_t> load_state(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in) {
@@ -87,6 +127,7 @@ server_config_t with_saved_rooms(server_config_t config) {
             room.m_owner_key_hash = hash;
         }
         room.m_saved_state = load_state(state_path(config.m_data_dir, room.m_id));
+        room.m_companions = load_companions(companions_path(config.m_data_dir, room.m_id));
     }
     return config;
 }
@@ -120,6 +161,23 @@ void save_owner_key(const std::filesystem::path& data_dir, const std::string& ro
         return;
     }
     save_private_file(path, hash + "\n", "owner key", room_id);
+}
+
+void save_companions(const std::filesystem::path& data_dir, const std::string& room_id,
+                     const std::vector<room::companion_record_t>& companions) {
+    const auto path = companions_path(data_dir, room_id);
+    if (companions.empty()) {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        return;
+    }
+    protocol::json_t list = protocol::json_t::array();
+    for (auto record : companions) {
+        record.m_expires_ms = service_to_system_ms(record.m_expires_ms);
+        list.push_back(room::to_json(record));
+    }
+    const protocol::json_t j = {{"version", 1}, {"companions", std::move(list)}};
+    save_private_file(path, j.dump(2) + "\n", "browser extensions", room_id);
 }
 
 void save_state(const std::filesystem::path& data_dir, const std::string& room_id,
@@ -158,6 +216,10 @@ struct ws_server_t::impl_t : std::enable_shared_from_this<impl_t> {
         m_service.set_state_listener([this](const std::string& room_id, const room::persistent_state_t& state) {
             save_state(m_config.m_data_dir, room_id, state);
         });
+        m_service.set_companion_listener(
+            [this](const std::string& room_id, const std::vector<room::companion_record_t>& companions) {
+                save_companions(m_config.m_data_dir, room_id, companions);
+            });
         m_service.set_asset_lookup([this](std::string_view id) -> std::optional<room::asset_meta_t> {
             if (auto asset = m_assets->get(id)) {
                 return room::asset_meta_t{asset->m_info.m_width, asset->m_info.m_height};

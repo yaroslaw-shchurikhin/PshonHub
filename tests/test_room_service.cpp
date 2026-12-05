@@ -20,6 +20,7 @@ crypto_t fake_crypto() {
     c.m_hash_password = [](std::string_view p) { return "h:" + std::string(p); };
     c.m_verify_password = [](std::string_view p, std::string_view h) { return h == "h:" + std::string(p); };
     c.m_constant_time_equal = [](std::string_view a, std::string_view b) { return a == b; };
+    c.m_hash_token = [](std::string_view t) { return std::format("{:0>64}", std::hash<std::string_view>{}(t)); };
     return c;
 }
 
@@ -836,4 +837,290 @@ TEST_CASE("owner toggles sponsor skipping for the room") {
     auto settings = parse_room_settings((*h.last(2, "settings"))["settings"]);
     REQUIRE(settings);
     CHECK(settings->m_skip_sponsors);
+}
+
+namespace {
+
+struct companion_t {
+    std::string m_room;
+    std::string m_member;
+    std::string m_token;
+};
+
+std::string request_code(harness_t& h, session_id_t member) {
+    h.send(member, {{"type", "companion_code"}});
+    const json_t* reply = h.last(member, "companion_code");
+    REQUIRE(reply);
+    return (*reply)["code"].get<std::string>();
+}
+
+companion_t pair(harness_t& h, session_id_t extension, const std::string& code) {
+    h.send(extension, {{"type", "companion_pair"}, {"code", code}});
+    const json_t* reply = h.last(extension, "companion_token");
+    REQUIRE(reply);
+    return {(*reply)["room"].get<std::string>(), (*reply)["member_id"].get<std::string>(),
+            (*reply)["token"].get<std::string>()};
+}
+
+void auth(harness_t& h, session_id_t extension, const companion_t& c) {
+    h.send(extension, {{"type", "companion_auth"}, {"room", c.m_room}, {"member_id", c.m_member}, {"token", c.m_token}});
+}
+
+const json_t* member_json(const harness_t& h, session_id_t observer, const std::string& id) {
+    const json_t* members = h.last(observer, "members");
+    if (!members) {
+        return nullptr;
+    }
+    for (const auto& m : (*members)["members"]) {
+        if (m["id"] == id) {
+            return &m;
+        }
+    }
+    return nullptr;
+}
+
+} // namespace
+
+TEST_CASE("browser extension pairs with a single-use code and gets the issuer's permissions") {
+    harness_t h;
+    h.connect(1, "Аня");
+    const std::string room = h.create_room(1, {{"everyone_controls", false}});
+    h.connect(2, "Борис");
+    h.join(2, room);
+    h.connect(10, "ext");
+
+    const std::string code = request_code(h, 2);
+    CHECK(code.size() == 9);
+    CHECK(code[4] == '-');
+    std::string typed = code;
+    std::erase(typed, '-');
+    for (auto& c : typed) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    const companion_t c = pair(h, 10, typed);
+    CHECK(c.m_room == room);
+    CHECK(c.m_token.size() == 64);
+
+    const json_t* info = member_json(h, 1, c.m_member);
+    REQUIRE(info);
+    CHECK((*info)["companion"] == true);
+    CHECK((*info)["connected"] == false);
+    CHECK((*info)["name"] == "Борис (браузер)");
+    CHECK((*info)["perms"]["control"] == false);
+    CHECK((*info)["perms"]["queue"] == false);
+
+    h.connect(11, "ext2");
+    h.send(11, {{"type", "companion_pair"}, {"code", code}});
+    REQUIRE(h.last(11, "error"));
+    CHECK((*h.last(11, "error"))["code"] == "unauthorized");
+}
+
+TEST_CASE("owner's extension can edit the queue; request_id is acknowledged once") {
+    harness_t h;
+    h.connect(1, "Аня");
+    const std::string room = h.create_room(1);
+    h.connect(10, "ext");
+    const companion_t c = pair(h, 10, request_code(h, 1));
+    auth(h, 10, c);
+    const json_t* joined = h.last(10, "joined");
+    REQUIRE(joined);
+    CHECK((*joined)["member_id"] == c.m_member);
+    CHECK((*joined)["snapshot"]["room"] == room);
+
+    const json_t add = {{"type", "queue_add"}, {"items", {harness_t::item("https://a/1.mp4")}}, {"mode", "end"},
+                        {"request_id", "r1"}, {"seq", 7}};
+    h.send(10, add);
+    const json_t* ack = h.last(10, "ack");
+    REQUIRE(ack);
+    CHECK((*ack)["request_id"] == "r1");
+    CHECK((*ack)["seq"] == 7);
+    CHECK((*ack)["items"].size() == 1);
+    CHECK(h.queue(1).m_items.size() == 1);
+    CHECK(h.queue(1).m_items[0].m_added_by == c.m_member);
+
+    h.send(10, add);
+    CHECK(h.count(10, "ack") == 2);
+    CHECK((*h.last(10, "ack"))["duplicate"] == true);
+    CHECK(h.queue(1).m_items.size() == 1);
+
+    h.send(1, {{"type", "queue_add"}, {"items", {harness_t::item("https://a/2.mp4")}}});
+    CHECK(h.count(1, "ack") == 0);
+}
+
+TEST_CASE("queue_add with unique skips items that are already in the queue") {
+    harness_t h;
+    h.connect(1, "Аня");
+    h.create_room(1);
+    h.send(1, {{"type", "queue_add"}, {"items", {harness_t::item("https://a/1.mp4"), harness_t::item("https://a/2.mp4")}}});
+    h.send(1, {{"type", "queue_add"},
+               {"items", {harness_t::item("https://a/2.mp4"), harness_t::item("https://a/3.mp4")}},
+               {"unique", true},
+               {"request_id", "u1"}});
+    CHECK(h.queue(1).m_items.size() == 3);
+    CHECK((*h.last(1, "ack"))["existing"].size() == 1);
+
+    h.send(1, {{"type", "queue_add"}, {"items", {harness_t::item("https://a/3.mp4")}}, {"unique", true}, {"seq", 3}});
+    REQUIRE(h.last(1, "error"));
+    CHECK((*h.last(1, "error"))["code"] == "duplicate");
+    CHECK(h.queue(1).m_items.size() == 3);
+
+    h.send(1, {{"type", "queue_add"}, {"items", {harness_t::item("https://a/3.mp4")}}, {"unique", true}, {"mode", "play"}});
+    CHECK(h.queue(1).m_items.size() == 3);
+    CHECK(h.playback(1).m_timeline.m_item_id == h.queue(1).m_items[2].m_id);
+}
+
+TEST_CASE("browser extension does not take part in synchronization or presence") {
+    harness_t h;
+    h.connect(1, "Аня");
+    const std::string room = h.create_room(1, {{"visibility", "public"}});
+    h.connect(10, "ext");
+    const companion_t c = pair(h, 10, request_code(h, 1));
+    auth(h, 10, c);
+
+    h.send(10, {{"type", "queue_add"}, {"items", {harness_t::item("https://a/1.mp4")}}});
+    const playback_t loading = h.playback(1);
+    CHECK(loading.m_hold == hold_t::loading);
+    h.report(1, "ready", loading);
+    CHECK(h.playback(1).m_hold == hold_t::none);
+    CHECK_FALSE(h.playback(1).m_timeline.m_paused);
+
+    h.connect(3, "guest");
+    h.send(3, {{"type", "list_rooms"}});
+    REQUIRE(h.last(3, "room_list"));
+    CHECK((*h.last(3, "room_list"))["rooms"][0]["members"] == 1);
+
+    h.send(10, {{"type", "status"}, {"status", {{"state", "ready"}, {"item", ""}, {"pos", 0}, {"rev", 0}}}});
+    CHECK((*h.last(10, "error"))["code"] == "permission_denied");
+    h.send(10, {{"type", "claim_owner"}, {"key", "x"}});
+    CHECK(h.count(10, "error") == 2);
+    h.send(1, {{"type", "transfer_owner"}, {"member", c.m_member}});
+    CHECK((*h.last(1, "error"))["code"] == "permission_denied");
+
+    h.send(1, {{"type", "leave_room"}});
+    h.connect(4, "Вера");
+    h.join(4, room);
+    const json_t* newcomer = h.last(4, "joined");
+    std::string owner;
+    for (const auto& m : (*newcomer)["snapshot"]["members"]) {
+        if (m["role"] == "owner") {
+            owner = m["id"].get<std::string>();
+        }
+    }
+    CHECK(owner == (*newcomer)["member_id"].get<std::string>());
+}
+
+TEST_CASE("browser extension follows permission changes, kick and self-revocation") {
+    harness_t h;
+    h.connect(1, "Аня");
+    const std::string room = h.create_room(1, {{"everyone_controls", false}});
+    h.connect(2, "Борис");
+    h.join(2, room);
+    h.connect(10, "ext");
+    const companion_t c = pair(h, 10, request_code(h, 2));
+    auth(h, 10, c);
+
+    h.send(10, {{"type", "queue_add"}, {"items", {harness_t::item("https://a/1.mp4")}}, {"seq", 1}});
+    CHECK((*h.last(10, "error"))["code"] == "permission_denied");
+    h.send(1, {{"type", "set_permissions"}, {"member", c.m_member}, {"perms", {{"control", false}, {"queue", true}}}});
+    h.send(10, {{"type", "queue_add"}, {"items", {harness_t::item("https://a/1.mp4")}}, {"request_id", "a"}});
+    CHECK(h.last(10, "ack"));
+
+    h.send(1, {{"type", "kick"}, {"member", c.m_member}});
+    CHECK(h.last(10, "kicked"));
+    CHECK_FALSE(member_json(h, 1, c.m_member));
+    h.connect(11, "ext");
+    auth(h, 11, c);
+    CHECK((*h.last(11, "error"))["code"] == "unauthorized");
+
+    h.connect(12, "ext");
+    const companion_t c2 = pair(h, 12, request_code(h, 2));
+    auth(h, 12, c2);
+    h.send(12, {{"type", "companion_revoke"}});
+    CHECK(h.last(12, "left"));
+    CHECK_FALSE(member_json(h, 1, c2.m_member));
+    auth(h, 12, c2);
+    CHECK((*h.last(12, "error"))["code"] == "unauthorized");
+}
+
+TEST_CASE("browser extension access cannot be used through resume and expires when unused") {
+    service_config_t config;
+    config.m_companion_idle_ttl_ms = 60'000;
+    harness_t h(config);
+    h.connect(1, "Аня");
+    const std::string room = h.create_room(1);
+    h.connect(10, "ext");
+    const companion_t c = pair(h, 10, request_code(h, 1));
+
+    h.send(10, {{"type", "resume"}, {"room", room}, {"member_id", c.m_member}, {"token", ""}});
+    CHECK((*h.last(10, "error"))["code"] == "resume_failed");
+    h.send(10, {{"type", "companion_auth"}, {"room", room}, {"member_id", c.m_member}, {"token", "bad"}});
+    CHECK((*h.last(10, "error"))["code"] == "unauthorized");
+
+    h.advance_ms(50'000);
+    auth(h, 10, c);
+    REQUIRE(h.last(10, "joined"));
+    h.send(10, {{"type", "leave_room"}});
+    CHECK(member_json(h, 1, c.m_member));
+    h.advance_ms(50'000);
+    CHECK(member_json(h, 1, c.m_member));
+    h.advance_ms(20'000);
+    CHECK_FALSE(member_json(h, 1, c.m_member));
+    auth(h, 10, c);
+    CHECK((*h.last(10, "error"))["code"] == "unauthorized");
+}
+
+TEST_CASE("pairing codes expire and wrong codes are rate limited") {
+    service_config_t config;
+    config.m_pairing_code_ttl_ms = 10'000;
+    harness_t h(config);
+    h.connect(1, "Аня");
+    h.create_room(1);
+    const std::string code = request_code(h, 1);
+    h.advance_ms(11'000);
+    h.connect(10, "ext");
+    h.send(10, {{"type", "companion_pair"}, {"code", code}});
+    CHECK((*h.last(10, "error"))["code"] == "unauthorized");
+    for (int i = 0; i < 6; ++i) {
+        h.send(10, {{"type", "companion_pair"}, {"code", "0000-0000"}});
+    }
+    CHECK((*h.last(10, "error"))["code"] == "rate_limited");
+}
+
+TEST_CASE("browser extension access of a persistent room survives a server restart") {
+    service_config_t config;
+    config.m_persistent_rooms = {persistent_room_t{"main", "Main"}};
+    std::vector<companion_record_t> saved;
+    companion_t c;
+    {
+        harness_t h(config);
+        h.m_service.set_companion_listener(
+            [&](const std::string& room, const std::vector<companion_record_t>& records) {
+                CHECK(room == "main");
+                saved = records;
+            });
+        h.connect(1, "Аня");
+        h.join(1, "main");
+        h.connect(10, "ext");
+        c = pair(h, 10, request_code(h, 1));
+        REQUIRE(saved.size() == 1);
+        CHECK(saved[0].m_member_id == c.m_member);
+        CHECK(saved[0].m_token_hash.size() == 64);
+        CHECK(saved[0].m_token_hash != c.m_token);
+        auto parsed = parse_companion_record(to_json(saved[0]));
+        REQUIRE(parsed);
+        CHECK(*parsed == saved[0]);
+    }
+    config.m_persistent_rooms[0].m_companions = saved;
+    harness_t h(config);
+    h.connect(10, "ext");
+    auth(h, 10, c);
+    REQUIRE(h.last(10, "joined"));
+    h.connect(1, "Аня");
+    h.join(1, "main");
+    CHECK((*h.last(1, "joined"))["member_id"] != c.m_member);
+    for (const auto& m : (*h.last(1, "joined"))["snapshot"]["members"]) {
+        if (m["id"] == (*h.last(1, "joined"))["member_id"]) {
+            CHECK(m["role"] == "owner");
+        }
+    }
 }

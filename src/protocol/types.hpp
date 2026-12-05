@@ -34,6 +34,9 @@ inline constexpr double k_max_rate = 4.0;
 inline constexpr double k_max_dim = 0.95;
 inline constexpr size_t k_asset_id = 64;
 inline constexpr size_t k_max_origin = 512;
+inline constexpr size_t k_max_request_id = 64;
+inline constexpr size_t k_max_pairing_code = 32;
+inline constexpr size_t k_max_companion_token = 128;
 } // namespace limits
 
 enum class visibility_t { public_room, private_room };
@@ -59,6 +62,7 @@ struct member_t {
     role_t m_role = role_t::member;
     permissions_t m_perms;
     bool m_connected = true;
+    bool m_companion = false;
     bool operator==(const member_t&) const = default;
 };
 
@@ -173,6 +177,9 @@ inline constexpr std::string_view k_limit = "limit";
 inline constexpr std::string_view k_resume_failed = "resume_failed";
 inline constexpr std::string_view k_server_full = "server_full";
 inline constexpr std::string_view k_not_found = "not_found";
+inline constexpr std::string_view k_unauthorized = "unauthorized";
+inline constexpr std::string_view k_token_expired = "token_expired";
+inline constexpr std::string_view k_duplicate = "duplicate";
 } // namespace error_code
 
 } // namespace ph::protocol

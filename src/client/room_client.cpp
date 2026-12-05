@@ -86,6 +86,10 @@ std::string make_invite_link(std::string_view server, std::string_view room) {
     return std::format("pshonhub://join?server={}&room={}", url_encode(server), room);
 }
 
+std::string make_companion_link(std::string_view server, std::string_view code) {
+    return std::format("pshonhub://pair?server={}&code={}", url_encode(server), url_encode(code));
+}
+
 room_client_t::room_client_t(callbacks_t callbacks) : m_callbacks(std::move(callbacks)) {}
 
 room_client_t::~room_client_t() {
@@ -386,7 +390,15 @@ void room_client_t::handle_message(const std::string& text) {
                 m_room.m_settings = std::move(*s);
             }
         }
+    } else if (type == msg::k_companion_code) {
+        field_reader_t r(j);
+        const std::string code = r.string("code", limits::k_max_pairing_code);
+        const int64_t expires_in = r.integer("expires_in", 1, 24 * 3600);
+        if (r.ok()) {
+            m_companion_code = {code, time::steady_us() + expires_in * 1'000'000};
+        }
     } else if (type == msg::k_kicked || type == msg::k_left) {
+        m_companion_code = {};
         reset_room();
         if (m_callbacks.m_on_left) {
             m_callbacks.m_on_left(type == msg::k_kicked ? "kicked" : "left");
@@ -642,6 +654,13 @@ void room_client_t::claim_owner(const std::string& key) {
     json_t m = make_message(msg::k_claim_owner);
     m["key"] = key;
     send(m);
+}
+
+void room_client_t::request_companion_code() {
+    m_companion_code = {};
+    json_t j = make_message(msg::k_companion_code);
+    j["seq"] = next_seq();
+    send(std::move(j));
 }
 
 void room_client_t::kick(const std::string& member_id) {

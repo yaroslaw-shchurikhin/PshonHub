@@ -81,6 +81,25 @@ PBKDF2-SHA256 и сообщает участникам лишь факт нал�
 | `queue_shuffle` | сообщение `queue_shuffle` |
 | `repeat` | сообщение `set_repeat` и поле `repeat` в `settings` |
 | `skip_sponsors` | поле `skip_sponsors` в `update_settings` и `settings` |
+| `companion` | расширение браузера: `companion_code`, `companion_pair`, `companion_auth`, `companion_revoke`, поле `companion` у участника |
+| `request_id` | поле `request_id` в командах комнаты, ответ `ack`, флаг `unique` у `queue_add` |
+
+**Расширение браузера.** Участник отправляет `companion_code` и получает `companion_code` {`code`
+(`XXXX-XXXX`, Crockford Base32), `expires_in`}. Код одноразовый, действует 5 минут. Расширение отправляет
+`companion_pair` {`code`} и получает `companion_token` {`room`, `room_name`, `member_id`, `name`, `token`,
+`expires_in`}. Сервер добавляет в комнату участника с `companion: true` и правами выдавшего код. Дальше
+расширение входит через `companion_auth` {`room`, `member_id`, `token`} и получает `joined`. Такой участник
+всегда `connected: false`, не участвует в синхронизации и не становится владельцем. Ему доступны только
+`queue_*`, `play`, `pause`, `seek`, `set_rate`, `set_repeat`, `leave_room`, `companion_revoke`.
+`companion_revoke` отзывает доступ (ответ `left`); `kick` владельца тоже отзывает доступ. Сервер хранит
+SHA-256 токена; доступ истекает через 30 дней без подключений. Ввод кода: ≤ 10 попыток в минуту с IP,
+не больше 20 расширений в комнате. Ошибки: `unauthorized`, `token_expired`, `rate_limited`, `limit`.
+
+**Идентификатор запроса.** Команда комнаты с `request_id` (≤ 64 Б) получает ответ `ack` {`request_id`,
+`seq`?, `items`?, `existing`?}. Повтор того же `request_id` не выполняется: сервер отвечает `ack` с
+`duplicate: true`. `queue_add` с `unique: true` не добавляет элементы с теми же `source` и `locator`, что
+уже в очереди (их id — в `existing`); если добавить нечего — ошибка `duplicate`, а для `mode: "play"` при
+праве `control` включается имеющийся элемент.
 
 **Мгновенное добавление.** Получение сведений о видео (yt-dlp) занимает секунды, поэтому клиент сразу
 отправляет `queue_add` с заготовкой: `source`, `locator` и, если можно, `thumbnail`, без заголовка (сервер
@@ -186,7 +205,8 @@ Content-Type игнорируются), размер ≤ 10 МБ, сторона
 ## Коды ошибок
 
 `bad_message`, `unsupported_protocol`, `not_in_room`, `room_not_found`, `wrong_password`, `room_full`,
-`permission_denied`, `stale`, `rate_limited`, `limit`, `resume_failed`, `server_full`, `not_found`.
+`permission_denied`, `stale`, `rate_limited`, `limit`, `resume_failed`, `server_full`, `not_found`,
+`unauthorized`, `token_expired`, `duplicate`.
 
 ## Версионирование
 

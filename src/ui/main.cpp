@@ -1069,6 +1069,31 @@ void application_t::selftest_step(int64_t now_ms) {
         break;
     case 24:
         if (elapsed > 300) {
+            m_main_state.m_tab = ui::sidebar_tab_t::members;
+            m_main_state.m_companion_open = true;
+            m_app->room().request_companion_code();
+            next();
+        }
+        break;
+    case 25:
+        if (elapsed > 1000) {
+            ImGui::SetCurrentContext(m_main.m_imgui);
+            if (ImGui::GetCurrentContext()->OpenPopupStack.Size == 0) {
+                fail("companion dialog did not open");
+                break;
+            }
+            if (m_app->room().companion_code().m_code.empty()) {
+                fail("companion code was not received");
+                break;
+            }
+            shot(false, "11-companion.png");
+            next("companion dialog captured");
+        }
+        break;
+    case 26:
+        if (elapsed > 300) {
+            ImGui::SetCurrentContext(m_main.m_imgui);
+            ImGui::ClosePopupToLevel(0, false);
             m_main_state.m_tab = ui::sidebar_tab_t::queue;
             t.m_step = 100;
         }

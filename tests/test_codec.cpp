@@ -157,3 +157,23 @@ TEST_CASE("repeat and sponsor skipping settings: round trip and older servers") 
     CHECK(parse_repeat("all") == repeat_t::all);
     CHECK_FALSE(parse_repeat(""));
 }
+
+TEST_CASE("browser extension member: round trip and older servers") {
+    member_t m;
+    m.m_id = "m3";
+    m.m_name = "Аня (браузер)";
+    m.m_connected = false;
+    m.m_companion = true;
+    const json_t j = to_json(m);
+    CHECK(j["companion"] == true);
+    auto parsed = parse_member(j);
+    REQUIRE(parsed);
+    CHECK(*parsed == m);
+
+    m.m_companion = false;
+    CHECK_FALSE(to_json(m).contains("companion"));
+    json_t old = to_json(m);
+    auto plain = parse_member(old);
+    REQUIRE(plain);
+    CHECK_FALSE(plain->m_companion);
+}

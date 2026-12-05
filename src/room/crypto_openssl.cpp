@@ -83,6 +83,14 @@ crypto_t make_openssl_crypto() {
         return constant_time_equal(derive(password, parts[2], iterations), parts[3]);
     };
     crypto.m_constant_time_equal = constant_time_equal;
+    crypto.m_hash_token = [](std::string_view token) {
+        unsigned char digest[EVP_MAX_MD_SIZE];
+        unsigned int size = 0;
+        if (EVP_Digest(token.data(), token.size(), digest, &size, EVP_sha256(), nullptr) != 1) {
+            throw std::runtime_error("SHA-256 failed");
+        }
+        return to_hex(digest, size);
+    };
     return crypto;
 }
 
