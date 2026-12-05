@@ -18,14 +18,20 @@ namespace ph::room {
 
 using session_id_t = uint64_t;
 
-// Сохраняемое состояние постоянной комнаты: настройки (фон, повтор, политика и т. д.) и хеш пароля.
-// Очередь и воспроизведение не сохраняются. Ключ владельца хранится отдельно (owner_key_listener_t).
+// Сохраняемое состояние постоянной комнаты: настройки (фон, повтор, политика и т. д.), хеш пароля,
+// очередь и позиция текущего элемента. Ключ владельца хранится отдельно (owner_key_listener_t).
 struct persistent_state_t {
     protocol::room_settings_t m_settings;
     std::string m_password_hash;
     // Название из --room на момент сохранения: если администратор его сменил, побеждает --room,
     // иначе — название, заданное владельцем.
     std::string m_configured_name;
+    // Очередь без added_by: после перезапуска участники получают новые id, и чужие элементы
+    // не должны стать «своими» для нового участника с тем же id.
+    protocol::queue_t m_queue;
+    std::string m_current_item; // пусто — ничего не выбрано
+    double m_position = 0;      // позиция текущего элемента на момент сохранения, с
+    double m_rate = 1.0;
     bool operator==(const persistent_state_t&) const = default;
 };
 
@@ -45,7 +51,9 @@ struct persistent_room_t {
 
 // Вызывается при смене ключа владельца постоянной комнаты, чтобы транспорт сохранил хеш на диск.
 using owner_key_listener_t = std::function<void(const std::string& room_id, const std::string& key_hash)>;
-// Вызывается при смене настроек постоянной комнаты, чтобы транспорт сохранил их на диск.
+// Вызывается при смене настроек, очереди или воспроизведения постоянной комнаты, чтобы транспорт
+// сохранил состояние на диск. Настройки сохраняются сразу, очередь и позиция — не чаще раза в
+// k_state_save_debounce_ms и раз в k_state_save_playing_ms во время воспроизведения.
 using state_listener_t = std::function<void(const std::string& room_id, const persistent_state_t& state)>;
 
 struct service_config_t {
@@ -65,6 +73,8 @@ struct service_config_t {
     int64_t m_buffering_hold_timeout_ms = 20'000;
     int64_t m_start_lead_ms = 400;  // запланированный старт с упреждением, чтобы все начали одновременно
     int64_t m_status_broadcast_interval_ms = 2000;
+    int64_t m_state_save_debounce_ms = 2000;    // очередь/воспроизведение постоянной комнаты изменились
+    int64_t m_state_save_playing_ms = 30'000;   // позиция идёт — сохраняем и без изменений
     double m_ended_tolerance = 5.0; // сек: отчёт о конце принимается, если ожидаемая позиция близка к концу
 };
 
@@ -113,6 +123,8 @@ public:
 
     std::vector<outbound_t> take_outbound();
     std::vector<session_id_t> take_closures();
+    // Сохранить состояние всех постоянных комнат сейчас (при остановке сервера).
+    void flush_state(int64_t now_us);
 
     // Хранилище ресурсов внедряется: на сервере — файлы на диске, в локальном режиме — кэш клиента.
     // Восстановленный фон постоянной комнаты, файла которого больше нет, сбрасывается здесь же.

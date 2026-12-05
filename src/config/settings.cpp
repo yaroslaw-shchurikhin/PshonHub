@@ -72,6 +72,7 @@ std::string serialize(const settings_t& s) {
         {"max_height", s.m_max_height},
         {"prefer_av1", s.m_prefer_av1},
         {"hwdec", s.m_hwdec},
+        {"video_off_when_hidden", s.m_video_off_when_hidden},
         {"subtitle_language", s.m_subtitle_language},
         {"library_folders", s.m_library_folders},
         {"youtube_auth_browser", s.m_youtube_auth_browser},
@@ -134,6 +135,7 @@ settings_t deserialize(std::string_view text) {
     read(j, "max_height", s.m_max_height);
     read(j, "prefer_av1", s.m_prefer_av1);
     read(j, "hwdec", s.m_hwdec);
+    read(j, "video_off_when_hidden", s.m_video_off_when_hidden);
     read(j, "subtitle_language", s.m_subtitle_language);
     read(j, "library_folders", s.m_library_folders);
     read(j, "youtube_auth_browser", s.m_youtube_auth_browser);

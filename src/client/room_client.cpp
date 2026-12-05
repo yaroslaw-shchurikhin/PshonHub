@@ -169,7 +169,8 @@ void room_client_t::reset_room() {
 void room_client_t::on_open() {
     json_t hello = make_message(msg::k_hello);
     hello["protocol"] = k_protocol_version;
-    hello["client"] = "pshonhub/0.2";
+    // Версия видна в списке участников: владелец замечает тех, кто не обновился.
+    hello["client"] = "pshonhub/" PH_APP_VERSION;
     hello["name"] = m_display_name;
     m_transport->send(serialize(hello));
 }
@@ -385,6 +386,13 @@ void room_client_t::handle_message(const std::string& text) {
             if (auto s = parse_room_settings(j["settings"])) {
                 m_room.m_settings = std::move(*s);
             }
+        }
+    } else if (type == msg::k_reload) {
+        field_reader_t r(j);
+        const std::string item = r.string("item", limits::k_max_id);
+        const std::string by = r.string("by", limits::k_max_id, false);
+        if (r.ok()) {
+            m_reload = {m_reload.m_serial + 1, item, by};
         }
     } else if (type == msg::k_kicked || type == msg::k_left) {
         reset_room();
@@ -611,6 +619,15 @@ void room_client_t::set_repeat(repeat_t mode) {
     json_t m = make_message(msg::k_set_repeat);
     m["mode"] = to_string(mode);
     send(m);
+}
+
+void room_client_t::reload_all() {
+    if (m_room.m_playback.m_timeline.m_item_id.empty()) {
+        return;
+    }
+    json_t m = make_message(msg::k_reload);
+    m["item"] = m_room.m_playback.m_timeline.m_item_id;
+    send(std::move(m));
 }
 
 bool room_client_t::server_supports(std::string_view feature) const {

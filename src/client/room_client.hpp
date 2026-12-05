@@ -91,6 +91,17 @@ public:
     void set_repeat(protocol::repeat_t mode);
     // Совместимое расширение протокола, которое назвал сервер в welcome ("queue_update", ...).
     bool server_supports(std::string_view feature) const;
+    // Перезагрузить текущий элемент у всех участников (расширение "reload"; право управления).
+    void reload_all();
+
+    // Последний запрос перезагрузки от сервера: номер растёт с каждым запросом, контроллер
+    // воспроизведения сравнивает его с обработанным.
+    struct reload_request_t {
+        uint64_t m_serial = 0;
+        std::string m_item_id;
+        std::string m_by; // id участника, который нажал «Перезагрузить у всех»
+    };
+    const reload_request_t& reload_request() const { return m_reload; }
 
     void update_settings(const protocol::json_t& changes);
     void set_permissions(const std::string& member_id, const protocol::permissions_t& perms);
@@ -157,6 +168,7 @@ private:
     std::string m_token;
     protocol::room_snapshot_t m_room;
     std::optional<protocol::json_t> m_pending_room_request; // выполнить после welcome
+    reload_request_t m_reload;
     std::string m_last_close_reason;
 };
 

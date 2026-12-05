@@ -226,6 +226,7 @@ private:
     void save_geometry();
     int compute_timeout_ms();
     void selftest_step(int64_t now_ms);
+    void update_video_decoding(bool video_visible, int64_t now_ms);
     void save_screenshot(const std::string& path, int width, int height);
 
     // Самотест: сценарий без участия пользователя со снимками окон (для проверки и CI).
@@ -237,6 +238,7 @@ private:
         int64_t m_step_at_ms = 0;
         uint64_t m_generation = 0;
         double m_position = 0;
+        std::string m_hwdec; // декодер до сворачивания: после возврата видео должен быть тем же
         bool m_failed = false;
         std::vector<std::string> m_report;
         std::string m_saved_auth_browser;
@@ -263,6 +265,10 @@ private:
     bool m_in_frame = false;
     int m_last_video_w = 0;
     int m_last_video_h = 0;
+    // Видео нигде не видно с этого момента (0 — видно). Выключается не сразу: переключение между
+    // окнами и короткое сворачивание не должны дёргать видеодорожку.
+    int64_t m_video_hidden_since_ms = 0;
+    int64_t m_video_off_delay_ms = 10'000;
 };
 
 bool application_t::init() {
@@ -568,6 +574,22 @@ void application_t::process_event(const SDL_Event& e) {
     target->touch(now_ms);
 }
 
+void application_t::update_video_decoding(bool video_visible, int64_t now_ms) {
+    const auto& st = m_app->player().status();
+    if (video_visible || !m_app->settings().m_video_off_when_hidden) {
+        m_video_hidden_since_ms = 0;
+        if (!st.m_video_enabled) {
+            m_app->playback().set_video_enabled(true, time::steady_us());
+        }
+        return;
+    }
+    if (m_video_hidden_since_ms == 0) {
+        m_video_hidden_since_ms = now_ms;
+    } else if (st.m_video_enabled && st.m_has_media && now_ms - m_video_hidden_since_ms >= m_video_off_delay_ms) {
+        m_app->playback().set_video_enabled(false, time::steady_us());
+    }
+}
+
 int application_t::compute_timeout_ms() {
     const int64_t now_us = time::steady_us();
     const int64_t now_ms = now_us / 1000;
@@ -703,6 +725,7 @@ void application_t::frame() {
 
     window_t& video_window = m_pip_open ? m_pip : m_main;
     const bool video_visible = video_window.visible() && !(m_pip_open && !m_pip.m_imgui);
+    update_video_decoding(video_visible, now_ms);
     if (m_app->player().frame_pending()) {
         SDL_GL_MakeCurrent(video_window.m_window, m_gl);
         if (video_visible && m_video_request.x > 0) {
@@ -742,6 +765,7 @@ int application_t::run(int argc, char** argv) {
             m_selftest.emplace();
             m_selftest->m_dir = utf8_to_path(argv[++i]);
             m_selftest->m_url = "https://www.youtube.com/watch?v=aqz-KE-bpKQ";
+            m_video_off_delay_ms = 500;
         } else if (arg == "--selftest-url" && i + 1 < argc && m_selftest) {
             m_selftest->m_url = argv[++i];
         } else if (arg == "--selftest-server" && i + 1 < argc && m_selftest) {
@@ -1070,7 +1094,64 @@ void application_t::selftest_step(int64_t now_ms) {
     case 24:
         if (elapsed > 300) {
             m_main_state.m_tab = ui::sidebar_tab_t::queue;
+            next();
+        }
+        break;
+    case 25:
+        // Свёрнутое окно: видео выключается, звук (позиция) идёт, поток не перезагружается.
+        SDL_MinimizeWindow(m_main.m_window);
+        t.m_generation = st.m_load_generation;
+        t.m_hwdec = st.m_hwdec;
+        t.m_position = st.position_now(time::steady_us());
+        next("main window minimized");
+        break;
+    case 26:
+        if (!st.m_video_enabled) {
+            const double pos = st.position_now(time::steady_us());
+            if (elapsed < 2500) {
+                break; // пусть позиция пройдёт заметно без видео
+            }
+            if (pos < t.m_position + 1.5) {
+                fail(std::format("position did not advance without video ({:.2f} -> {:.2f})", t.m_position, pos));
+                break;
+            }
+            SDL_RestoreWindow(m_main.m_window);
+            t.m_position = pos;
+            next(std::format("video off while minimized, position {:.2f}", pos));
+        } else if (elapsed > 5000) {
+            if (m_main.visible()) {
+                // Без оконного менеджера (Xvfb в CI) окно не сворачивается — проверять нечего.
+                log::info("selftest", "window was not minimized by the system, video-off check skipped");
+                t.m_step = 100;
+            } else {
+                fail("video stayed enabled in a minimized window");
+            }
+        }
+        break;
+    case 27:
+        if (st.m_video_enabled && m_main.visible() && st.m_width > 0 && st.m_started && !st.m_seeking &&
+            elapsed > 1500) {
+            const double pos = st.position_now(time::steady_us());
+            if (st.m_load_generation != t.m_generation) {
+                fail("stream was reloaded when the video came back");
+            } else if (pos < t.m_position) {
+                fail(std::format("position went back after restore ({:.2f} -> {:.2f})", t.m_position, pos));
+            } else {
+                shot(false, "11-restored.png");
+                next(std::format("video back after restore, {}x{}, position {:.2f}", st.m_width, st.m_height, pos));
+            }
+        } else if (elapsed > 10'000) {
+            fail(std::format("video did not come back (enabled={}, visible={}, {}x{})", st.m_video_enabled,
+                             m_main.visible(), st.m_width, st.m_height));
+        }
+        break;
+    case 28:
+        // mpv сообщает декодер вернувшегося видео не сразу.
+        if (st.m_hwdec == t.m_hwdec && elapsed > 800) {
+            log::info("selftest", "decoder after restore: {}", st.m_hwdec.empty() ? "-" : st.m_hwdec);
             t.m_step = 100;
+        } else if (elapsed > 10'000) {
+            fail(std::format("decoder changed after restore: {} -> {}", t.m_hwdec, st.m_hwdec));
         }
         break;
     default:

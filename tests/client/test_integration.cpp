@@ -70,6 +70,7 @@ public:
     void set_audio_track(int64_t) override {}
     void set_subtitle_track(int64_t) override {}
     void add_subtitle(const media::subtitle_option_t&) override {}
+    void set_video_enabled(bool enabled) override { m_status.m_video_enabled = enabled; }
 
     void process_events() override {
         const int64_t now = time::steady_us();
@@ -437,6 +438,77 @@ TEST_CASE("stream failing mid-playback fetches new links and reloads at the curr
                        std::chrono::seconds(8), tick));
     CHECK(solo.m_player.position() >= before); // не с начала видео
     CHECK(solo.m_controller.phase() == client::local_phase_t::ready);
+}
+
+TEST_CASE("reload for everyone: both clients fetch new links and continue together") {
+    io_thread_t server_io;
+    io_thread_t client_io;
+    server::server_config_t config;
+    config.m_listen_address = "127.0.0.1";
+    config.m_port = 0;
+    std::unique_ptr<server::ws_server_t> server;
+    uint16_t port = 0;
+    server_io.run_sync([&] {
+        server = std::make_unique<server::ws_server_t>(server_io.io(), config);
+        port = server->start();
+    });
+    REQUIRE(port != 0);
+    const std::string url = "ws://127.0.0.1:" + std::to_string(port) + "/ws";
+
+    task_queue_t main;
+    worker_pool_t pool(2);
+    media::source_registry_t registry;
+    auto source = std::make_unique<fake_source_t>();
+    auto* fake = source.get();
+    registry.add(std::move(source));
+    participant_t alice(main, registry, pool);
+    participant_t bob(main, registry, pool);
+    const auto tick_all = [&] {
+        alice.tick();
+        bob.tick();
+    };
+    for (auto* p : {&alice, &bob}) {
+        p->m_room.connect(url, [&](client::transport_t::callbacks_t cb) {
+            return client::make_ws_transport(client_io.io(), main, url, std::nullopt, std::move(cb));
+        }, p == &alice ? "Alice" : "Bob");
+    }
+    alice.m_room.create_room({});
+    REQUIRE(pump_until(main, [&] { return alice.m_room.in_room(); }, std::chrono::seconds(5), tick_all));
+    bob.m_room.join_room(alice.m_room.room().m_room_id, {});
+    REQUIRE(pump_until(main, [&] { return bob.m_room.in_room() && bob.m_room.clock_synced(); },
+                       std::chrono::seconds(5), tick_all));
+    CHECK(alice.m_room.server_supports("reload"));
+    // Участники видят версию программы друг друга.
+    REQUIRE(alice.m_room.member(bob.m_room.member_id()));
+    CHECK(alice.m_room.member(bob.m_room.member_id())->m_client == "pshonhub/" PH_APP_VERSION);
+
+    media_item_t item;
+    item.m_source = "fake";
+    item.m_locator = "fake:movie";
+    item.m_duration = 600;
+    alice.m_room.queue_add({item}, "end");
+    REQUIRE(pump_until(main, [&] { return alice.m_player.playing() && bob.m_player.playing() &&
+                                          alice.m_player.position() > 1.0; },
+                       std::chrono::seconds(8), tick_all));
+    const auto resolved = fake->resolved().size();
+    const int alice_loads = alice.m_player.m_loads;
+    const int bob_loads = bob.m_player.m_loads;
+    const double before = alice.m_player.position();
+
+    alice.m_room.reload_all();
+    // Оба заново получают поток (кэш ссылок сброшен), загружают его и продолжают вместе.
+    REQUIRE(pump_until(main, [&] {
+        return fake->resolved().size() >= resolved + 2 && alice.m_player.m_loads > alice_loads &&
+               bob.m_player.m_loads > bob_loads && alice.m_player.playing() && bob.m_player.playing();
+    }, std::chrono::seconds(10), tick_all));
+    pump_until(main, [] { return false; }, std::chrono::milliseconds(600), tick_all);
+    CHECK(alice.m_player.position() >= before); // с той же позиции, не с начала
+    CHECK(std::abs(alice.m_player.position() - bob.m_player.position()) < 0.1);
+
+    alice.m_room.disconnect();
+    bob.m_room.disconnect();
+    server_io.run_sync([&] { server->stop(); });
+    server_io.run_sync([&] { server.reset(); });
 }
 
 TEST_CASE("placeholder item gets its metadata later through queue_update") {

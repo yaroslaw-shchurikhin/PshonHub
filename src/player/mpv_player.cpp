@@ -325,6 +325,17 @@ void mpv_player_t::set_muted(bool muted) {
     set_flag("mute", muted);
 }
 
+void mpv_player_t::set_video_enabled(bool enabled) {
+    if (m_status.m_video_enabled == enabled) {
+        return;
+    }
+    m_status.m_video_enabled = enabled;
+    // vid — параметр выбора дорожки: «no» сохраняется и для следующих файлов, «auto» возвращает
+    // видео; при возврате mpv сам перематывает видео к текущей позиции звука.
+    set_string("vid", enabled ? "auto" : "no");
+    log::info(k_log, "video track {}", enabled ? "enabled" : "disabled while hidden");
+}
+
 void mpv_player_t::set_audio_track(int64_t id) {
     if (m_mpv) {
         mpv_set_property_async(m_mpv, 0, "aid", MPV_FORMAT_INT64, &id);

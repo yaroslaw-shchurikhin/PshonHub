@@ -157,3 +157,29 @@ TEST_CASE("repeat and sponsor skipping settings: round trip and older servers") 
     CHECK(parse_repeat("all") == repeat_t::all);
     CHECK_FALSE(parse_repeat(""));
 }
+
+TEST_CASE("member client version and status error: round trip and older peers") {
+    member_t member;
+    member.m_id = "m1";
+    member.m_name = "Аня";
+    member.m_client = "pshonhub/0.4.1";
+    auto parsed = parse_member(to_json(member));
+    REQUIRE(parsed);
+    CHECK(*parsed == member);
+    // Старый сервер поля не присылает.
+    member.m_client.clear();
+    CHECK_FALSE(to_json(member).contains("client"));
+    REQUIRE(parse_member(to_json(member)));
+    CHECK_FALSE(parse_member(json_t{{"id", "m1"}, {"name", "x"}, {"role", "member"}, {"perms", {{"control", true}, {"queue", true}}},
+                                    {"client", std::string(limits::k_max_client + 1, 'v')}}));
+
+    member_status_t status;
+    status.m_member_id = "m1";
+    status.m_state = member_state_t::error;
+    status.m_error = "Видео недоступно";
+    auto st = parse_member_status(to_json(status));
+    REQUIRE(st);
+    CHECK(*st == status);
+    status.m_error.clear();
+    CHECK_FALSE(to_json(status).contains("error"));
+}

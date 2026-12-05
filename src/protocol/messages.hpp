@@ -34,6 +34,7 @@ inline constexpr std::string_view k_set_permissions = "set_permissions";
 inline constexpr std::string_view k_transfer_owner = "transfer_owner";
 inline constexpr std::string_view k_kick = "kick";
 inline constexpr std::string_view k_claim_owner = "claim_owner";
+inline constexpr std::string_view k_reload = "reload"; // и клиент -> сервер, и сервер -> клиент
 
 // сервер -> клиент
 inline constexpr std::string_view k_welcome = "welcome";

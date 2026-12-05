@@ -46,6 +46,7 @@ public:
     void set_speed(double speed) override;
     void set_volume(double volume) override;
     void set_muted(bool muted) override;
+    void set_video_enabled(bool enabled) override;
     void set_audio_track(int64_t id) override;
     void set_subtitle_track(int64_t id) override;
     void add_subtitle(const media::subtitle_option_t& subtitle) override;

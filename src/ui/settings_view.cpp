@@ -178,6 +178,11 @@ void tab_playback(app_t& app, main_ui_state_t& state) {
     }
     const auto& st = app.player().status();
     text_dim(std::format("Сейчас: {}", st.m_hwdec.empty() ? "нет видео" : st.m_hwdec == "no" ? "программное" : st.m_hwdec));
+    if (setting_toggle("##video_off_hidden", "Не декодировать видео в свёрнутом окне", &s.m_video_off_when_hidden,
+                       "Пока окно свёрнуто (и PiP закрыт), видео не загружается и не декодируется — звук идёт "
+                       "дальше. Экономит батарею и трафик; при разворачивании видео возвращается за доли секунды.")) {
+        app.save_settings();
+    }
     ImGui::Dummy(ImVec2(0, scaled(tok::space_sm)));
     section_title("Локальные файлы");
     ImGui::PushTextWrapPos(0);

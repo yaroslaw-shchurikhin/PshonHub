@@ -837,3 +837,226 @@ TEST_CASE("owner toggles sponsor skipping for the room") {
     REQUIRE(settings);
     CHECK(settings->m_skip_sponsors);
 }
+
+TEST_CASE("member list shows the client version from hello") {
+    harness_t h;
+    REQUIRE(h.m_service.connect(1, "10.0.0.1", h.m_now_us));
+    h.send(1, {{"type", "hello"}, {"protocol", 1}, {"name", "Аня"}, {"client", "pshonhub/0.4.1<script>"}});
+    const auto room = h.create_room(1);
+    auto members = (*h.last(1, "joined"))["snapshot"]["members"];
+    REQUIRE(members.size() == 1);
+    CHECK(members[0]["client"] == "pshonhub/0.4.1script"); // лишние символы отброшены
+    // Клиент без версии (старый) — поля нет.
+    h.connect(2);
+    h.join(2, room);
+    members = (*h.last(1, "members"))["members"];
+    REQUIRE(members.size() == 2);
+    CHECK_FALSE(members[1].contains("client"));
+
+    // Обновился и вернулся в комнату тем же членством — версия новая.
+    const auto joined = *h.last(1, "joined");
+    h.m_service.disconnect(1, h.m_now_us);
+    REQUIRE(h.m_service.connect(3, "10.0.0.1", h.m_now_us));
+    h.send(3, {{"type", "hello"}, {"protocol", 1}, {"name", "Аня"}, {"client", "pshonhub/0.5.0"}});
+    h.send(3, {{"type", "resume"}, {"room", room}, {"member_id", joined["member_id"]}, {"token", joined["token"]}});
+    members = (*h.last(2, "members"))["members"];
+    CHECK(members[0]["client"] == "pshonhub/0.5.0");
+}
+
+TEST_CASE("member status carries the error text to other members") {
+    harness_t h;
+    h.connect(1);
+    h.connect(2);
+    const auto room = h.create_room(1);
+    h.join(2, room);
+    h.send(1, {{"type", "queue_add"}, {"items", json_t::array({harness_t::item("a")})}});
+    const auto pb = h.playback(1);
+    h.send(2, {{"type", "status"},
+               {"status", {{"state", "error"}, {"item", pb.m_timeline.m_item_id}, {"rev", pb.m_revision},
+                           {"error", "Видео недоступно"}}}});
+    const json_t* status = h.last(1, "member_status");
+    REQUIRE(status);
+    CHECK((*status)["status"]["error"] == "Видео недоступно");
+    // Слишком длинный текст — некорректный статус, он отбрасывается.
+    h.send(2, {{"type", "status"},
+               {"status", {{"state", "error"}, {"item", pb.m_timeline.m_item_id}, {"rev", pb.m_revision},
+                           {"error", std::string(limits::k_max_status_error + 1, 'x')}}}});
+    CHECK((*h.last(1, "member_status"))["status"]["error"] == "Видео недоступно");
+}
+
+TEST_CASE("reload: everyone reloads the current item and the room waits for all") {
+    harness_t h;
+    h.connect(1);
+    h.connect(2);
+    const auto room = h.create_room(1, {{"everyone_controls", false}});
+    h.join(2, room);
+    const auto features = (*h.last(1, "welcome"))["features"].get<std::vector<std::string>>();
+    CHECK(std::ranges::find(features, "reload") != features.end());
+
+    h.send(1, {{"type", "queue_add"}, {"items", json_t::array({harness_t::item("a")})}});
+    auto pb = h.playback(1);
+    h.report(1, "ready", pb);
+    h.report(2, "ready", pb);
+    h.send(1, {{"type", "play"}, {"item", "i1"}});
+    pb = h.playback(1);
+    h.report(1, "playing", pb);
+    h.report(2, "playing", pb);
+    h.advance_ms(30'000);
+
+    // Без права управления — отказ; устаревший элемент — stale.
+    h.send(2, {{"type", "reload"}, {"item", "i1"}});
+    CHECK((*h.last(2, "error"))["code"] == "permission_denied");
+    h.send(1, {{"type", "reload"}, {"item", "i9"}});
+    CHECK((*h.last(1, "error"))["code"] == "stale");
+
+    const size_t playbacks = h.count(2, "playback");
+    h.send(1, {{"type", "reload"}, {"item", "i1"}});
+    const json_t* reload = h.last(2, "reload");
+    REQUIRE(reload);
+    CHECK((*reload)["item"] == "i1");
+    CHECK((*reload)["by"] == "m1");
+    REQUIRE(h.last(1, "reload")); // нажавший тоже перезагружается
+    // reload приходит раньше playback с удержанием.
+    const auto& inbox = h.m_inbox[2];
+    const auto reload_at = std::ranges::find_if(inbox, [](const json_t& m) { return m["type"] == "reload"; });
+    CHECK(std::find_if(reload_at, inbox.end(), [](const json_t& m) { return m["type"] == "playback"; }) != inbox.end());
+    CHECK(h.count(2, "playback") == playbacks + 1);
+    pb = h.playback(2);
+    CHECK(pb.m_hold == hold_t::loading);
+    CHECK(pb.m_timeline.m_paused);
+    CHECK(pb.m_timeline.m_position == doctest::Approx(30.0).epsilon(0.02)); // та же позиция
+
+    // Пока не готовы все — удержание; потом продолжают вместе.
+    h.report(1, "ready", pb, 30);
+    CHECK(h.playback(1).m_hold == hold_t::loading);
+    h.report(2, "ready", pb, 30);
+    pb = h.playback(1);
+    CHECK(pb.m_hold == hold_t::none);
+    CHECK_FALSE(pb.m_timeline.m_paused);
+}
+
+TEST_CASE("reload of a paused item keeps it paused") {
+    harness_t h;
+    h.connect(1);
+    h.create_room(1);
+    h.send(1, {{"type", "queue_add"}, {"items", json_t::array({harness_t::item("a")})}});
+    auto pb = h.playback(1);
+    h.report(1, "ready", pb);
+    h.send(1, {{"type", "pause"}, {"item", "i1"}, {"pos", 12.0}});
+    REQUIRE(h.playback(1).m_timeline.m_paused);
+    h.send(1, {{"type", "reload"}, {"item", "i1"}});
+    pb = h.playback(1);
+    CHECK(pb.m_hold == hold_t::loading);
+    h.report(1, "ready", pb, 12);
+    pb = h.playback(1);
+    CHECK(pb.m_hold == hold_t::none);
+    CHECK(pb.m_timeline.m_paused);
+    CHECK(pb.m_timeline.m_position == doctest::Approx(12.0));
+}
+
+TEST_CASE("persistent room keeps its queue and position across a restart") {
+    service_config_t config;
+    config.m_persistent_rooms = {{"laundry", "Прачечная", {}}};
+    persistent_state_t saved;
+    int saves = 0;
+    {
+        harness_t h(config);
+        h.m_service.set_state_listener([&](const std::string&, const persistent_state_t& state) {
+            saved = state;
+            ++saves;
+        });
+        h.connect(1);
+        h.join(1, "laundry");
+        h.send(1, {{"type", "queue_add"},
+                   {"items", json_t::array({harness_t::item("a", 600), harness_t::item("b", 600),
+                                            harness_t::item("c", 600)})}});
+        // Изменения очереди сохраняются не сразу, а пачкой.
+        CHECK(saves == 0);
+        h.advance_ms(2'500);
+        CHECK(saves == 1);
+        CHECK(saved.m_queue.m_items.size() == 3);
+        CHECK(saved.m_current_item == "i1");
+        CHECK(saved.m_queue.m_items[0].m_added_by.empty());
+
+        h.send(1, {{"type", "queue_play"}, {"item", "i2"}});
+        auto pb = h.playback(1);
+        h.report(1, "ready", pb);
+        h.send(1, {{"type", "play"}, {"item", "i2"}});
+        pb = h.playback(1);
+        h.report(1, "playing", pb);
+        // Во время воспроизведения позиция сохраняется и без изменений.
+        h.advance_ms(35'000);
+        CHECK(saved.m_current_item == "i2");
+        CHECK(saved.m_position > 30.0);
+        h.advance_ms(10'000);
+        h.m_service.flush_state(h.m_now_us); // остановка сервера
+        CHECK(saved.m_position == doctest::Approx(45.0).epsilon(0.03));
+        h.send(1, {{"type", "set_rate"}, {"item", "i2"}, {"rate", 1.5}});
+        h.m_service.flush_state(h.m_now_us);
+        CHECK(saved.m_rate == doctest::Approx(1.5));
+    }
+
+    // Как на диске: JSON и обратно.
+    const auto reparsed = parse_persistent_state(json_t::parse(to_json(saved).dump()));
+    REQUIRE(reparsed);
+    CHECK(*reparsed == saved);
+    config.m_persistent_rooms[0].m_saved_state = *reparsed;
+
+    harness_t h(config);
+    h.connect(1);
+    h.join(1, "laundry");
+    const json_t snapshot = (*h.last(1, "joined"))["snapshot"];
+    const auto queue = parse_queue(snapshot["queue"]);
+    REQUIRE(queue);
+    REQUIRE(queue->m_items.size() == 3);
+    CHECK(queue->m_items[1].m_id == "i2");
+    const auto pb = parse_playback(snapshot["playback"]);
+    REQUIRE(pb);
+    CHECK(pb->m_timeline.m_item_id == "i2");
+    CHECK(pb->m_timeline.m_paused); // после перезапуска — пауза, продолжит кто-то из участников
+    CHECK(pb->m_timeline.m_position == doctest::Approx(45.0).epsilon(0.03));
+    CHECK(pb->m_timeline.m_rate == doctest::Approx(1.5));
+    CHECK(pb->m_hold == hold_t::none);
+    // Новые элементы получают номера после сохранённых.
+    h.send(1, {{"type", "queue_add"}, {"items", json_t::array({harness_t::item("d")})}});
+    CHECK(h.queue(1).m_items.back().m_id == "i4");
+    // Продолжить с сохранённой позиции.
+    h.report(1, "ready", *pb, pb->m_timeline.m_position);
+    h.send(1, {{"type", "play"}, {"item", "i2"}});
+    CHECK_FALSE(h.playback(1).m_timeline.m_paused);
+}
+
+TEST_CASE("saved state of version 1 and a damaged queue still restore the settings") {
+    const json_t settings = json_t::parse(
+        R"({"name":"x","visibility":"private","buffering":"pause_all","default_perms":{"control":true,"queue":true},"repeat":"all"})");
+    auto v1 = parse_persistent_state({{"version", 1}, {"settings", settings}});
+    REQUIRE(v1);
+    CHECK(v1->m_queue.m_items.empty());
+    CHECK(v1->m_current_item.empty());
+    CHECK(v1->m_settings.m_repeat == repeat_t::all);
+
+    const json_t item = {{"id", "i1"}, {"source", "direct"}, {"locator", "a"}, {"duration", 5}};
+    // Повторяющиеся id — очередь отбрасывается целиком, настройки остаются.
+    auto dup = parse_persistent_state(
+        {{"settings", settings}, {"queue", {{"rev", 3}, {"items", json_t::array({item, item})}}}});
+    REQUIRE(dup);
+    CHECK(dup->m_queue.m_items.empty());
+    // Элемент без locator — тоже.
+    auto bad = parse_persistent_state(
+        {{"settings", settings}, {"queue", {{"rev", 3}, {"items", json_t::array({{{"id", "i1"}, {"source", "d"}}})}}}});
+    REQUIRE(bad);
+    CHECK(bad->m_queue.m_items.empty());
+
+    // Текущий элемент, которого нет в очереди, не выбирается.
+    persistent_state_t state;
+    state.m_settings = *parse_room_settings(settings);
+    state.m_queue.m_items.push_back(*parse_media_item(item));
+    state.m_current_item = "i7";
+    service_config_t config;
+    config.m_persistent_rooms = {{"laundry", "Прачечная", {}, state}};
+    harness_t h(config);
+    h.connect(1);
+    h.join(1, "laundry");
+    CHECK((*h.last(1, "joined"))["snapshot"]["playback"]["timeline"]["item"] == "");
+    CHECK((*h.last(1, "joined"))["snapshot"]["queue"]["items"].size() == 1);
+}

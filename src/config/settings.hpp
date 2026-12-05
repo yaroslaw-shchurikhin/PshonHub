@@ -41,6 +41,8 @@ struct settings_t {
     int m_max_height = 1080;
     bool m_prefer_av1 = false;
     std::string m_hwdec = "auto-safe";
+    // Не декодировать видео, пока его нигде не видно (окно свёрнуто, PiP закрыт): звук идёт дальше.
+    bool m_video_off_when_hidden = true;
     std::string m_subtitle_language;
     std::vector<std::string> m_library_folders;
     std::string m_youtube_auth_browser; // "", "safari", "chrome", "firefox", ... — вход YouTube из браузера

@@ -25,6 +25,7 @@ struct player_status_t {
     bool m_seeking = false;
     bool m_eof = false;
     bool m_seekable = false;
+    bool m_video_enabled = true;    // видеодорожка декодируется (см. set_video_enabled)
     double m_position = 0;
     int64_t m_position_time_us = 0; // локальное монотонное время замера позиции
     double m_duration = 0;
@@ -88,6 +89,9 @@ public:
     virtual void set_audio_track(int64_t id) = 0;
     virtual void set_subtitle_track(int64_t id) = 0; // 0 — выключить
     virtual void add_subtitle(const media::subtitle_option_t& subtitle) = 0;
+    // Выключить видеодорожку, пока видео нигде не видно (окно свёрнуто): звук продолжается, а
+    // декодирование и загрузка видео останавливаются. Действует и на следующие загрузки.
+    virtual void set_video_enabled(bool enabled) = 0;
 
     // Разбирает накопленные события бэкенда; вызывать после пробуждения цикла.
     virtual void process_events() = 0;

@@ -23,14 +23,14 @@ Discord Watch Together и Rave. Каждый участник сам получ�
 
 ## Состояние
 
-Версия **0.4.0**. Готовые сборки — на странице
+Версия **0.4.1**. Готовые сборки — на странице
 [Releases](https://github.com/yaroslaw-shchurikhin/PshonHub-releases/releases).
 
 | Платформа | Пакет | Требования |
 |---|---|---|
-| macOS (Apple Silicon) | `PshonHub-0.4.0-macos-arm64.zip` | macOS 15 и новее |
-| Windows x86_64 | `PshonHub-0.4.0-windows-x86_64.zip` (переносимый, без установки) | Windows 10/11, OpenGL 3.3 |
-| Linux x86_64 | `PshonHub-0.4.0-linux-x86_64.tar.gz` (переносимый) | glibc 2.43+ (например, Ubuntu 26.04 или Arch), OpenGL 3.3, X11 или Wayland |
+| macOS (Apple Silicon) | `PshonHub-0.4.1-macos-arm64.zip` | macOS 15 и новее |
+| Windows x86_64 | `PshonHub-0.4.1-windows-x86_64.zip` (переносимый, без установки) | Windows 10/11, OpenGL 3.3 |
+| Linux x86_64 | `PshonHub-0.4.1-linux-x86_64.tar.gz` (переносимый) | glibc 2.43+ (например, Ubuntu 26.04 или Arch), OpenGL 3.3, X11 или Wayland |
 | Сервер | Docker-образ из `Dockerfile.server`, `pshonhub-server` в архивах Windows и Linux | любой Linux с Docker |
 
 В пакеты клиента входят libmpv, FFmpeg, SDL3, yt-dlp и Deno — дополнительно ничего ставить не нужно.
@@ -89,6 +89,9 @@ PSHONHUB_DOMAIN=watch.example.com docker compose -f deploy/docker-compose.tls.ym
    рекламных вставок (SponsorBlock) — он действует у всех участников.
    Следующее видео очереди готовится заранее, пока играет текущее. При обрыве связи с сервером
    кнопка ↻ в верхней панели переподключает сразу, не дожидаясь паузы между попытками.
+   Если у кого-то поток завис, участник с правом управления может нажать «Перезагрузить у всех»
+   (меню потока или вкладка участников): все заново получат ссылки и продолжат вместе. В списке
+   участников видно версию программы каждого, ошибку и насколько он отстаёт.
 4. Если YouTube недоступен напрямую: Настройки → «Сеть и прокси» → включить SOCKS5-прокси (`host:port`).
 5. Владелец комнаты может задать фон и ключ владельца (чтобы стать владельцем с другого компьютера):
    кнопка «Комната» в верхней панели.

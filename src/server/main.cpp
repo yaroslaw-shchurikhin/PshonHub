@@ -133,6 +133,7 @@ int main(int argc, char** argv) {
         boost::asio::signal_set signals(io, SIGINT, SIGTERM);
         signals.async_wait([&](const boost::system::error_code&, int) {
             log::info("server", "shutting down");
+            server.flush_state();
             server.stop();
             io.stop();
         });

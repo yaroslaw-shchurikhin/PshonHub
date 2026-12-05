@@ -3,6 +3,8 @@
 #include "ui/theme.hpp"
 #include "ui/views.hpp"
 
+#include <pshon/updater/version.hpp>
+
 #include <imgui_internal.h>
 
 #include <algorithm>
@@ -54,6 +56,29 @@ const char* state_label(member_state_t state) {
     case member_state_t::error: return "ошибка";
     }
     return "";
+}
+
+// Рассинхрон, который участнику стоит показать словами («отстаёт на 2 с»), а не миллисекундами.
+constexpr double k_lag_visible_s = 1.0;
+
+struct client_version_t {
+    std::string m_label;   // «0.4.1»; пусто — сервер не сообщает версию
+    bool m_outdated = false;
+};
+
+// «pshonhub/0.4.1» из hello участника. До 0.4.1 клиент отправлял постоянное «pshonhub/0.2».
+client_version_t client_version(std::string_view client) {
+    constexpr std::string_view k_prefix = "pshonhub/";
+    if (!client.starts_with(k_prefix)) {
+        return {std::string(client), false};
+    }
+    const std::string_view text = client.substr(k_prefix.size());
+    if (text == "0.2") {
+        return {"0.4.0 или раньше", true};
+    }
+    const auto version = pshon::updater::parse_semver(text);
+    const auto own = pshon::updater::parse_semver(PH_APP_VERSION);
+    return {std::string(text), version && own && *version < *own};
 }
 
 void begin_panel(const char* id, ImVec2 size, float padding = 12.0f) {
@@ -621,6 +646,20 @@ void draw_controls(app_t& app, main_ui_state_t& state, window_requests_t& reques
         if (!request) {
             text_dim("Поток ещё не загружен");
         }
+        ImGui::Separator();
+        if (ImGui::Selectable("Перезагрузить у себя")) {
+            pb.retry();
+        }
+        ImGui::SetItemTooltip("Заново получить поток и продолжить с этого места — только у вас");
+        if (room.server_supports("reload")) {
+            ImGui::BeginDisabled(!control);
+            if (ImGui::Selectable("Перезагрузить у всех")) {
+                room.reload_all();
+            }
+            ImGui::EndDisabled();
+            ImGui::SetItemTooltip("Если у кого-то пропал звук или видео: все участники заново получают поток и "
+                                  "продолжают вместе с этого места");
+        }
         ImGui::EndPopup();
     }
     ImGui::SameLine();
@@ -1112,6 +1151,13 @@ void draw_members_tab(app_t& app, main_ui_state_t& state) {
         }
         ImGui::EndPopup();
     }
+    if (room.server_supports("reload") && room.can_control() && room.current_item()) {
+        if (ImGui::Button("Перезагрузить видео у всех", ImVec2(-1, 0))) {
+            room.reload_all();
+        }
+        ImGui::SetItemTooltip("Если у кого-то пропал звук или видео: все участники заново получают поток и "
+                              "продолжают вместе с этого места");
+    }
     text_dim(std::format("{} · {} · {}", settings.m_visibility == visibility_t::public_room ? "публичная" : "приватная",
                          settings.m_buffering_policy == buffering_policy_t::pause_all ? "ждать отстающих" : "не ждать",
                          settings.m_default_perms.m_control ? "управляют все" : "управляет владелец"));
@@ -1131,6 +1177,7 @@ void draw_members_tab(app_t& app, main_ui_state_t& state) {
             ImGui::SameLine();
         }
         ImGui::AlignTextToFramePadding();
+        const float name_x = ImGui::GetCursorPosX();
         ImGui::PushFont(member.m_id == room.member_id() ? fonts().m_semibold : nullptr, 0);
         ImGui::TextUnformatted(member.m_id == room.member_id() ? (member.m_name + " (вы)").c_str() : member.m_name.c_str());
         ImGui::PopFont();
@@ -1139,10 +1186,40 @@ void draw_members_tab(app_t& app, main_ui_state_t& state) {
         if (status && member.m_connected && status->m_rtt_ms > 0) {
             meta += std::format(" · {} мс", status->m_rtt_ms);
         }
-        if (status && member.m_connected && ms == member_state_t::playing && std::abs(status->m_drift) > 0.0005) {
+        const bool on_current = status && status->m_item_id == room.room().m_playback.m_timeline.m_item_id;
+        const bool lagging = member.m_connected && on_current && std::abs(status->m_drift) >= k_lag_visible_s &&
+                             (ms == member_state_t::playing || ms == member_state_t::buffering);
+        if (!lagging && status && member.m_connected && ms == member_state_t::playing &&
+            std::abs(status->m_drift) > 0.0005) {
             meta += std::format(" · Δ{:+.0f} мс", status->m_drift * 1000);
         }
         text_dim(meta);
+        if (lagging) {
+            ImGui::SameLine(0, 0);
+            ImGui::TextColored(p.m_warning, "%s",
+                               std::format(" · {} на {:.1f} с", status->m_drift < 0 ? "отстаёт" : "впереди",
+                                           std::abs(status->m_drift))
+                                   .c_str());
+        }
+        // Вторая строка: версия программы и причина ошибки — чтобы владелец сразу видел, у кого проблема.
+        const client_version_t version = client_version(member.m_client);
+        const bool show_error = member.m_connected && ms == member_state_t::error && status && !status->m_error.empty();
+        if (!version.m_label.empty() || show_error) {
+            ImGui::SetCursorPosX(name_x);
+            if (version.m_outdated) {
+                ImGui::TextColored(p.m_warning, "%s", std::format("версия {} — нужно обновить", version.m_label).c_str());
+                ImGui::SetItemTooltip("Старые версии хуже работают с YouTube (например, пропадает звук). "
+                                      "Обновление: Настройки → Обновления.");
+            } else if (!version.m_label.empty()) {
+                text_dim("версия " + version.m_label);
+            }
+            if (show_error) {
+                ImGui::SetCursorPosX(name_x);
+                ImGui::PushTextWrapPos(0);
+                ImGui::TextColored(p.m_danger, "%s", status->m_error.c_str());
+                ImGui::PopTextWrapPos();
+            }
+        }
         if (owner && member.m_id != room.member_id()) {
             ImGui::SameLine(ImGui::GetContentRegionAvail().x - scaled(tok::icon_sm) + ImGui::GetCursorPosX());
             if (icon_button("##member_menu", icon_t::chevron_down, {.m_size = tok::icon_sm})) {

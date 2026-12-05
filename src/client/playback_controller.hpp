@@ -66,6 +66,9 @@ public:
     void select_quality(const std::string& quality_id);
     void select_audio(const std::string& audio_id);
     void select_subtitle(const std::string& subtitle_id); // пусто — выключить
+    // Видео не видно (окно свёрнуто) — не декодировать его. При возврате видео mpv дозагружает
+    // его с текущей позиции; эта короткая подгрузка не должна останавливать всю комнату.
+    void set_video_enabled(bool enabled, int64_t now_us);
     void set_sync_config(const sync::drift_config_t& config) { m_drift.set_config(config); }
 
     local_phase_t phase() const { return m_phase; }
@@ -151,6 +154,9 @@ private:
     // а новое получение ссылок занимает секунды.
     int m_fast_retries = 0;
     int64_t m_fast_retry_at_us = 0;
+
+    uint64_t m_reload_seen = 0; // последний обработанный запрос «Перезагрузить у всех»
+    int64_t m_video_enabled_us = 0; // когда видео вернули (подгрузка после этого — не буферизация)
 
     protocol::member_state_t m_last_reported = protocol::member_state_t::idle;
     int64_t m_last_report_revision = -1;
