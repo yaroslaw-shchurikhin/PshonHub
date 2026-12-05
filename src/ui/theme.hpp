@@ -126,6 +126,7 @@ inline constexpr float settings_h = 580.0f;
 inline constexpr float settings_nav_w = 190.0f;
 inline constexpr float settings_nav_row_h = 30.0f;
 inline constexpr float preview_h = 150.0f;
+inline constexpr float updates_label_w = 150.0f;
 
 // Уведомления
 inline constexpr float toast_w = 360.0f;

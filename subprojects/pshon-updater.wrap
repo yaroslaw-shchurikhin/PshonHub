@@ -1,0 +1,8 @@
+[wrap-git]
+url = https://github.com/yaroslaw-shchurikhin/pshon-updater.git
+revision = 9a84713319b659193e611c53a2d234d833b02746
+depth = 1
+
+[provide]
+pshon-updater = pshon_updater_dep
+pshon-updater-imgui = pshon_updater_imgui_dep

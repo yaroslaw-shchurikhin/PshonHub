@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <future>
+#include <vector>
 
 namespace ph::net {
 
@@ -27,9 +28,27 @@ namespace {
 
 constexpr auto use_nothrow = asio::as_tuple(asio::use_awaitable);
 
+struct exchange_t {
+    unsigned m_status = 0;
+    std::string m_body;
+    std::string m_content_type;
+    std::string m_location;
+    std::vector<std::pair<std::string, std::string>> m_headers;
+    uint64_t m_received = 0;
+};
+
+constexpr size_t k_stream_chunk = 64 * 1024;
+
+error_t read_error(const boost::system::error_code& ec) {
+    if (ec == http::error::body_limit) {
+        return make_error(errc_t::limit_exceeded, "http: response too large");
+    }
+    return make_error(ec == beast::error::timeout ? errc_t::timeout : errc_t::network,
+                      std::format("http read: {}", ec.message()));
+}
+
 template <typename stream_t>
-asio::awaitable<result_t<http::response<http::string_body>>> exchange(stream_t& stream, const str::url_t& url,
-                                                                      const http_request_t& request) {
+asio::awaitable<result_t<exchange_t>> exchange(stream_t& stream, const str::url_t& url, const http_request_t& request) {
     http::request<http::string_body> req{request.m_method == "POST" ? http::verb::post : http::verb::get,
                                          url.m_target, 11};
     req.set(http::field::host, url.m_host);
@@ -50,16 +69,60 @@ asio::awaitable<result_t<http::response<http::string_body>>> exchange(stream_t& 
         co_return make_error(errc_t::network, std::format("http write: {}", ec.message()));
     }
     beast::flat_buffer buffer;
-    http::response_parser<http::string_body> parser;
-    parser.body_limit(request.m_max_body);
-    if (auto [ec, n] = co_await http::async_read(stream, buffer, parser, use_nothrow); ec) {
-        if (ec == http::error::body_limit) {
-            co_return make_error(errc_t::limit_exceeded, "http: response too large");
-        }
-        co_return make_error(ec == beast::error::timeout ? errc_t::timeout : errc_t::network,
-                             std::format("http read: {}", ec.message()));
+    http::response_parser<http::empty_body> head;
+    head.body_limit(boost::none);
+    if (auto [ec, n] = co_await http::async_read_header(stream, buffer, head, use_nothrow); ec) {
+        co_return read_error(ec);
     }
-    co_return parser.release();
+    exchange_t out;
+    out.m_status = head.get().result_int();
+    for (const auto& field : head.get()) {
+        out.m_headers.emplace_back(str::to_lower(field.name_string()), std::string(field.value()));
+    }
+    out.m_content_type = std::string(head.get()[http::field::content_type]);
+    out.m_location = std::string(head.get()[http::field::location]);
+    if (request.m_on_body && out.m_status == 200) {
+        http::response_parser<http::buffer_body> parser(std::move(head));
+        parser.body_limit(boost::none);
+        const uint64_t total = parser.content_length().value_or(0);
+        if (request.m_on_progress) {
+            request.m_on_progress(0, total);
+        }
+        std::vector<char> chunk(k_stream_chunk);
+        while (!parser.is_done()) {
+            parser.get().body().data = chunk.data();
+            parser.get().body().size = chunk.size();
+            beast::get_lowest_layer(stream).expires_after(request.m_timeout);
+            auto [ec, n] = co_await http::async_read(stream, buffer, parser, use_nothrow);
+            if (ec && ec != http::error::need_buffer) {
+                co_return read_error(ec);
+            }
+            const size_t got = chunk.size() - parser.get().body().size;
+            if (got == 0) {
+                continue;
+            }
+            out.m_received += got;
+            if (!request.m_on_body(std::string_view(chunk.data(), got))) {
+                co_return make_error(errc_t::cancelled, "http: body consumer stopped");
+            }
+            if (request.m_on_progress) {
+                request.m_on_progress(out.m_received, total);
+            }
+        }
+        co_return out;
+    }
+    if (head.content_length().value_or(0) > request.m_max_body) {
+        co_return make_error(errc_t::limit_exceeded, "http: response too large");
+    }
+    http::response_parser<http::string_body> parser(std::move(head));
+    parser.body_limit(request.m_max_body);
+    beast::get_lowest_layer(stream).expires_after(request.m_timeout);
+    if (auto [ec, n] = co_await http::async_read(stream, buffer, parser, use_nothrow); ec) {
+        co_return read_error(ec);
+    }
+    out.m_body = std::move(parser.get().body());
+    out.m_received = out.m_body.size();
+    co_return out;
 }
 
 std::string resolve_location(const str::url_t& base, std::string_view location) {
@@ -91,6 +154,9 @@ asio::awaitable<result_t<http_response_t>> http_client_t::get(http_request_t req
         if (!url || (url->m_scheme != "http" && url->m_scheme != "https")) {
             co_return make_error(errc_t::invalid_argument, std::format("unsupported url: {}", current));
         }
+        if (request.m_https_only && url->m_scheme != "https") {
+            co_return make_error(errc_t::permission_denied, std::format("insecure url: {}", current));
+        }
         if (!request.m_allowed_ports.empty() &&
             std::ranges::find(request.m_allowed_ports, url->effective_port()) == request.m_allowed_ports.end()) {
             co_return make_error(errc_t::permission_denied, std::format("порт {} запрещён", url->effective_port()));
@@ -100,7 +166,7 @@ asio::awaitable<result_t<http_response_t>> http_client_t::get(http_request_t req
         if (!socket) {
             co_return socket.error();
         }
-        result_t<http::response<http::string_body>> response = make_error(errc_t::internal, "not executed");
+        result_t<exchange_t> response = make_error(errc_t::internal, "not executed");
         if (url->m_scheme == "https") {
             beast::ssl_stream<beast::tcp_stream> stream(beast::tcp_stream(std::move(*socket)), *m_tls);
             if (!SSL_set_tlsext_host_name(stream.native_handle(), url->m_host.c_str())) {
@@ -121,22 +187,23 @@ asio::awaitable<result_t<http_response_t>> http_client_t::get(http_request_t req
         if (!response) {
             co_return response.error();
         }
-        const unsigned status = response->result_int();
+        const unsigned status = response->m_status;
         if (status >= 300 && status < 400 && status != 304 && request.m_method == "GET") {
-            const auto location = (*response)[http::field::location];
-            if (location.empty()) {
+            if (response->m_location.empty()) {
                 co_return make_error(errc_t::network, "http: redirect without location");
             }
-            current = resolve_location(*url, location);
+            current = resolve_location(*url, response->m_location);
             redirects.push_back(current);
             continue;
         }
         http_response_t out;
         out.m_status = status;
-        out.m_body = std::move(response->body());
-        out.m_content_type = std::string((*response)[http::field::content_type]);
+        out.m_body = std::move(response->m_body);
+        out.m_content_type = std::move(response->m_content_type);
         out.m_final_url = current;
         out.m_redirects = std::move(redirects);
+        out.m_headers = std::move(response->m_headers);
+        out.m_received = response->m_received;
         co_return out;
     }
     co_return make_error(errc_t::network, "http: too many redirects");

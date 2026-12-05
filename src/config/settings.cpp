@@ -93,6 +93,8 @@ std::string serialize(const settings_t& s) {
         {"ytdlp_path", s.m_ytdlp_path},
         {"js_runtime_path", s.m_js_runtime_path},
         {"ytdlp_remote_components", s.m_ytdlp_remote_components},
+        {"update_check_automatically", s.m_update_check_automatically},
+        {"update_download_automatically", s.m_update_download_automatically},
     };
     return j.dump(2);
 }
@@ -167,6 +169,8 @@ settings_t deserialize(std::string_view text) {
     read(j, "ytdlp_path", s.m_ytdlp_path);
     read(j, "js_runtime_path", s.m_js_runtime_path);
     read(j, "ytdlp_remote_components", s.m_ytdlp_remote_components);
+    read(j, "update_check_automatically", s.m_update_check_automatically);
+    read(j, "update_download_automatically", s.m_update_download_automatically);
     return s;
 }
 

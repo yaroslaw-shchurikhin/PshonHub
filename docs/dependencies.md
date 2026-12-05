@@ -11,6 +11,8 @@
 | nlohmann/json | 3.11+ | MIT | протокол, настройки | заголовки |
 | stb_image / stb_image_write | 2.34 / 1.19 | public domain / MIT | PNG/JPEG фонов и миниатюр, снимки самотеста | `third_party/stb` |
 | libwebp | 1.5+ | BSD-3-Clause | декодирование WebP (фоны, миниатюры) | динамическая библиотека (зависимость FFmpeg — уже в пакете) |
+| pshon-updater (PshonKit) | 1.0.0 | MIT | обновление клиента, `pshonhub-updater` | исходники, подпроект Meson |
+| miniz | 3.1.2 | MIT | распаковка ZIP в pshon-updater | исходники, подпроект Meson (WrapDB) |
 | doctest | 2.5.3 | MIT | тесты | подпроект Meson |
 | шрифт Inter | 4.1 | SIL OFL 1.1 | интерфейс | `assets/fonts` (лицензия рядом) |
 | yt-dlp | 2026.11.23 | Unlicense | YouTube, Twitch | отдельный процесс; поставляется или скачивается |
@@ -37,7 +39,8 @@
   приложением (`<ресурсы>/tools`) → `PATH`.
 
 Каталог данных: macOS `~/Library/Application Support/PshonHub/PshonHub`, Windows `%APPDATA%\PshonHub\PshonHub`,
-Linux `~/.local/share/PshonHub/PshonHub`. Там же `settings.json` и `pshonhub.log`.
+Linux `~/.local/share/PshonHub/PshonHub`. Там же `settings.json`, `pshonhub.log`, `pshonhub-updater.log` и
+каталог `updates` (загрузки обновлений приложения, ADR 0016).
 
 ## Что поставляется в релизе
 

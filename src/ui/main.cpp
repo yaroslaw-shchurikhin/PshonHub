@@ -323,6 +323,7 @@ bool application_t::init() {
 
     ui::app_t::paths_t paths{m_data, m_resources, m_data / "settings.json"};
     m_app = std::make_unique<ui::app_t>(paths, wakeup);
+    m_app->set_automatic_updates(!m_selftest);
     const auto& settings = m_app->settings();
     m_main.m_imgui = create_imgui(m_main.m_window, m_gl, m_resources, settings);
 
@@ -770,6 +771,9 @@ int application_t::run(int argc, char** argv) {
             break;
         }
         frame();
+        if (m_app->exit_requested()) {
+            m_running = false;
+        }
     }
     shutdown();
     return m_exit_code;
@@ -989,6 +993,19 @@ void application_t::selftest_step(int64_t now_ms) {
     case 17:
         m_app->settings().m_youtube_auth_browser = t.m_saved_auth_browser;
         if (elapsed > 300) {
+            m_main_state.m_settings_tab = ui::settings_tab_t::updates;
+            next();
+        }
+        break;
+    case 18:
+        if (elapsed > 800) {
+            shot(false, "10-settings-updates.png");
+            next("updates settings captured");
+        }
+        break;
+    case 19:
+        m_app->settings().m_youtube_auth_browser = t.m_saved_auth_browser;
+        if (elapsed > 300) {
             ImGui::SetCurrentContext(m_main.m_imgui);
             if (ImGui::GetCurrentContext()->OpenPopupStack.Size > 0) {
                 ImGui::ClosePopupToLevel(0, false);
@@ -997,7 +1014,7 @@ void application_t::selftest_step(int64_t now_ms) {
             next();
         }
         break;
-    case 18:
+    case 20:
         // Контекстное меню строки очереди: правый щелчок по первой строке списка.
         if (elapsed > 500) {
             ImGui::SetCurrentContext(m_main.m_imgui);
@@ -1021,7 +1038,7 @@ void application_t::selftest_step(int64_t now_ms) {
             next();
         }
         break;
-    case 19:
+    case 21:
         if (elapsed > 800) {
             ImGui::SetCurrentContext(m_main.m_imgui);
             if (ImGui::GetCurrentContext()->OpenPopupStack.Size == 0) {
@@ -1032,7 +1049,7 @@ void application_t::selftest_step(int64_t now_ms) {
             next("queue context menu captured");
         }
         break;
-    case 20:
+    case 22:
         if (elapsed > 300) {
             ImGui::SetCurrentContext(m_main.m_imgui);
             ImGui::ClosePopupToLevel(0, false);
@@ -1040,7 +1057,7 @@ void application_t::selftest_step(int64_t now_ms) {
             next();
         }
         break;
-    case 21:
+    case 23:
         if (elapsed > 800) {
             if (m_app->history().empty()) {
                 fail("watch history is empty");
@@ -1050,7 +1067,7 @@ void application_t::selftest_step(int64_t now_ms) {
             next("history captured");
         }
         break;
-    case 22:
+    case 24:
         if (elapsed > 300) {
             m_main_state.m_tab = ui::sidebar_tab_t::queue;
             t.m_step = 100;
@@ -1070,6 +1087,7 @@ void application_t::shutdown() {
     if (m_app) {
         save_geometry();
         m_app->save_settings();
+        m_app->install_update_on_exit();
     }
     if (m_hotkeys) {
         m_hotkeys->disable();

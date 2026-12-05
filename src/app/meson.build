@@ -52,6 +52,19 @@ client_exe = executable('pshonhub',
   '../ui/pip_view.cpp',
   '../ui/backdrop.cpp',
   include_directories : [src_inc, stb_inc],
-  dependencies : [imgui_dep, sdl3_dep, platform_dep, image_dep, client_core_dep, sources_dep, player_dep, config_dep, tools_dep],
+  dependencies : [imgui_dep, sdl3_dep, platform_dep, image_dep, client_core_dep, sources_dep, player_dep, config_dep, tools_dep,
+                  update_dep, updater_imgui_dep],
   win_subsystem : 'windows',
+  install : true)
+
+updater_link_args = []
+if host_system == 'windows' and cpp.get_id() == 'gcc'
+  updater_link_args += ['-static']
+elif host_system == 'linux'
+  updater_link_args += ['-static-libstdc++', '-static-libgcc']
+endif
+executable('pshonhub-updater',
+  'updater_main.cpp',
+  dependencies : [update_layout_dep],
+  link_args : updater_link_args,
   install : true)

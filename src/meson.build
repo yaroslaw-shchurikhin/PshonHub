@@ -133,4 +133,18 @@ client_core_lib = static_library('ph_client_core',
 client_core_dep = declare_dependency(link_with : client_core_lib,
   dependencies : [net_dep, room_dep, sync_dep, media_dep])
 
+updater_imgui_dep = dependency('pshon-updater-imgui', fallback : ['pshon-updater', 'pshon_updater_imgui_dep'],
+  default_options : ['imgui=enabled', 'tests=disabled'])
+updater_dep = dependency('pshon-updater', fallback : ['pshon-updater', 'pshon_updater_dep'])
+
+update_layout_lib = static_library('ph_update_layout', 'platform/update_layout.cpp',
+  include_directories : src_inc,
+  dependencies : [updater_dep])
+update_layout_dep = declare_dependency(link_with : update_layout_lib, include_directories : src_inc,
+  dependencies : [updater_dep])
+
+update_lib = static_library('ph_update', 'update/http_client.cpp',
+  dependencies : [net_dep, updater_dep])
+update_dep = declare_dependency(link_with : update_lib, dependencies : [net_dep, updater_dep, update_layout_dep])
+
 subdir('app')

@@ -245,7 +245,7 @@ void tab_network(app_t& app, main_ui_state_t& state) {
             s.m_proxy_for_source[id] = on;
         }
     }
-    setting_toggle("##proxy_downloads", "Миниатюры и загрузка yt-dlp", &s.m_proxy_for_downloads);
+    setting_toggle("##proxy_downloads", "Миниатюры, загрузка yt-dlp и обновлений", &s.m_proxy_for_downloads);
     setting_toggle("##proxy_server", "Подключение к серверу комнат", &s.m_proxy_for_server,
                    "Применяется при следующем подключении.");
     if (apply) {
@@ -386,6 +386,101 @@ void tab_dependencies(app_t& app, main_ui_state_t& state) {
     text_dim(std::format("libmpv API {} · {}", app.mpv_version(), platform::platform_name()));
 }
 
+pshon::updater::panel_texts_t updates_panel_texts() {
+    pshon::updater::panel_texts_t t;
+    t.m_current_version = "Текущая версия";
+    t.m_latest_version = "Последняя версия";
+    t.m_last_checked = "Проверено";
+    t.m_never = "ещё не проверялось";
+    t.m_unknown = "неизвестно";
+    t.m_no_releases_short = "выпусков пока нет";
+    t.m_check = "Проверить обновления";
+    t.m_checking = "Проверка...";
+    t.m_up_to_date = "Установлена последняя версия";
+    t.m_no_releases = "Стабильные выпуски ещё не опубликованы";
+    t.m_last_install = "Последняя установка:";
+    t.m_update_ready = "Обновление готово к установке";
+    t.m_update_available = "Доступно обновление";
+    t.m_current = "Текущая:";
+    t.m_latest = "Новая:";
+    t.m_published = "Опубликована:";
+    t.m_release_notes = "Что нового";
+    t.m_cancel = "Отмена";
+    t.m_later = "Позже";
+    t.m_view_on = "Открыть на";
+    t.m_download_install = "Загрузить и установить";
+    t.m_open_release = "Открыть выпуск";
+    return t;
+}
+
+void tab_updates(app_t& app, main_ui_state_t& state) {
+    auto& s = app.settings();
+    const palette_t& p = palette();
+    app.sync_update_proxy();
+    section_title("Обновления");
+    ImGui::PushTextWrapPos(0);
+    text_dim(std::format("Новые версии публикуются в выпусках GitHub ({}). Пакет устанавливается только после "
+                         "проверки контрольной суммы SHA-256; настройки и данные приложения не меняются.",
+                         PH_UPDATE_REPO));
+    ImGui::PopTextWrapPos();
+    bool changed = setting_toggle("##update_check", "Проверять обновления автоматически",
+                                  &s.m_update_check_automatically, "Не чаще одного раза в сутки.");
+    ImGui::BeginDisabled(!s.m_update_check_automatically);
+    changed |= setting_toggle("##update_download", "Загружать обновления автоматически",
+                              &s.m_update_download_automatically,
+                              "Загруженное обновление устанавливается при выходе из приложения.");
+    ImGui::EndDisabled();
+    if (changed) {
+        app.save_settings();
+        app.apply_update_settings();
+    }
+    ImGui::Dummy(ImVec2(0, scaled(tok::space_sm)));
+    pshon::updater::panel_style_t style;
+    style.m_ok = p.m_success;
+    style.m_warn = p.m_warning;
+    style.m_err = p.m_danger;
+    style.m_muted = p.m_text_dim;
+    style.m_accent = p.m_accent;
+    style.m_kv_width = scaled(tok::updates_label_w);
+    style.m_dpi = scaled(1.0f);
+    pshon::updater::panel_host_t host;
+    host.m_open_url = [&app](const std::string& url) {
+        if (!platform::open_url(url)) {
+            app.notify("Не удалось открыть ссылку в браузере", toast_level_t::warning);
+        }
+    };
+    host.m_blocked_reason = [&app]() -> std::string {
+        if (app.playback().room_playing()) {
+            return "Идёт воспроизведение в комнате — обновление можно установить после просмотра или при выходе "
+                   "из приложения.";
+        }
+        return {};
+    };
+    host.m_install_now = [&app] { return app.install_update_now(); };
+    host.m_set_install_on_exit = [&app](bool install) { app.set_update_install_on_exit(install); };
+    host.m_install_on_exit = [&app] { return app.update_install_on_exit(); };
+    host.m_texts = updates_panel_texts();
+    host.m_install_mode_text = [](pshon::updater::install_mode_t mode) -> std::string {
+        switch (mode) {
+        case pshon::updater::install_mode_t::portable:
+            return "Папка приложения доступна для записи — обновление устанавливается на месте.";
+        case pshon::updater::install_mode_t::needs_elevation:
+            return "Папка защищена — Windows запросит права администратора только для установщика обновления.";
+        case pshon::updater::install_mode_t::development:
+            return "Сборка для разработки — автоматическая установка отключена, установите выпуск вручную.";
+        case pshon::updater::install_mode_t::unsupported:
+            return "Установщик обновлений не найден рядом с приложением — установите выпуск вручную.";
+        case pshon::updater::install_mode_t::read_only:
+            return "Папка приложения доступна только для чтения — переместите PshonHub в папку с правом записи "
+                   "или установите выпуск вручную.";
+        }
+        return {};
+    };
+    host.m_install_now_label = "Перезапустить и установить";
+    host.m_install_on_exit_text = "Обновление установится при выходе из PshonHub.";
+    state.m_updates_panel.draw(app.updater(), style, host);
+}
+
 void tab_diagnostics(app_t& app) {
     section_title("Журнал");
     if (ImGui::Button("Скопировать журнал")) {
@@ -433,7 +528,7 @@ void draw_settings(app_t& app, main_ui_state_t& state, window_requests_t& reques
         {settings_tab_t::general, "Общие"},       {settings_tab_t::playback, "Воспроизведение"},
         {settings_tab_t::network, "Сеть и прокси"}, {settings_tab_t::sync, "Синхронизация"},
         {settings_tab_t::pip, "PiP и клавиши"},     {settings_tab_t::dependencies, "Зависимости"},
-        {settings_tab_t::diagnostics, "Диагностика"},
+        {settings_tab_t::updates, "Обновления"},    {settings_tab_t::diagnostics, "Диагностика"},
     };
     ImGui::BeginChild("##settings_nav", ImVec2(scaled(tok::settings_nav_w), 0), ImGuiChildFlags_None);
     for (const auto& [tab, label] : k_tabs) {
@@ -451,6 +546,7 @@ void draw_settings(app_t& app, main_ui_state_t& state, window_requests_t& reques
     case settings_tab_t::sync: tab_sync(app); break;
     case settings_tab_t::pip: tab_pip(app, requests); break;
     case settings_tab_t::dependencies: tab_dependencies(app, state); break;
+    case settings_tab_t::updates: tab_updates(app, state); break;
     case settings_tab_t::diagnostics: tab_diagnostics(app); break;
     }
     ImGui::EndChild();

@@ -18,7 +18,7 @@ dest="$out_dir/$name"
 
 rm -rf "$dest"
 mkdir -p "$dest/bin" "$dest/lib" "$dest/share/pshonhub" "$dest/share/applications"
-cp "$build_dir/src/app/pshonhub" "$build_dir/src/app/pshonhub-probe" "$dest/bin/"
+cp "$build_dir/src/app/pshonhub" "$build_dir/src/app/pshonhub-probe" "$build_dir/src/app/pshonhub-updater" "$dest/bin/"
 cp -r "$root/assets/fonts" "$root/assets/icons" "$dest/share/pshonhub/"
 if [ -d "$out_dir/tools" ]; then
   mkdir -p "$dest/share/pshonhub/tools"

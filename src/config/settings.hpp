@@ -71,6 +71,9 @@ struct settings_t {
     std::string m_js_runtime_path;
     bool m_ytdlp_remote_components = false;
 
+    bool m_update_check_automatically = true;
+    bool m_update_download_automatically = false;
+
     bool proxy_for(const std::string& source_id) const {
         if (!m_proxy_enabled) {
             return false;

@@ -14,7 +14,8 @@ dest="$out_dir/PshonHub"
 
 rm -rf "$dest"
 mkdir -p "$dest/assets"
-cp "$build_dir/src/app/pshonhub.exe" "$build_dir/src/app/pshonhub-probe.exe" "$build_dir/src/pshonhub-server.exe" "$dest/"
+cp "$build_dir/src/app/pshonhub.exe" "$build_dir/src/app/pshonhub-probe.exe" "$build_dir/src/app/pshonhub-updater.exe" \
+  "$build_dir/src/pshonhub-server.exe" "$dest/"
 cp -r "$root/assets/fonts" "$root/assets/icons" "$dest/assets/"
 
 # DLL из префикса MSYS2. Берём по имени: если на сборочной машине одноимённая библиотека

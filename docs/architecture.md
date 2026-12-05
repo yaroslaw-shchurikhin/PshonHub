@@ -13,6 +13,11 @@ graph TD
   ui --> sources
   ui --> config
   ui --> image[image — декодирование, уменьшение, размытие]
+  ui --> update[update — HTTP-клиент обновлений]
+  update --> net
+  update --> updater[pshon-updater — подпроект PshonKit]
+  platform --> updater
+  helper[pshonhub-updater — программа установки] --> platform
   client --> net[net — SOCKS5, мост, HTTP, WebSocket]
   client --> room
   client --> sync
@@ -48,7 +53,8 @@ graph TD
 | player | `src/player` | интерфейсы `player_t` и `gl_video_output_t`, бэкенд libmpv |
 | config | `src/config` | настройки, устойчивое чтение, атомарная запись |
 | client | `src/client` | транспорт (WebSocket или встроенный сервер), `room_client_t`, `media_service_t`, `playback_controller_t` (в т.ч. пропуск вставок), `asset_service_t` (загрузка и кэш изображений фона), `watch_history_t` (локальная история просмотров по комнатам) |
-| platform | `src/platform` | каталоги, PiP поверх полноэкранных окон, глобальные клавиши, возможности оконной системы |
+| platform | `src/platform` | каталоги, PiP поверх полноэкранных окон, глобальные клавиши, возможности оконной системы; `update_layout` — состав пакетов обновления и каталог установки по платформам (без SDL, общий с `pshonhub-updater`) |
+| update | `src/update` | реализация `http_client_i` библиотеки `pshon-updater` поверх HTTP(S)-клиента `net` (потоковое чтение, только HTTPS, прокси) |
 | ui | `src/ui` | окна SDL3, общий GL-контекст, ImGui, система тем (`theme.hpp`), виджеты, представления, миниатюры, фон комнаты (`backdrop_t`), самотест |
 
 ## Потоки
@@ -59,6 +65,7 @@ graph TD
 | сеть (`net_thread_t`) | WebSocket, SOCKS5-мост, HTTP | результаты → `task_queue_t` → пробуждение GUI |
 | пул (3 потока) | yt-dlp, разбор метаданных, декодирование миниатюр | результаты → `task_queue_t` |
 | потоки mpv | демультиплексор, декодер, аудио | `wakeup`/update-колбэки → пользовательское событие SDL |
+| поток обновлений (`update_manager_t`) | проверка выпуска, загрузка пакета, распаковка и проверка; свой `io_context` на запрос | `set_on_event` → `task_queue_t` (не больше одной задачи в очереди) → пробуждение GUI |
 
 Пробуждение GUI объединяется (не более одного пользовательского события в очереди SDL).
 Активного ожидания нет: таймаут ожидания вычисляется из ближайшего запланированного дела
@@ -121,6 +128,37 @@ sequenceDiagram
   ресурсы через него.
 - Новые виды фона добавляются значением `background_kind_t` и веткой в `backdrop_t`; старые клиенты
   показывают стандартный фон ([ADR 0009](adr/0009-room-background.md)).
+
+## Обновление приложения
+
+Механизм — библиотека `pshon-updater` (PshonKit, подпроект Meson), решение — [ADR 0016](adr/0016-self-update.md).
+
+```mermaid
+sequenceDiagram
+  participant A as PshonHub (поток обновлений)
+  participant G as GitHub
+  participant H as pshonhub-updater (копия в данных)
+  A->>G: GET /repos/<repo>/releases/latest (ETag, не чаще раза в сутки)
+  G-->>A: выпуск, файлы, SHA-256
+  A->>G: GET пакета для платформы (потоково, только HTTPS)
+  A->>A: SHA-256, распаковка в updates/<версия>/staging, проверка состава, версии и подписи (macOS)
+  A->>H: запуск копии: --install --staging … --target … --pid …
+  Note over A: приложение завершается обычным путём
+  H->>H: ждёт выхода, заменяет элементы с журналом и откатом, пишет last_result.json
+  H->>A: перезапуск (если выбрано «Перезапустить и установить»)
+```
+
+- `app_t` создаёт `update_manager_t` при запуске, читает состояние (`load_state`) и раз в час вызывает
+  `run_automatic(политика)`; библиотека сама ограничивает проверки интервалом 24 часа. Политика —
+  из настроек «Проверять автоматически» / «Загружать автоматически».
+- События библиотеки приходят из её потока и передаются в GUI-поток через `task_queue_t`; всплывающие
+  сообщения — только по итогам автоматической проверки.
+- Данные: `<данные>/updates` (кэш ответа GitHub, загрузки, распакованные пакеты, `runner/`,
+  `last_result.json`), журнал установки — `<данные>/pshonhub-updater.log`.
+- Каталог установки и состав пакета по платформам — `src/platform/update_layout.cpp`; программа
+  установки (`src/app/updater_main.cpp`) использует те же правила, поэтому `--verify-package <пакет>
+  --version <версия>` в CI проверяет пакет так же, как приложение.
+- Прокси: флаг «Миниатюры, загрузка yt-dlp и обновлений» (`m_proxy_for_downloads`).
 
 ## Расширяемость
 

@@ -17,6 +17,9 @@
 #include "ui/backdrop.hpp"
 #include "ui/thumbnails.hpp"
 
+#include <pshon/updater/manager.hpp>
+
+#include <atomic>
 #include <deque>
 #include <filesystem>
 #include <functional>
@@ -147,6 +150,17 @@ public:
 
     std::string mpv_version() const;
 
+    pshon::updater::update_manager_t& updater() { return *m_updater; }
+    bool update_pending() const;
+    bool update_install_on_exit() const { return m_update_install_on_exit; }
+    void set_update_install_on_exit(bool install) { m_update_install_on_exit = install; }
+    std::string install_update_now();
+    void install_update_on_exit();
+    void apply_update_settings() { m_next_update_run_ms = 0; }
+    void sync_update_proxy();
+    void set_automatic_updates(bool enabled) { m_automatic_updates = enabled; }
+    bool exit_requested() const { return m_exit_requested; }
+
 private:
     void add_instantly(const std::string& input, media_item_t placeholder, std::string_view mode);
     void build_services();
@@ -157,6 +171,10 @@ private:
     media::playback_preferences_t preferences() const;
     void remember_room(const std::string& server, const std::string& room, const std::string& member_id,
                        const std::string& token);
+    void build_updater();
+    void on_update_event();
+    void run_automatic_updates();
+    bool update_installable() const;
 
     paths_t m_paths;
     std::function<void()> m_wakeup;
@@ -214,6 +232,21 @@ private:
     void save_history();
     uint64_t m_next_add = 1;
     std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
+
+    struct update_proxy_t {
+        std::mutex m_mutex;
+        std::optional<net::socks_proxy_t> m_proxy;
+    };
+    std::shared_ptr<update_proxy_t> m_update_proxy = std::make_shared<update_proxy_t>();
+    std::shared_ptr<std::atomic<bool>> m_update_event_pending = std::make_shared<std::atomic<bool>>(false);
+    std::unique_ptr<pshon::updater::update_manager_t> m_updater;
+    bool m_update_install_on_exit = false;
+    bool m_update_installer_started = false;
+    bool m_automatic_updates = true;
+    bool m_exit_requested = false;
+    int64_t m_next_update_run_ms = 0;
+    std::string m_update_toast_available;
+    std::string m_update_toast_ready;
 };
 
 } // namespace ph::ui
