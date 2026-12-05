@@ -196,6 +196,9 @@ struct participant_t {
 } // namespace
 
 TEST_CASE("two clients stay in sync through a real server, survive reconnect") {
+    // Очередь GUI-потока объявлена первой: она должна пережить потоки ввода-вывода, иначе
+    // закрытие соединения после disconnect() кладёт задачу в уже уничтоженную очередь.
+    task_queue_t main;
     io_thread_t server_io;
     io_thread_t client_io;
     server::server_config_t config;
@@ -213,7 +216,6 @@ TEST_CASE("two clients stay in sync through a real server, survive reconnect") {
 
     fake_socks_server_t socks(client_io.io());
 
-    task_queue_t main;
     worker_pool_t pool(2);
     media::source_registry_t registry;
     registry.add(std::make_unique<fake_source_t>());
@@ -441,6 +443,9 @@ TEST_CASE("stream failing mid-playback fetches new links and reloads at the curr
 }
 
 TEST_CASE("reload for everyone: both clients fetch new links and continue together") {
+    // Очередь GUI-потока объявлена первой: она должна пережить потоки ввода-вывода, иначе
+    // закрытие соединения после disconnect() кладёт задачу в уже уничтоженную очередь.
+    task_queue_t main;
     io_thread_t server_io;
     io_thread_t client_io;
     server::server_config_t config;
@@ -455,7 +460,6 @@ TEST_CASE("reload for everyone: both clients fetch new links and continue togeth
     REQUIRE(port != 0);
     const std::string url = "ws://127.0.0.1:" + std::to_string(port) + "/ws";
 
-    task_queue_t main;
     worker_pool_t pool(2);
     media::source_registry_t registry;
     auto source = std::make_unique<fake_source_t>();
@@ -507,7 +511,9 @@ TEST_CASE("reload for everyone: both clients fetch new links and continue togeth
 
     alice.m_room.disconnect();
     bob.m_room.disconnect();
+    main.drain();
     server_io.run_sync([&] { server->stop(); });
+    pump_until(main, [] { return false; }, std::chrono::milliseconds(100));
     server_io.run_sync([&] { server.reset(); });
 }
 
