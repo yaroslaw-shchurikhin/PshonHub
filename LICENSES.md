@@ -14,4 +14,4 @@
 ## Подпроекты и внешние зависимости
 
 Dear ImGui (MIT), doctest (MIT), SDL3 (zlib), libmpv (GPLv2+/LGPLv2.1+), FFmpeg (LGPL/GPL), Boost (BSL-1.0),
-OpenSSL (Apache-2.0), nlohmann/json (MIT), yt-dlp (Unlicense), deno (MIT). Подробности — `docs/dependencies.md`.
+OpenSSL (Apache-2.0), nlohmann/json (MIT), pshon-updater (MIT), miniz (MIT), yt-dlp (Unlicense), deno (MIT). Подробности — `docs/dependencies.md`.

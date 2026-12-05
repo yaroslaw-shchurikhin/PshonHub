@@ -63,6 +63,7 @@ jobs:
             -C build/src pshonhub-server
       - uses: actions/upload-artifact@v4
         if: github.ref_type != 'tag'
+        continue-on-error: true
         with:
           name: pshonhub-linux-x86_64
           path: dist/*.tar.gz
@@ -96,8 +97,15 @@ jobs:
           gh release download "$GITHUB_REF_NAME" --pattern 'PshonHub-*-linux-x86_64.tar.gz'
       - name: Smoke test
         run: |
-          tar -xzf PshonHub-*-linux-x86_64.tar.gz
+          pkg=$(ls PshonHub-*-linux-x86_64.tar.gz)
+          version=${pkg#PshonHub-}
+          version=${version%-linux-x86_64.tar.gz}
+          tar -xzf "$pkg"
           cd PshonHub-*-linux-x86_64
+          if ldd bin/pshonhub-updater | grep -E "libstdc\+\+|libgcc_s"; then echo "::error::pshonhub-updater must not need libstdc++/libgcc_s"; exit 1; fi
+          mkdir -p /tmp/ph-runner
+          cp bin/pshonhub-updater /tmp/ph-runner/
+          /tmp/ph-runner/pshonhub-updater --verify-package "../$pkg" --version "$version"
           # «!» перед командой не срабатывает на set -e — нужна явная проверка.
           for b in bin/*; do
             if LD_LIBRARY_PATH=$PWD/lib ldd "$b" | grep "not found"; then echo "::error::$b: missing libraries"; exit 1; fi
@@ -173,6 +181,12 @@ jobs:
           if otool -L $app/Contents/MacOS/PshonHub $app/Contents/Frameworks/*.dylib | grep -E "/opt/homebrew|/usr/local/opt"; then
             echo "::error::the bundle links Homebrew libraries"; exit 1
           fi
+          if otool -L $app/Contents/MacOS/pshonhub-updater | tail -n +2 | grep -vE "^[[:space:]]+(/usr/lib/|/System/Library/)"; then
+            echo "::error::pshonhub-updater links non-system libraries"; exit 1
+          fi
+          version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" $app/Contents/Info.plist)
+          cp $app/Contents/MacOS/pshonhub-updater "$RUNNER_TEMP/"
+          "$RUNNER_TEMP/pshonhub-updater" --verify-package "dist/PshonHub-$version-macos-arm64.zip" --version "$version"
           $app/Contents/Resources/tools/ytdlp/yt-dlp_macos --version
           $app/Contents/Resources/tools/deno --version
           $app/Contents/MacOS/pshonhub-probe "$SMOKE_URL" --seconds 3
@@ -186,6 +200,7 @@ jobs:
           retention-days: 7
       - uses: actions/upload-artifact@v4
         if: github.ref_type != 'tag'
+        continue-on-error: true
         with:
           name: pshonhub-macos-arm64
           path: dist/*.zip
@@ -223,17 +238,23 @@ jobs:
         run: |
           scripts/fetch-tools.sh windows dist/tools
           scripts/package-windows.sh build dist
+      - name: Package version
+        shell: bash
+        run: echo "PH_VERSION=$(grep -m1 "version :" meson.build | sed -E "s/.*'([^']+)'.*/\1/")" >> "$GITHUB_ENV"
       - name: Smoke test the package outside MSYS2
         shell: cmd
         run: |
           set PATH=C:\Windows\System32;C:\Windows
           cd dist\PshonHub
+          copy /y pshonhub-updater.exe "%RUNNER_TEMP%\pshonhub-updater.exe" >nul || exit /b 1
+          "%RUNNER_TEMP%\pshonhub-updater.exe" --verify-package ..\PshonHub-%PH_VERSION%-windows-x86_64.zip --version %PH_VERSION% || exit /b 1
           assets\tools\ytdlp\yt-dlp.exe --version || exit /b 1
           assets\tools\deno.exe --version || exit /b 1
           pshonhub-probe.exe "%SMOKE_URL%" --seconds 3 || exit /b 1
           pshonhub-server.exe --help || exit /b 1
       - uses: actions/upload-artifact@v4
         if: github.ref_type != 'tag'
+        continue-on-error: true
         with:
           name: pshonhub-windows-x86_64
           path: dist/*.zip
@@ -243,6 +264,21 @@ jobs:
         # gh есть на раннере, но не внутри минимального окружения MSYS2.
         shell: bash
         run: gh release upload "$GITHUB_REF_NAME" dist/*.zip --clobber
+
+  release-checksums:
+    name: Release checksums
+    needs: [linux, macos, windows]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    steps:
+      - name: SHA256SUMS in the release draft
+        run: |
+          mkdir assets
+          cd assets
+          gh release download "$GITHUB_REF_NAME" --pattern 'PshonHub-*' --pattern 'pshonhub-server-*'
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+          gh release upload "$GITHUB_REF_NAME" SHA256SUMS --clobber
 
   server-image:
     name: Server Docker image

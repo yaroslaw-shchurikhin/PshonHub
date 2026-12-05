@@ -422,8 +422,20 @@ void draw_top_bar(app_t& app, main_ui_state_t& state, window_requests_t& request
         ImGui::SameLine();
         ImGui::SetCursorPosY(center_y);
     }
-    if (icon_button("##settings", icon_t::settings, {.m_size = tok::icon_xl, .m_tooltip = "Настройки"})) {
+    const bool update_pending = app.update_pending();
+    if (icon_button("##settings", icon_t::settings,
+                    {.m_size = tok::icon_xl,
+                     .m_tooltip = update_pending ? "Настройки · доступно обновление PshonHub" : "Настройки"})) {
         state.m_settings_open = true;
+        if (update_pending) {
+            state.m_settings_tab = settings_tab_t::updates;
+        }
+    }
+    if (update_pending) {
+        const ImVec2 min = ImGui::GetItemRectMin();
+        const ImVec2 max = ImGui::GetItemRectMax();
+        ImGui::GetWindowDrawList()->AddCircleFilled(
+            ImVec2(max.x - scaled(tok::dot_lg), min.y + scaled(tok::dot_lg)), scaled(tok::dot_md), color(p.m_success));
     }
     ImGui::EndChild();
 }

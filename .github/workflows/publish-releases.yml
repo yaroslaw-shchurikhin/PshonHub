@@ -1,0 +1,44 @@
+# Копия опубликованного выпуска в публичный репозиторий PshonHub-releases, из которого клиенты получают
+# обновления. Исходный репозиторий закрыт, поэтому анонимный API его выпусков не видит.
+# Секрет PSHONHUB_RELEASES_TOKEN — fine-grained token только для PshonHub-releases, Contents: Read and write.
+
+name: publish-releases
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Тег опубликованного выпуска
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  RELEASES_REPO: yaroslaw-shchurikhin/PshonHub-releases
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Copy the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASES_TOKEN: ${{ secrets.PSHONHUB_RELEASES_TOKEN }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          if [ -z "$RELEASES_TOKEN" ]; then
+            echo "::error::Secret PSHONHUB_RELEASES_TOKEN is not configured - nothing was published"; exit 1
+          fi
+          mkdir assets
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,name,body > release.json
+          if [ "$(jq -r .isDraft release.json)" = "true" ]; then echo "::error::$TAG is a draft"; exit 1; fi
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir assets --pattern 'PshonHub-*' --pattern 'pshonhub-server-*' --pattern 'SHA256SUMS'
+          (cd assets && sha256sum -c SHA256SUMS)
+          jq -r .body release.json > notes.md
+          flags=(--latest)
+          if [ "$(jq -r .isPrerelease release.json)" = "true" ]; then flags=(--prerelease); fi
+          GH_TOKEN="$RELEASES_TOKEN" gh release create "$TAG" assets/* --repo "$RELEASES_REPO" \
+            --title "$(jq -r .name release.json)" --notes-file notes.md "${flags[@]}"

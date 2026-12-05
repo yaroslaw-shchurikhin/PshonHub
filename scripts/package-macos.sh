@@ -16,7 +16,7 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
 
 cp "$build_dir/src/app/pshonhub" "$app/Contents/MacOS/PshonHub"
-cp "$build_dir/src/app/pshonhub-probe" "$app/Contents/MacOS/"
+cp "$build_dir/src/app/pshonhub-probe" "$build_dir/src/app/pshonhub-updater" "$app/Contents/MacOS/"
 cp -R "$root/assets/fonts" "$root/assets/icons" "$app/Contents/Resources/"
 
 # Иконка .icns из PNG 1024×1024 по сетке Apple (с прозрачными полями, scripts/make-icons.py).
@@ -102,6 +102,7 @@ find "$app/Contents/Frameworks" "$app/Contents/Resources/tools" -path "$app/Cont
   "${sign[@]}" "$f"
 done
 "${sign[@]}" "$app/Contents/MacOS/pshonhub-probe"
+"${sign[@]}" "$app/Contents/MacOS/pshonhub-updater"
 "${sign[@]}" "$app"
 codesign --verify --deep --strict "$app"
 codesign --display --requirements - "$app" 2>&1 | grep "designated"

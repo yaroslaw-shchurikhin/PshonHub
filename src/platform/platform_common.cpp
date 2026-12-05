@@ -2,6 +2,7 @@
 #include "platform/platform.hpp"
 
 #include <SDL3/SDL_filesystem.h>
+#include <SDL3/SDL_misc.h>
 #include <SDL3/SDL_stdinc.h>
 #include <SDL3/SDL_video.h>
 
@@ -66,6 +67,10 @@ std::string platform_name() {
     std::string os = "Linux";
 #endif
     return driver ? os + " (" + driver + ")" : os;
+}
+
+bool open_url(const std::string& url) {
+    return SDL_OpenURL(url.c_str());
 }
 
 const char* hotkey_label(hotkey_t key) {

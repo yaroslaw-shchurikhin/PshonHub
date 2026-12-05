@@ -5,8 +5,13 @@
 #include "core/paths.hpp"
 #include "core/strings.hpp"
 #include "core/time.hpp"
+#include "platform/update_layout.hpp"
 #include "sources/local/local_source.hpp"
+#include "update/http_client.hpp"
 
+#include <pshon/updater/process.hpp>
+
+#include <chrono>
 #include <format>
 #include <fstream>
 #include <iterator>
@@ -19,6 +24,9 @@ namespace {
 constexpr std::string_view k_log = "app";
 constexpr size_t k_max_recent = 8;
 constexpr int64_t k_toast_ms = 4500;
+constexpr std::string_view k_update_log = "update";
+constexpr int64_t k_update_run_interval_ms = 60 * 60 * 1000;
+constexpr uint64_t k_max_update_size = 1ull << 30;
 
 std::string random_token() {
     std::random_device rd;
@@ -76,10 +84,15 @@ app_t::app_t(paths_t paths, std::function<void()> wakeup) : m_paths(std::move(pa
         m_history = client::watch_history_t::from_json(protocol::json_t::parse(text, nullptr, false));
     }
     build_services();
+    build_updater();
 }
 
 app_t::~app_t() {
     *m_alive = false;
+    if (m_updater) {
+        m_updater->set_on_event({});
+        m_updater.reset();
+    }
     if (m_search.m_cancel) {
         m_search.m_cancel->cancel();
     }
@@ -181,6 +194,10 @@ void app_t::tick(int64_t now_us) {
     m_playback->update(now_us);
     record_history();
     const int64_t now_ms = now_us / 1000;
+    if (m_automatic_updates && now_ms >= m_next_update_run_ms) {
+        m_next_update_run_ms = now_ms + k_update_run_interval_ms;
+        run_automatic_updates();
+    }
     while (!m_toasts.empty() && m_toasts.front().m_until_ms < now_ms) {
         m_toasts.pop_front();
     }
@@ -534,6 +551,9 @@ std::optional<net::socks_proxy_t> app_t::proxy() const {
 }
 
 void app_t::apply_network_settings() {
+    if (m_updater) {
+        sync_update_proxy();
+    }
     if (m_bridge) {
         m_bridge->stop();
         m_bridge.reset();
@@ -704,6 +724,142 @@ void app_t::apply_background(const protocol::background_t& background) {
 
 std::string app_t::mpv_version() const {
     return m_player->version();
+}
+
+void app_t::build_updater() {
+    namespace updater = pshon::updater;
+    std::error_code ec;
+    const auto executable = std::filesystem::weakly_canonical(updater::current_executable(), ec);
+    const auto executable_dir = executable.parent_path();
+    const platform::update_layout_t layout = platform::update_layout();
+    updater::updater_config_t config;
+    config.m_app_name = "PshonHub";
+    config.m_current = updater::parse_semver(PH_APP_VERSION).value_or(updater::semver_t{});
+    config.m_source.m_repo = PH_UPDATE_REPO;
+    config.m_asset_pattern = layout.m_asset_pattern;
+    config.m_checksums_asset = "SHA256SUMS";
+    config.m_require_checksum = true;
+    config.m_download.m_max_size = k_max_update_size;
+    config.m_updates_dir = m_paths.m_data / "updates";
+    config.m_install_dir = platform::update_install_dir(executable_dir);
+    config.m_executable_dir = executable_dir;
+    config.m_helper = layout.m_helper;
+    config.m_package = layout.m_rules;
+    config.m_package.m_verify = platform::update_package_verifier(executable_dir);
+    config.m_check_interval = std::chrono::hours(24);
+    config.m_client_factory = [holder = m_update_proxy]() -> std::unique_ptr<updater::http_client_i> {
+        std::optional<net::socks_proxy_t> proxy;
+        {
+            std::lock_guard lock(holder->m_mutex);
+            proxy = holder->m_proxy;
+        }
+        return std::make_unique<update::updater_http_client_t>(std::move(proxy), "PshonHub/" PH_APP_VERSION);
+    };
+    config.m_log = [](updater::log_level_t level, const std::string& text) {
+        switch (level) {
+        case updater::log_level_t::info: log::info(k_update_log, "{}", text); break;
+        case updater::log_level_t::warning: log::warn(k_update_log, "{}", text); break;
+        case updater::log_level_t::error: log::error(k_update_log, "{}", text); break;
+        }
+    };
+    m_updater = std::make_unique<updater::update_manager_t>(std::move(config));
+    sync_update_proxy();
+    m_updater->load_state();
+    if (m_updater->ready_version()) {
+        m_update_install_on_exit = true;
+    }
+    m_updater->set_on_event([this, pending = m_update_event_pending, alive = m_alive] {
+        if (pending->exchange(true)) {
+            return;
+        }
+        m_queue.post([this, pending, alive] {
+            if (!*alive) {
+                return;
+            }
+            pending->store(false);
+            on_update_event();
+        });
+    });
+    log::info(k_update_log, "{} {}, {}: {}", PH_UPDATE_REPO, layout.m_asset_pattern,
+              m_updater->install_mode_text(m_updater->install_mode()), path_to_utf8(m_updater->config().m_install_dir));
+}
+
+void app_t::sync_update_proxy() {
+    auto value = m_settings.m_proxy_for_downloads ? proxy() : std::nullopt;
+    std::lock_guard lock(m_update_proxy->m_mutex);
+    m_update_proxy->m_proxy = std::move(value);
+}
+
+bool app_t::update_installable() const {
+    const auto mode = m_updater->install_mode();
+    return mode == pshon::updater::install_mode_t::portable || mode == pshon::updater::install_mode_t::needs_elevation;
+}
+
+void app_t::run_automatic_updates() {
+    using pshon::updater::update_policy_t;
+    update_policy_t policy = update_policy_t::manual;
+    if (m_settings.m_update_check_automatically) {
+        policy = m_settings.m_update_download_automatically && update_installable() ? update_policy_t::download
+                                                                                     : update_policy_t::notify;
+    }
+    sync_update_proxy();
+    m_updater->run_automatic(policy);
+}
+
+bool app_t::update_pending() const {
+    using pshon::updater::update_state_t;
+    const auto status = m_updater->status();
+    if (!status.m_release || status.m_release->m_version <= status.m_current) {
+        return false;
+    }
+    return status.m_state == update_state_t::available || status.m_state == update_state_t::downloading ||
+           status.m_state == update_state_t::verifying || status.m_state == update_state_t::ready;
+}
+
+void app_t::on_update_event() {
+    using pshon::updater::update_state_t;
+    const auto status = m_updater->status();
+    if (!status.m_release || !status.m_auto) {
+        return;
+    }
+    const std::string& tag = status.m_release->m_tag;
+    if (status.m_state == update_state_t::ready && m_update_toast_ready != tag) {
+        m_update_toast_ready = tag;
+        if (m_settings.m_update_download_automatically) {
+            m_update_install_on_exit = true;
+            notify(std::format("Обновление PshonHub {} загружено и установится при выходе из приложения", tag),
+                   toast_level_t::success);
+        } else {
+            notify(std::format("Обновление PshonHub {} готово к установке — см. «Настройки → Обновления»", tag),
+                   toast_level_t::success);
+        }
+    } else if (status.m_state == update_state_t::available && m_update_toast_available != tag) {
+        m_update_toast_available = tag;
+        notify(std::format("Доступна новая версия PshonHub {} — см. «Настройки → Обновления»", tag));
+    }
+}
+
+std::string app_t::install_update_now() {
+    const std::string error = m_updater->launch_installer(pshon::updater::current_process_id(), true, {});
+    if (!error.empty()) {
+        log::warn(k_update_log, "installer: {}", error);
+        return error;
+    }
+    m_update_installer_started = true;
+    m_exit_requested = true;
+    return {};
+}
+
+void app_t::install_update_on_exit() {
+    if (!m_updater || m_update_installer_started || !m_update_install_on_exit || !m_updater->ready_version()) {
+        return;
+    }
+    const std::string error = m_updater->launch_installer(pshon::updater::current_process_id(), false, {});
+    if (!error.empty()) {
+        log::warn(k_update_log, "installer on exit: {}", error);
+        return;
+    }
+    m_update_installer_started = true;
 }
 
 } // namespace ph::ui

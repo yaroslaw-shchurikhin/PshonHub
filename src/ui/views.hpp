@@ -4,6 +4,7 @@
 #include "ui/widgets.hpp"
 
 #include <imgui.h>
+#include <pshon/updater/imgui_panel.hpp>
 
 #include <array>
 #include <cstdint>
@@ -34,7 +35,7 @@ struct window_requests_t {
 };
 
 enum class sidebar_tab_t { queue, search, history, members };
-enum class settings_tab_t { general, playback, network, sync, pip, dependencies, diagnostics };
+enum class settings_tab_t { general, playback, network, sync, pip, dependencies, updates, diagnostics };
 
 struct main_ui_state_t {
     // Лобби
@@ -72,6 +73,7 @@ struct main_ui_state_t {
     std::array<char, 128> m_room_settings_password{};
     bool m_settings_initialized = false;
     bool m_room_settings_open = false;
+    pshon::updater::updates_panel_t m_updates_panel;
 
     // Черновик фона комнаты: показывается как предпросмотр, пока открыт диалог настроек комнаты.
     std::optional<protocol::background_t> m_bg_draft;

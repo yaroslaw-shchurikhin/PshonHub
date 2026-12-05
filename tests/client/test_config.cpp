@@ -81,3 +81,24 @@ TEST_CASE("youtube sign-in browser setting accepts only known browsers") {
     s.m_youtube_auth_browser = "chrome";
     CHECK(config::deserialize(config::serialize(s)).m_youtube_auth_browser == "chrome");
 }
+
+TEST_CASE("update settings defaults, round trip and old files") {
+    const config::settings_t defaults;
+    CHECK(defaults.m_update_check_automatically);
+    CHECK_FALSE(defaults.m_update_download_automatically);
+
+    config::settings_t s;
+    s.m_update_check_automatically = false;
+    s.m_update_download_automatically = true;
+    const auto restored = config::deserialize(config::serialize(s));
+    CHECK_FALSE(restored.m_update_check_automatically);
+    CHECK(restored.m_update_download_automatically);
+
+    const auto old_file = config::deserialize(R"({"version":1,"volume":50})");
+    CHECK(old_file.m_update_check_automatically);
+    CHECK_FALSE(old_file.m_update_download_automatically);
+
+    const auto broken = config::deserialize(R"({"update_check_automatically":"yes","update_download_automatically":1})");
+    CHECK(broken.m_update_check_automatically);
+    CHECK_FALSE(broken.m_update_download_automatically);
+}

@@ -66,4 +66,6 @@ std::filesystem::path zen_browser_dir();
 bool app_icon_from_bundle();
 bool open_browser_data_access_settings();
 
+bool open_url(const std::string& url);
+
 } // namespace ph::platform

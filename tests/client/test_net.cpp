@@ -2,11 +2,15 @@
 #include "net/http_bridge.hpp"
 #include "net/http_client.hpp"
 #include "test_support.hpp"
+#include "update/http_client.hpp"
 
 #include <boost/beast/core/detail/base64.hpp>
 #include <doctest/doctest.h>
 
+#include <algorithm>
+#include <array>
 #include <future>
+#include <stop_token>
 
 using namespace ph;
 using namespace ph::test;
@@ -158,4 +162,123 @@ TEST_CASE("http client cancellation") {
             held->close();
         }
     });
+}
+
+TEST_CASE("http client streams the body to a callback and reports headers") {
+    io_thread_t io;
+    echo_server_t http_target(io.io(), true);
+    net::http_client_t http(io.io());
+    net::http_request_t request;
+    request.m_url = "http://127.0.0.1:" + std::to_string(http_target.port()) + "/package.zip";
+    std::string streamed;
+    uint64_t last_received = 0;
+    uint64_t total = 0;
+    request.m_on_body = [&](std::string_view chunk) {
+        streamed.append(chunk);
+        return true;
+    };
+    request.m_on_progress = [&](uint64_t received, uint64_t size) {
+        last_received = received;
+        total = size;
+    };
+    auto response = http.get_blocking(request, {});
+    REQUIRE(response);
+    CHECK(response->m_status == 200);
+    CHECK(response->m_body.empty());
+    CHECK(streamed == "hello through proxy");
+    CHECK(response->m_received == streamed.size());
+    CHECK(last_received == streamed.size());
+    CHECK(total == streamed.size());
+    const auto type = std::ranges::find_if(response->m_headers, [](const auto& h) { return h.first == "content-type"; });
+    REQUIRE(type != response->m_headers.end());
+    CHECK(type->second == "text/plain");
+}
+
+TEST_CASE("http client stops when the body consumer refuses data") {
+    io_thread_t io;
+    echo_server_t http_target(io.io(), true);
+    net::http_client_t http(io.io());
+    net::http_request_t request;
+    request.m_url = "http://127.0.0.1:" + std::to_string(http_target.port()) + "/package.zip";
+    request.m_on_body = [](std::string_view) { return false; };
+    auto response = http.get_blocking(request, {});
+    REQUIRE_FALSE(response);
+    CHECK(response.error().m_code == errc_t::cancelled);
+}
+
+TEST_CASE("http client in https-only mode rejects plain http") {
+    io_thread_t io;
+    echo_server_t http_target(io.io(), true);
+    net::http_client_t http(io.io());
+    net::http_request_t request;
+    request.m_url = "http://127.0.0.1:" + std::to_string(http_target.port()) + "/";
+    request.m_https_only = true;
+    auto response = http.get_blocking(request, {});
+    REQUIRE_FALSE(response);
+    CHECK(response.error().m_code == errc_t::permission_denied);
+    CHECK(http_target.last_request().empty());
+}
+
+TEST_CASE("updater http client accepts only https and honours cancellation") {
+    update::updater_http_client_t client(std::nullopt, "PshonHub/test");
+    pshon::updater::http_request_t request;
+    request.m_url = "http://127.0.0.1:9/releases/latest";
+    auto reply = client.get(request, nullptr, {});
+    CHECK(reply.m_status == 0);
+    CHECK(reply.m_error != 0);
+    CHECK(reply.m_error_text.find("insecure") != std::string::npos);
+    CHECK_FALSE(reply.m_cancelled);
+
+    std::stop_source stop;
+    stop.request_stop();
+    reply = client.get(request, nullptr, stop.get_token());
+    CHECK(reply.m_cancelled);
+    CHECK(reply.m_error == 0);
+}
+
+TEST_CASE("http client streams bodies above the buffered limit and rejects them when buffered") {
+    io_thread_t io;
+    tcp::acceptor acceptor(io.io(), tcp::endpoint(asio::ip::address_v4::loopback(), 0));
+    constexpr size_t k_size = 9 * 1024 * 1024;
+    asio::co_spawn(
+        io.io(),
+        [&]() -> asio::awaitable<void> {
+            while (true) {
+                auto [ec, socket] = co_await acceptor.async_accept(use_nothrow);
+                if (ec) {
+                    co_return;
+                }
+                std::array<char, 4096> request{};
+                co_await socket.async_read_some(asio::buffer(request), use_nothrow);
+                const std::string head = "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(k_size) +
+                                         "\r\nConnection: close\r\n\r\n";
+                co_await asio::async_write(socket, asio::buffer(head), use_nothrow);
+                const std::string block(64 * 1024, 'x');
+                for (size_t sent = 0; sent < k_size; sent += block.size()) {
+                    if (auto [wec, n] = co_await asio::async_write(socket, asio::buffer(block), use_nothrow); wec) {
+                        break;
+                    }
+                }
+            }
+        },
+        asio::detached);
+    net::http_client_t http(io.io());
+    net::http_request_t request;
+    request.m_url = "http://127.0.0.1:" + std::to_string(acceptor.local_endpoint().port()) + "/package.zip";
+    request.m_max_body = 1024;
+    uint64_t streamed = 0;
+    request.m_on_body = [&](std::string_view chunk) {
+        streamed += chunk.size();
+        return true;
+    };
+    auto response = http.get_blocking(request, {});
+    REQUIRE(response);
+    CHECK(streamed == k_size);
+    CHECK(response->m_received == k_size);
+
+    request.m_on_body = nullptr;
+    response = http.get_blocking(request, {});
+    REQUIRE_FALSE(response);
+    CHECK(response.error().m_code == errc_t::limit_exceeded);
+    io.run_sync([&] { acceptor.close(); });
 }

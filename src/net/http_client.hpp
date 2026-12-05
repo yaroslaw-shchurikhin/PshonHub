@@ -9,10 +9,13 @@
 #include <boost/asio/ip/address.hpp>
 
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace boost::asio::ssl {
@@ -34,6 +37,9 @@ struct http_request_t {
     // Защита от SSRF: проверка адресов (в т.ч. после редиректов) и разрешённые порты (пусто — любые).
     std::function<bool(const boost::asio::ip::address&)> m_address_filter;
     std::vector<uint16_t> m_allowed_ports;
+    bool m_https_only = false;
+    std::function<bool(std::string_view chunk)> m_on_body;
+    std::function<void(uint64_t received, uint64_t total)> m_on_progress;
 };
 
 struct http_response_t {
@@ -42,6 +48,8 @@ struct http_response_t {
     std::string m_content_type;
     std::string m_final_url;
     std::vector<std::string> m_redirects; // адреса, через которые прошли перенаправления (по порядку)
+    std::vector<std::pair<std::string, std::string>> m_headers;
+    uint64_t m_received = 0;
 };
 
 // Простой асинхронный HTTP/1.1 GET-клиент (HTTP и HTTPS, редиректы, SOCKS5).
