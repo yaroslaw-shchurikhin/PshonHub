@@ -43,6 +43,18 @@ constexpr int k_default_w = 1280;
 constexpr int k_default_h = 780;
 constexpr int k_pip_default_w = 480;
 
+// Семейство декодера для самотеста: «videotoolbox» и «videotoolbox-copy» — одно аппаратное
+// декодирование, пусто и «no» — программное.
+std::string_view hwdec_family(std::string_view hwdec) {
+    if (hwdec == "no") {
+        return {};
+    }
+    if (hwdec.ends_with("-copy")) {
+        hwdec.remove_suffix(5);
+    }
+    return hwdec;
+}
+
 #if defined(__APPLE__)
 constexpr const char* k_glsl = "#version 150";
 #else
@@ -1146,8 +1158,10 @@ void application_t::selftest_step(int64_t now_ms) {
         }
         break;
     case 28:
-        // mpv сообщает декодер вернувшегося видео не сразу.
-        if (st.m_hwdec == t.m_hwdec && elapsed > 800) {
+        // mpv сообщает декодер вернувшегося видео не сразу. Важно, что аппаратное декодирование не
+        // сменилось программным: без GPU-интеропа (виртуальные машины CI) mpv может вернуться с
+        // вариантом «-copy» того же декодера.
+        if (hwdec_family(st.m_hwdec) == hwdec_family(t.m_hwdec) && elapsed > 800) {
             log::info("selftest", "decoder after restore: {}", st.m_hwdec.empty() ? "-" : st.m_hwdec);
             t.m_step = 100;
         } else if (elapsed > 10'000) {
