@@ -7,12 +7,27 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.request
 
 
+def fail(output, message):
+    # В CI журналы в артефакты не попадают, поэтому при сбое печатаем их хвосты.
+    for name in ("server", "stream", "watch"):
+        log = output / f"{name}.log"
+        if log.is_file():
+            lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
+            print(f"--- {name}.log (последние строки)", flush=True)
+            print("\n".join(lines[-60:]), flush=True)
+    raise SystemExit(message)
+
+
 def main():
+    # Консоль Windows по умолчанию в cp1252: без этого print с кириллицей падает.
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("client", type=Path)
     parser.add_argument("server", type=Path)
@@ -55,7 +70,7 @@ def main():
                         break
             except OSError:
                 if server.poll() is not None or time.monotonic() >= deadline:
-                    raise SystemExit(f"Сервер не запустился. Журнал: {output / 'server.log'}")
+                    fail(output, f"Сервер не запустился. Журнал: {output / 'server.log'}")
                 time.sleep(0.1)
 
         clients = {}
@@ -72,14 +87,14 @@ def main():
             if codes == {"stream": 0, "watch": 0}:
                 break
             if any(code not in (0, None) for code in codes.values()) or time.monotonic() >= deadline:
-                raise SystemExit(f"Самотест трансляции не завершился успешно ({codes}). Журналы: {output}")
+                fail(output, f"Самотест трансляции не завершился успешно ({codes}). Журналы: {output}")
             time.sleep(0.2)
         watch_log = (output / "watch.log").read_text(encoding="utf-8", errors="replace")
         for name in ("20-live-dialog.png", "31-watching.png", "33-reconnected.png"):
             if not (output / name).is_file():
-                raise SystemExit(f"Нет снимка {name}. Журналы: {output}")
+                fail(output, f"Нет снимка {name}. Журналы: {output}")
             if name != "20-live-dialog.png" and f"live fixture visible in {name} (" not in watch_log:
-                raise SystemExit(f"Испытательное изображение на {name} не подтверждено. Журналы: {output}")
+                fail(output, f"Испытательное изображение на {name} не подтверждено. Журналы: {output}")
 
 
 if __name__ == "__main__":
