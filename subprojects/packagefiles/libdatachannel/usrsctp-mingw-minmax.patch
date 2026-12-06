@@ -1,0 +1,15 @@
+--- a/deps/usrsctp/usrsctplib/user_environment.h
++++ b/deps/usrsctp/usrsctplib/user_environment.h
+@@ -62,8 +62,11 @@
+  */
+ extern int nmbclusters;
+ 
+-#if !defined(_MSC_VER) && !defined(__MINGW32__)
++/* With NOMINMAX (set by libdatachannel on Windows) windows.h does not define them either. */
++#if !defined(min)
+ #define min(a,b) (((a)>(b))?(b):(a))
++#endif
++#if !defined(max)
+ #define max(a,b) (((a)>(b))?(a):(b))
+ #endif
+ 

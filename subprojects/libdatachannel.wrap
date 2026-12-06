@@ -4,4 +4,4 @@ revision = v0.25.0
 depth = 1
 clone-recursive = true
 method = cmake
-diff_files = libdatachannel/nack-storage-teardown.patch, libdatachannel/reset-stored-callback.patch, libdatachannel/relay-only-ice.patch, libdatachannel/usrsctp-timer-flags.patch, libdatachannel/usrsctp-receive-state.patch
+diff_files = libdatachannel/nack-storage-teardown.patch, libdatachannel/reset-stored-callback.patch, libdatachannel/relay-only-ice.patch, libdatachannel/usrsctp-timer-flags.patch, libdatachannel/usrsctp-receive-state.patch, libdatachannel/usrsctp-mingw-minmax.patch

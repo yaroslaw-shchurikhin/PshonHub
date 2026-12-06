@@ -19,7 +19,7 @@ extern "C" {
 
 #include <algorithm>
 #include <atomic>
-#include <charconv>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -100,9 +100,21 @@ void usage() {
         "  --ao NAME              вывод звука mpv (null; например coreaudio — задержка устройства)");
 }
 
+// std::from_chars для double нет в libc++ Xcode 16 (раннер macos-15), поэтому strtod;
+// probe не меняет локаль (остаётся «C»), так что разделитель — точка.
 bool parse_double(std::string_view text, double& out) {
-    const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), out);
-    return ec == std::errc{} && ptr == text.data() + text.size();
+    if (text.empty()) {
+        return false;
+    }
+    const std::string copy(text);
+    char* end = nullptr;
+    errno = 0;
+    const double value = std::strtod(copy.c_str(), &end);
+    if (errno != 0 || end != copy.c_str() + copy.size() || !std::isfinite(value)) {
+        return false;
+    }
+    out = value;
+    return true;
 }
 
 bool parse_args(int argc, char** argv, options_t& o) {
