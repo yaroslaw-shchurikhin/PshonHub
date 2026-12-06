@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PshonHub 0.6.0 — варианты редизайна</title>
+<style>
+@font-face{font-family:Inter;src:url(../../../assets/fonts/Inter-Regular.ttf)}@font-face{font-family:Inter;src:url(../../../assets/fonts/Inter-SemiBold.ttf);font-weight:600}
+*{box-sizing:border-box}body{margin:0;padding:24px;background:#151515;color:white;font:14px/1.45 Inter,system-ui,sans-serif}
+main{max-width:1280px;margin:auto}h1,h2,h3,p{margin:0}h1{font-size:22px;margin-bottom:12px}h2{font-size:20px}h3{font-size:16px}
+.review{display:flex;flex-wrap:wrap;gap:12px 24px;margin-bottom:16px}.review label{display:grid;gap:4px;color:#aaa}
+select,button,input{font:inherit}select,button,input[type=text]{min-height:36px;border:0;border-radius:6px;color:inherit;background:var(--raised,#222);padding:0 12px}
+button{cursor:pointer;white-space:nowrap}button:hover{box-shadow:inset 0 0 0 1px var(--line,#aaa)}button:focus-visible,select:focus-visible,input:focus-visible,summary:focus-visible{outline:2px solid currentColor;outline-offset:2px}
+button:disabled{opacity:.45;cursor:default}
+#app{--bg:#000;--panel:#151515;--raised:#222;--line:#333;--fg:#fff;--dim:#aaa;--accent:#f90;--ok:#3fb950;--err:#f04747;--warn:#ffc107;--overlay:rgb(0 0 0/.72);color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:8px;overflow:hidden;min-width:0}
+#app.light{--bg:#f2f2f2;--panel:#fff;--raised:#e8e8e8;--line:#d6d6d6;--fg:#111;--dim:#666;--accent:#f28c00;--ok:#1a7f37;--err:#cf222e;--warn:#9a6700;--overlay:rgb(0 0 0/.66)}
+.bar,.group,.transport,.tabs,.footer,.row,.meta,.brand{display:flex;align-items:center;gap:8px}
+.bar{justify-content:space-between;min-height:48px;padding:4px 16px;background:var(--panel);border-bottom:1px solid var(--line);flex-wrap:wrap}.bar>.group{min-width:0}
+.brand{font-size:18px;font-weight:600;gap:2px;white-space:nowrap}.brand b{color:#000;background:var(--accent);padding:0 4px;border-radius:4px}
+.dim,small{color:var(--dim)}small,.small{font-size:13px}.number{font-variant-numeric:tabular-nums;white-space:nowrap}
+.fill{flex:1;min-width:0}.active-text{font-weight:600}.dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--ok);flex:none}.live-dot{background:var(--err)}
+svg.ico{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;flex:none;vertical-align:middle}
+.ico-btn{width:36px;padding:0;display:inline-grid;place-items:center;flex:none}.quiet{background:transparent}.primary{background:var(--accent);color:#000;font-weight:600}.play{border-radius:50%;width:40px;height:40px}.play svg{fill:currentColor}
+.workspace{padding:16px;display:grid;grid-template-columns:minmax(0,1fr) clamp(288px,31%,360px);gap:16px}
+.workspace.closed{grid-template-columns:minmax(0,1fr)}.workspace.closed .side{display:none}.stage,.player{min-width:0}
+.frame{aspect-ratio:16/9;background:#000 url(film-frame.jpg) center/contain no-repeat;position:relative;overflow:hidden;border-radius:8px}.frame.live{background:#000;display:grid;place-items:center;color:#fff;text-align:center;padding:16px}
+.controls{padding:8px 0 4px}.seek{display:block;width:100%;height:4px;margin:6px 0 10px;background:var(--line);border-radius:4px}.seek b{display:block;width:27%;height:100%;background:var(--accent);border-radius:4px}
+.transport{flex-wrap:wrap}.transport .group{gap:4px}.meta{justify-content:space-between;margin-top:8px;gap:12px}.ellipsis{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.side{background:var(--panel);border-radius:8px;min-width:0}.tabs{gap:2px;padding:8px;border-bottom:1px solid var(--line);justify-content:space-between}.tabs button{background:transparent;display:grid;place-items:center;gap:2px;padding:4px;min-width:36px;flex:1;font-size:12px;line-height:1.2}.tabs .chosen{box-shadow:inset 0 -2px var(--accent);font-weight:600}
+.side-body{padding:12px;display:grid;grid-template-columns:minmax(0,1fr);gap:12px}.side-body .stack .group{flex-wrap:wrap}.side-body input{width:100%;min-width:0}.side-body .row{justify-content:space-between;min-width:0}
+.item{border-radius:4px;min-height:60px;padding:6px 4px 6px 8px;display:grid;grid-template-columns:56px minmax(0,1fr) 36px;align-items:center;gap:8px}.item+.item{border-top:1px solid var(--line)}.item.current{box-shadow:inset 2px 0 var(--accent);background:var(--raised)}.item img{width:56px;aspect-ratio:16/9;object-fit:cover;border-radius:4px}.item .blank{display:grid;place-items:center;color:var(--dim);background:var(--raised);height:32px}
+.cinema .workspace{grid-template-columns:minmax(0,1fr) clamp(240px,27%,304px);gap:12px}.cinema .workspace.closed{grid-template-columns:minmax(0,1fr)}.cinema .controls{background:var(--panel);padding:8px 12px;border-radius:0 0 8px 8px}.cinema .frame{border-radius:8px 8px 0 0}.cinema .tabs span{display:none}.cinema .tabs .chosen span{display:block}.cinema .tabs button{padding:4px}.cinema .meta{margin-top:12px}
+.lobby{max-width:880px;margin:auto;padding:28px 16px 40px;display:grid;gap:20px}.lobby .sub{margin-top:4px}.forms{display:grid;grid-template-columns:1fr 1fr;gap:16px}.form,.modal{background:var(--panel);padding:16px;border-radius:8px}.form{display:grid;align-content:start;gap:12px}.forms .form{grid-template-rows:auto auto 1fr auto}.field{display:grid;gap:4px;min-width:0}.field input,.field select{width:100%}.fields{display:grid;grid-template-columns:1fr 1.4fr auto;align-items:end;gap:8px}.checks{display:grid;gap:6px}.checks label{display:flex;gap:6px;align-items:flex-start}input[type=checkbox]{accent-color:var(--accent)}
+.pane{position:relative;display:grid;grid-template-columns:minmax(0,1fr);place-items:center;padding:20px 12px;background:var(--bg);min-height:500px}.modal{width:min(100%,760px);border:1px solid var(--line)}.modal.live-modal{width:min(100%,640px)}.modal-header{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-bottom:12px;border-bottom:1px solid var(--line)}.modal-grid{display:grid;grid-template-columns:156px minmax(0,1fr);gap:20px;padding-top:16px}.nav{display:grid;align-content:start;gap:4px}.nav button{text-align:left;white-space:normal}.nav .selected{background:var(--raised);font-weight:600;box-shadow:inset 2px 0 var(--accent)}
+.stack{display:grid;grid-template-columns:minmax(0,1fr);gap:12px}.split{display:grid;grid-template-columns:1fr 1fr;gap:12px}.footer{border-top:1px solid var(--line);padding-top:12px;justify-content:flex-end;flex-wrap:wrap}.error{color:var(--err);display:flex;gap:8px;align-items:flex-start}.notice .number{white-space:normal}.notice{border-left:2px solid var(--warn);padding-left:8px}.compact-pip{width:min(100%,440px);aspect-ratio:16/9;position:relative;border-radius:8px;overflow:hidden;background:#000 url(film-frame.jpg) center/cover no-repeat;color:#fff}.pip-head,.pip-foot{position:absolute;left:0;right:0;padding:8px;background:var(--overlay)}.pip-head{top:0}.pip-foot{bottom:0}.compact-pip button:not(.primary){background:transparent;color:#fff}.compact-pip .seek{background:rgb(255 255 255/.36)}
+.icons{display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:8px;padding:16px}.sample{display:grid;justify-items:center;gap:8px;padding:12px;background:var(--panel);border-radius:6px;text-align:center}.app-icon{background:var(--accent);color:#000;border-radius:24%;display:grid;place-items:center}.app-icon svg{width:65%;height:65%}
+@media(max-width:980px){.workspace,.cinema .workspace{grid-template-columns:minmax(0,1fr) minmax(200px,36%);gap:12px}.tabs span{display:none}.tabs .chosen span{display:block}.tabs button{padding-inline:3px}}
+@media(max-width:740px){body{padding:12px}.workspace,.cinema .workspace{grid-template-columns:1fr;padding:12px}.tabs span,.cinema .tabs span{display:block}.fields,.forms{grid-template-columns:1fr}.bar .status{display:none}}
+@media(max-width:460px){.modal-grid,.split{grid-template-columns:1fr}.nav{grid-template-columns:repeat(2,minmax(0,1fr))}.nav button{padding-inline:6px;overflow-wrap:anywhere}.tabs button{font-size:11px}.tabs span,.cinema .tabs span{display:none}.cinema .tabs .chosen span{display:block}.tabs .chosen span{display:block}.cinema .tabs .chosen span{display:block}.form,.modal{padding:12px}}
+</style>
+<main>
+<h1>PshonHub 0.6.0 · концепты</h1>
+<div class="review">
+<label>Вариант<select id="variant"><option value="balanced">Комната и видео</option><option value="cinema">Видео в фокусе</option></select></label>
+<label>Экран<select id="scene"><option value="room">Комната · очередь</option><option value="streams">Комната · трансляции</option><option value="lobby">Лобби</option><option value="settings">Настройки</option><option value="live">Запуск трансляции</option><option value="blocked">Запуск · нет разрешения</option><option value="pip">PiP</option><option value="icons">Иконки</option></select></label>
+<label>Тема<select id="theme"><option value="dark">Тёмная</option><option value="light">Светлая</option></select></label>
+</div>
+<div id="app"></div>
+</main>
+<script>
+const app=document.querySelector('#app');
+const variant=document.querySelector('#variant');
+const scene=document.querySelector('#scene');
+const theme=document.querySelector('#theme');
+const shapes={
+  "list-video": "<path d=\"M12 12H3\" /><path d=\"M16 6H3\" /><path d=\"M12 18H3\" /><path d=\"m16 12 5 3-5 3v-6Z\" />",
+  "search": "<circle cx=\"11\" cy=\"11\" r=\"8\" /><path d=\"m21 21-4.3-4.3\" />",
+  "history": "<path d=\"M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8\" /><path d=\"M3 3v5h5\" /><path d=\"M12 7v5l4 2\" />",
+  "users": "<path d=\"M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2\" /><circle cx=\"9\" cy=\"7\" r=\"4\" /><path d=\"M22 21v-2a4 4 0 0 0-3-3.87\" /><path d=\"M16 3.13a4 4 0 0 1 0 7.75\" />",
+  "radio": "<path d=\"M4.9 19.1C1 15.2 1 8.8 4.9 4.9\" /><path d=\"M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5\" /><circle cx=\"12\" cy=\"12\" r=\"2\" /><path d=\"M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5\" /><path d=\"M19.1 4.9C23 8.8 23 15.1 19.1 19\" />",
+  "settings": "<path d=\"M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z\" /><circle cx=\"12\" cy=\"12\" r=\"3\" />",
+  "sliders-horizontal": "<line x1=\"21\" x2=\"14\" y1=\"4\" y2=\"4\" /><line x1=\"10\" x2=\"3\" y1=\"4\" y2=\"4\" /><line x1=\"21\" x2=\"12\" y1=\"12\" y2=\"12\" /><line x1=\"8\" x2=\"3\" y1=\"12\" y2=\"12\" /><line x1=\"21\" x2=\"16\" y1=\"20\" y2=\"20\" /><line x1=\"12\" x2=\"3\" y1=\"20\" y2=\"20\" /><line x1=\"14\" x2=\"14\" y1=\"2\" y2=\"6\" /><line x1=\"8\" x2=\"8\" y1=\"10\" y2=\"14\" /><line x1=\"16\" x2=\"16\" y1=\"18\" y2=\"22\" />",
+  "picture-in-picture-2": "<path d=\"M21 9V6a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v10c0 1.1.9 2 2 2h4\" /><rect width=\"10\" height=\"7\" x=\"12\" y=\"13\" rx=\"2\" />",
+  "maximize": "<path d=\"M8 3H5a2 2 0 0 0-2 2v3\" /><path d=\"M21 8V5a2 2 0 0 0-2-2h-3\" /><path d=\"M3 16v3a2 2 0 0 0 2 2h3\" /><path d=\"M16 21h3a2 2 0 0 0 2-2v-3\" />",
+  "skip-forward": "<polygon points=\"5 4 15 12 5 20 5 4\" /><line x1=\"19\" x2=\"19\" y1=\"5\" y2=\"19\" />",
+  "link-2": "<path d=\"M9 17H7A5 5 0 0 1 7 7h2\" /><path d=\"M15 7h2a5 5 0 1 1 0 10h-2\" /><line x1=\"8\" x2=\"16\" y1=\"12\" y2=\"12\" />",
+  "ellipsis": "<circle cx=\"12\" cy=\"12\" r=\"1\" /><circle cx=\"19\" cy=\"12\" r=\"1\" /><circle cx=\"5\" cy=\"12\" r=\"1\" />",
+  "volume-2": "<path d=\"M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z\" /><path d=\"M16 9a5 5 0 0 1 0 6\" /><path d=\"M19.364 18.364a9 9 0 0 0 0-12.728\" />",
+  "rotate-ccw": "<path d=\"M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8\" /><path d=\"M3 3v5h5\" />",
+  "rotate-cw": "<path d=\"M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8\" /><path d=\"M21 3v5h-5\" />",
+  "play": "<polygon points=\"6 3 20 12 6 21 6 3\" />",
+  "pause": "<rect x=\"14\" y=\"4\" width=\"4\" height=\"16\" rx=\"1\" /><rect x=\"6\" y=\"4\" width=\"4\" height=\"16\" rx=\"1\" />",
+  "panel-right": "<rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\" /><path d=\"M15 3v18\" />",
+  "refresh-cw": "<path d=\"M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8\" /><path d=\"M21 3v5h-5\" /><path d=\"M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16\" /><path d=\"M8 16H3v5\" />",
+  "log-out": "<path d=\"M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4\" /><polyline points=\"16 17 21 12 16 7\" /><line x1=\"21\" x2=\"9\" y1=\"12\" y2=\"12\" />",
+  "x": "<path d=\"M18 6 6 18\" /><path d=\"m6 6 12 12\" />",
+  "plus": "<path d=\"M5 12h14\" /><path d=\"M12 5v14\" />",
+  "shuffle": "<path d=\"m18 14 4 4-4 4\" /><path d=\"m18 2 4 4-4 4\" /><path d=\"M2 18h1.973a4 4 0 0 0 3.3-1.7l5.454-8.6a4 4 0 0 1 3.3-1.7H22\" /><path d=\"M2 6h1.972a4 4 0 0 1 3.6 2.2\" /><path d=\"M22 18h-6.041a4 4 0 0 1-3.3-1.8l-.359-.45\" />",
+  "repeat": "<path d=\"m17 2 4 4-4 4\" /><path d=\"M3 11v-1a4 4 0 0 1 4-4h14\" /><path d=\"m7 22-4-4 4-4\" /><path d=\"M21 13v1a4 4 0 0 1-4 4H3\" />",
+  "circle-alert": "<circle cx=\"12\" cy=\"12\" r=\"10\" /><line x1=\"12\" x2=\"12\" y1=\"8\" y2=\"12\" /><line x1=\"12\" x2=\"12.01\" y1=\"16\" y2=\"16\" />",
+  "arrow-up-right": "<path d=\"M7 7h10v10\" /><path d=\"M7 17 17 7\" />",
+  "app-mark": "<path d=\"M3 8V5a1 1 0 0 1 1-1h12M3 12v5a2 2 0 0 0 2 2h13M19 4h1a1 1 0 0 1 1 1v3M21 13v5\"/><path d=\"m9 8 7 4-7 4z\" fill=\"currentColor\" stroke=\"none\"/>"
+};
+const glyph=(name)=>'<svg class="ico" viewBox="0 0 24 24" aria-hidden="true">'+shapes[name]+'</svg>';
+const rewindLabel='<text x="12" y="12.5" text-anchor="middle" dominant-baseline="central" fill="currentColor" stroke="none" font-size="8" font-weight="600">10</text>';
+shapes['rotate-ccw']+=rewindLabel;
+shapes['rotate-cw']+=rewindLabel;
+const btn=(name,label,cls='',action='')=>'<button type="button" class="ico-btn quiet '+cls+'" title="'+label+'" aria-label="'+label+'"'+(action?' data-action="'+action+'"':'')+'>'+glyph(name)+'</button>';
+const logo='<span class="brand">Pshon<b>Hub</b></span>';
+const muted=(s)=>'<span class="dim">'+s+'</span>';
+let closed=variant.value==='cinema', paused=false, tab='queue', advanced=false;
+const tabs=[['queue','list-video','Очередь'],['search','search','Поиск'],['history','history','История'],['members','users','Участники'],['streams','radio','Трансляции']];
+function bar(room){return '<header class="bar"><div class="group">'+logo+(room?'<strong class="ellipsis">Киноклуб</strong><span class="group status small dim"><i class="dot"></i>В комнате</span>':'')+'</div><div class="group">'+(room?btn('link-2','Скопировать приглашение')+'<button type="button">Комната</button>'+btn('log-out','Выйти из комнаты','','lobby'):'')+btn('settings','Настройки','','settings')+'</div></header>';}
+function transport(pip=false){
+return '<div class="transport"><div class="group">'+btn(paused?'play':'pause',paused?'Воспроизвести':'Пауза','primary play','play')+btn('rotate-ccw','Назад 10 секунд')+btn('rotate-cw','Вперёд 10 секунд')+(pip?'':btn('skip-forward','Следующее'))+btn('volume-2','Звук')+'</div><small class="number">2:48 / 10:34</small><span class="fill"></span>'+ (pip?'':btn('sliders-horizontal','Качество, скорость, субтитры')+btn('picture-in-picture-2','Картинка в картинке','','pip')+btn('maximize','На весь экран'))+'</div>';
+}
+const seek='<div class="seek" aria-hidden="true"><b></b></div>';
+function media(title,subtitle,current=false){
+return '<div class="item'+(current?' current':'')+'">'+(current?'<img src="film-frame.jpg" alt="">':'<span class="blank">'+glyph('play')+'</span>')+'<div class="fill"><div class="ellipsis active-text" title="'+title+'">'+title+'</div><div class="ellipsis small dim">'+subtitle+'</div></div>'+btn('ellipsis','Действия с видео')+'</div>';
+}
+function side(){
+let content='';
+if(tab==='queue') content='<div class="group"><input type="text" aria-label="Ссылка на видео" placeholder="Вставьте ссылку на видео">'+btn('plus','Добавить в очередь')+'</div><div class="row"><small>2 видео</small><div class="group">'+btn('shuffle','Перемешать')+btn('repeat','Повтор')+btn('ellipsis','Действия с очередью')+'</div></div><div>'+media('Big Buck Bunny — Blender Foundation','Сейчас играет · 10:34',true)+media('Sintel','Blender Foundation · 14:48')+'</div>';
+if(tab==='streams') content='<div class="row"><h3>Трансляции</h3></div><button class="primary" data-action="live">Начать трансляцию</button><div class="stack"><div class="group"><i class="dot live-dot"></i><strong>Вечерний стрим</strong></div><small>В эфире · Марина · 2 зрителя</small><div class="group"><button>Смотреть у себя</button><button>Показать всем</button></div></div><small>Прямое соединение между участниками (P2P)</small>';
+if(tab==='search') content='<label class="field">Поиск видео<input type="text" placeholder="Название или автор"></label>';
+if(tab==='history') content='<h3>История</h3>'+media('Sintel','Blender Foundation · 14:48');
+if(tab==='members') content='<h3>Участники · 2</h3><div>Саша (вы) · Владелец</div><div>Марина</div>';
+return '<aside class="side"><nav class="tabs" aria-label="Разделы комнаты">'+tabs.map(([id,icon,label])=>'<button type="button" class="'+(id===tab?'chosen':'')+'" aria-pressed="'+(id===tab)+'" title="'+label+'" aria-label="'+label+'" data-tab="'+id+'">'+glyph(icon)+'<span>'+label+'</span></button>').join('')+'</nav><div class="side-body">'+content+'</div></aside>';
+}
+function room(){
+const cinema=variant.value==='cinema';
+return bar(true)+(cinema?'<div style="padding:8px 16px 0;display:flex;justify-content:flex-end"><button aria-expanded="'+!closed+'" data-action="sidebar">'+glyph('panel-right')+' Панель комнаты</button></div>':'')+
+'<div class="workspace'+(cinema&&closed?' closed':'')+'"><section class="player" aria-label="Плеер"><div class="frame" role="img" aria-label="Кадр из Big Buck Bunny"></div><div class="controls">'+seek+transport()+'</div><div class="meta"><h3 class="ellipsis" title="Big Buck Bunny — Blender Foundation">Big Buck Bunny — Blender Foundation</h3></div></section>'+side()+'</div>';
+}
+const field=(label,value)=>'<label class="field"><span>'+label+'</span><input type="text" value="'+value+'"></label>';
+const picker=(label,value)=>'<label class="field"><span>'+label+'</span><select><option>'+value+'</option></select></label>';
+const check=(label,on=false)=>'<label><input type="checkbox" '+(on?'checked':'')+'> '+label+'</label>';
+function lobby(){
+return bar(false)+'<div class="lobby"><div><h2>Смотрите вместе</h2><p class="dim sub">Создайте комнату или войдите по приглашению.</p></div><section class="form"><div class="fields">'+field('Ваше имя','Саша')+field('Сервер комнат','ws://127.0.0.1:8787/ws')+'<button>Подключиться</button></div><div class="row"><small class="fill">Не подключено</small><button data-action="room">Смотреть без сервера</button></div></section>'+
+'<div class="forms"><section class="form"><h3>Создать комнату</h3>'+field('Название','Вечер кино')+'<div class="stack">'+field('Пароль (необязательно)','')+'<div class="checks">'+check('Приватная (по ссылке)')+check('Ждать отстающих при буферизации',true)+check('Управлять могут все',true)+'</div></div><button class="primary" data-action="room">Создать</button></section>'+
+'<section class="form"><h3>Войти в комнату</h3>'+field('Ссылка-приглашение или идентификатор','')+'<div class="stack">'+field('Пароль, если установлен','')+'<small>Недавние комнаты · Киноклуб</small></div><button class="primary" data-action="room">Войти</button></section></div></div>';
+}
+function modal(title,content,live=false){
+return bar(true)+'<div class="pane"><section class="modal'+(live?' live-modal':'')+'"><div class="modal-header"><h2>'+title+'</h2>'+btn('x','Закрыть','','room')+'</div>'+content+'</section></div>';
+}
+function settings(){
+const sections=['Общие','Воспроизведение','Сеть и прокси','Синхронизация','PiP и клавиши','Зависимости','Обновления','Диагностика'];
+return modal('Настройки','<div class="modal-grid"><nav class="nav" aria-label="Разделы настроек">'+sections.map(s=>'<button type="button" class="quiet '+(s==='Сеть и прокси'?'selected':'')+'">'+s+'</button>').join('')+'</nav><section class="stack"><h3>Сеть и прокси</h3><div class="checks">'+check('Использовать SOCKS5-прокси',true)+'</div>'+field('Адрес','socks5h://127.0.0.1:2080')+'<h3>Через прокси</h3><div class="checks">'+['YouTube','Twitch','Другие сайты','Прямые ссылки','Миниатюры, yt-dlp и обновления','Сервер комнат'].map((s,i)=>check(s,i<5)).join('')+'</div><small class="group"><i class="dot"></i>Мост прокси запущен</small></section></div>');
+}
+function live(blocked){
+return modal('Начать трансляцию','<div class="stack" style="padding-top:12px"><div class="group"><div class="fill">'+picker('Что транслировать',blocked?'Нет доступных источников':'Экран 1 · 1920 × 1080')+'</div>'+btn('refresh-cw','Обновить список')+'</div>'+
+(blocked?'<p class="error">'+glyph('circle-alert')+'<span><strong>Нет разрешения на захват экрана</strong><br>Разрешите запись экрана и системного звука в настройках macOS и перезапустите PshonHub.</span></p>':'')+
+field('Название','Совместный просмотр')+'<div class="split">'+picker('Разрешение','1080p')+picker('Частота кадров','60 к/с')+'</div>'+picker('Звук','Звук системы')+
+'<details '+(advanced?'open':'')+'><summary>Расширенные параметры</summary><div class="split" style="margin-top:8px">'+picker('Кодек','Автоматически')+picker('Кодировщик','Автоматически')+picker('Режим','Баланс')+picker('Битрейт','Автоматически')+picker('Битрейт звука','Opus 128 кбит/с')+'<div class="checks">'+check('Аппаратное кодирование',true)+check('HDR (10 бит)')+'</div></div></details>'+
+'<div class="notice"><div class="number">Исходящий поток · до 6,1 Мбит/с на зрителя</div><small>Прямое соединение (P2P). Автор и зрители видят IP-адреса друг друга. Видео не проходит через сервер комнаты и не записывается.</small></div><div class="footer"><button data-action="room">Отмена</button><button class="primary" '+(blocked?'disabled':'data-action="streams"')+'>Начать</button></div></div>',true);
+}
+function pip(){return bar(true)+'<div class="pane"><div class="compact-pip"><header class="pip-head group"><strong class="fill ellipsis">Big Buck Bunny</strong>'+btn('arrow-up-right','Вернуться в главное окно','','room')+btn('x','Закрыть PiP','','room')+'</header><div class="pip-foot">'+seek+transport(true)+'</div></div></div>';}
+function icons(){
+const sheet=[...tabs.map(([,i,s])=>[i,s]),['settings','Настройки'],['sliders-horizontal','Параметры видео'],['picture-in-picture-2','PiP'],['maximize','На весь экран'],['skip-forward','Следующее'],['link-2','Приглашение'],['ellipsis','Действия'],['volume-2','Звук']];
+return '<div class="icons">'+sheet.map(([i,s])=>'<div class="sample">'+glyph(i)+'<span>'+s+'</span></div>').join('')+'</div><div class="icons"><div class="sample"><img src="../../../assets/icons/pshonhub.png" alt="" width="64" height="64"><span>Текущий значок · 64</span></div><div class="sample"><span class="app-icon" style="width:64px;height:64px">'+glyph('app-mark')+'</span><span>Значок приложения · 64</span></div><div class="sample"><div class="group">'+[32,24,16].map(x=>'<span class="app-icon" style="width:'+x+'px;height:'+x+'px">'+glyph('app-mark')+'</span>').join('')+'</div><span>32 / 24 / 16</span></div></div>';
+}
+function render(){
+app.className=(theme.value==='light'?'light ':'')+(variant.value==='cinema'?'cinema':'');
+app.innerHTML=({room,streams:room,lobby,settings,live:()=>live(false),blocked:()=>live(true),pip,icons})[scene.value]();
+}
+for(const control of [variant,scene,theme]) control.addEventListener('change',()=>{
+if(control===scene){tab=scene.value==='streams'?'streams':'queue';closed=variant.value==='cinema'&&scene.value==='room';}
+if(control===variant)closed=variant.value==='cinema'&&scene.value==='room';
+render();
+});
+app.addEventListener('toggle',event=>{if(event.target.tagName==='DETAILS')advanced=event.target.open;},true);
+app.addEventListener('click',event=>{
+const button=event.target.closest('button');
+if(!button)return;
+const {action,tab:nextTab}=button.dataset;
+if(nextTab){tab=nextTab;render();app.querySelector('[data-tab='+nextTab+']').focus();return;}
+if(!action)return;
+if(action==='play')paused=!paused;
+else if(action==='sidebar')closed=!closed;
+else{scene.value=action;if(action==='streams')tab='streams';}
+render();app.querySelector('[data-action='+action+']')?.focus();
+});
+for(const [key,control] of Object.entries({variant,scene,theme})){
+const value=new URLSearchParams(location.search).get(key);
+if(value&&Array.from(control.options).some(option=>option.value===value))control.value=value;
+}
+if(scene.value==='streams')tab='streams';
+closed=variant.value==='cinema'&&scene.value==='room';
+render();
+</script>
+</html>

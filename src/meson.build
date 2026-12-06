@@ -137,7 +137,7 @@ if not live_opt.disabled()
     ldc_opts = cmake.subproject_options()
     ldc_opts.add_cmake_defines({
       'NO_WEBSOCKET' : true, 'NO_EXAMPLES' : true, 'NO_TESTS' : true,
-      'USE_GNUTLS' : false, 'USE_MBEDTLS' : false, 'USE_NICE' : false,
+      'USE_GNUTLS' : false, 'USE_MBEDTLS' : false, 'USE_NICE' : false, 'USE_SYSTEM_JUICE' : false,
       'BUILD_SHARED_LIBS' : false, 'CMAKE_POSITION_INDEPENDENT_CODE' : true,
       'OPENSSL_ROOT_DIR' : openssl_dep.type_name() == 'pkgconfig' ? openssl_dep.get_variable(pkgconfig : 'prefix') : '',
       'CMAKE_POLICY_VERSION_MINIMUM' : '3.5',
@@ -208,9 +208,9 @@ if not live_opt.disabled()
       'live/stream_muxer.cpp',
       'live/transport.cpp',
       'live/video_encoder.cpp',
-      dependencies : [media_dep, capture_dep, json_dep, ldc_dep, openssl_dep] + av_deps)
+      dependencies : [media_dep, capture_dep, protocol_dep, ldc_dep, openssl_dep] + av_deps)
     live_dep = declare_dependency(link_with : live_lib, compile_args : ['-DPH_HAVE_LIVE=1'],
-      dependencies : [media_dep, capture_dep, json_dep, ldc_dep, openssl_dep] + av_deps)
+      dependencies : [media_dep, capture_dep, protocol_dep, ldc_dep, openssl_dep] + av_deps)
     live_enabled = true
   endif
 endif

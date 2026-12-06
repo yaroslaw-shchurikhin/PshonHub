@@ -337,7 +337,8 @@ void emit_audio(state_t& state, CMSampleBufferRef sample) {
 
 - (void)stream:(SCStream*)stream didStopWithError:(NSError*)error {
     (void)stream;
-    m_state->report_stop(ph::capture::to_utf8(error.localizedDescription));
+    auto reason = ph::capture::to_utf8(error.localizedDescription);
+    m_state->report_stop(m_audio ? "захват звука прерван: " + reason : std::move(reason));
 }
 
 @end
@@ -406,9 +407,11 @@ public:
     mac_session_t(std::shared_ptr<state_t> state, double fps) : m_state(std::move(state)), m_fps(fps) {}
 
     ~mac_session_t() override { stop(); }
+    audio_mode_t audio_mode() const override { return m_audio_mode; }
+    bool excludes_own_audio() const override { return m_excludes_own_audio; }
 
     result_t<void> start(SCContentFilter* video_filter, SCStreamConfiguration* video_config,
-                         SCContentFilter* audio_filter, bool exclude_own_audio) {
+                         SCContentFilter* audio_filter, audio_mode_t audio_mode, bool exclude_own_audio) {
         m_video_queue = dispatch_queue_create("ph.capture.video", DISPATCH_QUEUE_SERIAL);
         m_audio_queue = dispatch_queue_create("ph.capture.audio", DISPATCH_QUEUE_SERIAL);
         std::string error;
@@ -460,10 +463,12 @@ public:
                       sampleHandlerQueue:m_audio_queue
                                    error:&add_error];
             if (!added || !start_stream(m_audio, error)) {
-                log::warn("capture", "звук не захватывается: {}",
-                          added ? error : to_utf8(add_error.localizedDescription));
                 m_audio = nil;
+                return make_error(errc_t::unsupported, "звук не захватывается: " +
+                    (added ? error : to_utf8(add_error.localizedDescription)));
             }
+            m_audio_mode = audio_mode;
+            m_excludes_own_audio = exclude_own_audio;
         }
         return {};
     }
@@ -527,6 +532,8 @@ private:
     dispatch_queue_t m_audio_queue = nil;
     SCStream* m_video = nil;
     SCStream* m_audio = nil;
+    audio_mode_t m_audio_mode = audio_mode_t::none;
+    bool m_excludes_own_audio = false;
     SCStreamConfiguration* m_video_config = nil;
     PHCaptureOutput* m_video_output = nil;
     PHCaptureOutput* m_audio_output = nil;
@@ -700,6 +707,9 @@ public:
             SCContentFilter* audio_filter = nil;
             if (options.m_audio != audio_mode_t::none) {
                 SCDisplay* any = content.displays.firstObject;
+                if (!any) {
+                    return make_error(errc_t::not_found, "нет экрана для запуска захвата звука");
+                }
                 int audio_pid = 0;
                 if (options.m_audio == audio_mode_t::application) {
                     SCRunningApplication* app =
@@ -710,7 +720,7 @@ public:
                     audio_filter = [[SCContentFilter alloc] initWithDisplay:any
                                                       includingApplications:@[ app ]
                                                            exceptingWindows:@[]];
-                } else if (any) {
+                } else {
                     audio_filter = [[SCContentFilter alloc] initWithDisplay:any excludingWindows:@[]];
                 }
             }
@@ -741,7 +751,7 @@ public:
                 config.queueDepth = 8;
             }
             auto session = std::make_unique<mac_session_t>(state, options.m_fps);
-            auto started = session->start(video_filter, config, audio_filter, options.m_exclude_own_audio);
+            auto started = session->start(video_filter, config, audio_filter, options.m_audio, options.m_exclude_own_audio);
             if (!started) {
                 return started.error();
             }

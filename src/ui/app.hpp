@@ -80,7 +80,7 @@ public:
         std::filesystem::path m_settings_file;
     };
 
-    app_t(paths_t paths, std::function<void()> wakeup);
+    app_t(paths_t paths, std::function<void()> wakeup, bool null_audio = false);
     ~app_t();
 
     void tick(int64_t now_us);
@@ -174,7 +174,7 @@ public:
 
 private:
     void add_instantly(const std::string& input, media_item_t placeholder, std::string_view mode);
-    void build_services();
+    void build_services(bool null_audio);
     void update_asset_endpoint();
     void on_room_error(const std::string& code, const std::string& message);
     media::source_context_t source_context(const media::source_t& source) const;

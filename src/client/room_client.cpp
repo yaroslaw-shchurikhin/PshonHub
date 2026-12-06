@@ -289,8 +289,17 @@ void room_client_t::handle_message(const std::string& text) {
         return;
     }
     if (type == msg::k_error) {
-        const std::string code = j.value("code", "");
-        const std::string message = j.value("message", "");
+        field_reader_t fields(j);
+        const auto code = fields.string("code", 128);
+        const auto message = fields.string("message", limits::k_max_message_bytes, false);
+        const auto seq = fields.optional_integer("seq", 0, INT64_MAX);
+        if (!fields.ok()) {
+            return;
+        }
+        if (seq && m_callbacks.m_on_stream_error && m_callbacks.m_on_stream_error(*seq, code, message)) {
+            changed();
+            return;
+        }
         if (code == error_code::k_resume_failed) {
             // Комната истекла или нас удалили, пока не было связи.
             const bool was = m_in_room;
@@ -719,11 +728,13 @@ void room_client_t::kick(const std::string& member_id) {
     send(m);
 }
 
-void room_client_t::stream_start(const json_t& fields) {
+int64_t room_client_t::stream_start(const json_t& fields) {
     json_t m = make_message(msg::k_stream_start);
     m.update(fields);
-    m["seq"] = next_seq();
+    const auto seq = next_seq();
+    m["seq"] = seq;
     send(m);
+    return seq;
 }
 
 void room_client_t::stream_update(const std::string& stream_id, const json_t& fields) {
@@ -739,12 +750,15 @@ void room_client_t::stream_stop(const std::string& stream_id) {
     send(m);
 }
 
-void room_client_t::stream_watch(const std::string& stream_id, const json_t& decode, bool audio_only) {
+int64_t room_client_t::stream_watch(const std::string& stream_id, const json_t& decode, bool audio_only) {
     json_t m = make_message(msg::k_stream_watch);
     m["stream"] = stream_id;
     m["decode"] = decode;
     m["audio_only"] = audio_only;
+    const auto seq = next_seq();
+    m["seq"] = seq;
     send(m);
+    return seq;
 }
 
 void room_client_t::stream_unwatch(const std::string& stream_id) {

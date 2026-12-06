@@ -22,7 +22,8 @@ struct live_start_options_t {
     std::string m_source_id;   // из list_sources(); "test" — испытательный источник
     std::string m_name;        // название трансляции (пусто — имя участника)
     capture::audio_mode_t m_audio = capture::audio_mode_t::system;
-    std::string m_audio_app;   // приложение при audio_mode_t::application
+    std::string m_audio_app;           // приложение при audio_mode_t::application
+    bool m_include_own_audio = false;
     bool m_cursor = true;
     int m_width = 0;           // 0 — исходный размер
     int m_height = 0;
@@ -67,12 +68,17 @@ class live_service_t {
 public:
     using notify_t = std::function<void(const std::string& text, bool error)>;
 
-    live_service_t(room_client_t& room, worker_pool_t& pool, task_queue_t& main, notify_t notify);
+    using backend_factory_t = std::function<std::unique_ptr<capture::backend_t>()>;
+
+    live_service_t(room_client_t& room, worker_pool_t& pool, task_queue_t& main, notify_t notify,
+                   backend_factory_t backend_factory = capture::make_backend);
     ~live_service_t();
+    void shutdown();
     live_service_t(const live_service_t&) = delete;
     live_service_t& operator=(const live_service_t&) = delete;
 
     std::shared_ptr<sources::live_hub_t> hub() const;
+    bool on_stream_error(int64_t seq, const std::string& code, const std::string& message);
     void on_stream_message(const std::string& type, const protocol::json_t& message);
     void tick(int64_t now_us);
     int64_t next_wakeup_ms() const;
@@ -101,13 +107,16 @@ private:
     struct hub_state_t;
     struct watch_t;
     struct capture_sink_t;
+    struct capture_start_t;
 
     void sync_hub();
     void update_watches(int64_t now_us);
     void request_watch(watch_t& watch, int64_t now_us);
     void drop_receiver(watch_t& watch);
+    void fail_watch(watch_t& watch, const std::string& reason);
     void on_session(const std::string& stream, const protocol::json_t& message);
     void announce();
+    void finish_cancelled_start();
     void create_sender();
     void stop_local(const std::string& reason, bool notify_server);
     live::transport_config_t transport_from(const protocol::json_t& ice) const;
@@ -117,6 +126,7 @@ private:
     worker_pool_t& m_pool;
     task_queue_t& m_main;
     notify_t m_notify;
+    backend_factory_t m_backend_factory;
     std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
     std::shared_ptr<std::atomic<int64_t>> m_clock_offset = std::make_shared<std::atomic<int64_t>>(0);
     std::shared_ptr<hub_state_t> m_hub;
@@ -131,6 +141,7 @@ private:
     int64_t m_started_us = 0;
     std::shared_ptr<capture_sink_t> m_sink;
     std::shared_ptr<capture::session_t> m_capture;
+    std::shared_ptr<capture_start_t> m_capture_start;
     std::shared_ptr<live::sender_t> m_sender;
     live::transport_config_t m_transport;
     live::sender_stats_t m_sender_stats;
@@ -140,6 +151,10 @@ private:
     int m_announced_h = 0;
     std::string m_announced_codec;
     uint64_t m_start_serial = 0;
+    int64_t m_start_seq = 0;
+    int64_t m_start_deadline_us = 0;
+    int64_t m_cancelled_start_seq = 0;
+    int64_t m_cancelled_start_deadline_us = 0;
 
     std::map<std::string, std::unique_ptr<watch_t>> m_watches;
 };

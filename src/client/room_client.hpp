@@ -58,6 +58,7 @@ public:
         // Сообщения трансляций для владельца соединений (stream_started, stream_session,
         // stream_viewer, stream_signal, stream_ended). Список трансляций — streams().
         std::function<void(const std::string& type, const protocol::json_t& message)> m_on_stream;
+        std::function<bool(int64_t seq, const std::string& code, const std::string& message)> m_on_stream_error;
     };
 
     using transport_factory_t = std::function<std::unique_ptr<transport_t>(transport_t::callbacks_t)>;
@@ -113,10 +114,10 @@ public:
     const reload_request_t& reload_request() const { return m_reload; }
 
     // Прямые трансляции (расширение "live"). fields — name, w, h, fps, codec, video, audio, hdr.
-    void stream_start(const protocol::json_t& fields);
+    int64_t stream_start(const protocol::json_t& fields);
     void stream_update(const std::string& stream_id, const protocol::json_t& fields);
     void stream_stop(const std::string& stream_id);
-    void stream_watch(const std::string& stream_id, const protocol::json_t& decode, bool audio_only);
+    int64_t stream_watch(const std::string& stream_id, const protocol::json_t& decode, bool audio_only);
     void stream_unwatch(const std::string& stream_id);
     void stream_signal(const std::string& stream_id, const std::string& to, const protocol::json_t& data);
     const std::vector<protocol::stream_info_t>& streams() const { return m_streams; }

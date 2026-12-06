@@ -26,6 +26,16 @@ jobs:
     name: Release draft
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        if: github.ref_type == 'tag'
+      - name: Verify the tag version
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(sed -nE "s/^[[:space:]]*version : '([^']+)'.*/\1/p" meson.build)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Meson version $version"
+            exit 1
+          fi
       - name: Create the draft for a tag
         if: github.ref_type == 'tag'
         run: |
@@ -52,7 +62,7 @@ jobs:
             libglib2.0-dev libva-dev
       - uses: actions/checkout@v4
       - name: Configure
-        run: meson setup build -Dbuildtype=release
+        run: meson setup build -Dbuildtype=release -Dlive=enabled
       - name: Build
         run: ninja -C build
       - name: Test
@@ -61,7 +71,8 @@ jobs:
         run: |
           scripts/fetch-tools.sh linux dist/tools
           scripts/package-linux.sh build dist
-          tar -czf dist/pshonhub-server-$(grep -m1 "version :" meson.build | sed -E "s/.*'([^']+)'.*/\1/")-linux-x86_64.tar.gz \
+          version=$(grep -m1 "version :" meson.build | sed -E "s/.*'([^']+)'.*/\1/")
+          tar -czf "dist/pshonhub-server-$version-linux-x86_64.tar.gz" \
             -C build/src pshonhub-server
       - uses: actions/upload-artifact@v4
         if: github.ref_type != 'tag'
@@ -80,14 +91,15 @@ jobs:
     runs-on: ubuntu-latest
     container: ubuntu:26.04
     steps:
+      - uses: actions/checkout@v4
       - name: Desktop runtime only (no build dependencies)
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            ca-certificates xvfb xauth libgl1 libegl1 libgl1-mesa-dri libgbm1 libdrm2 libvulkan1 \
+            ca-certificates python3 xvfb xauth libgl1 libegl1 libgl1-mesa-dri libgbm1 libdrm2 libvulkan1 \
             libva2 libva-drm2 libva-x11-2 libva-wayland2 libvdpau1 libx11-6 libxcb1 libxcb-shape0 \
             libxcb-render0 libxcb-xfixes0 libxcb-shm0 libxcb-randr0 libxext6 libwayland-client0 libwayland-egl1 libwayland-cursor0 \
-            libasound2t64 libfreetype6 libfontconfig1 libexpat1 zlib1g
+            libasound2t64 libfreetype6 libfontconfig1 libexpat1 zlib1g libssl3t64
       - uses: actions/download-artifact@v4
         if: github.ref_type != 'tag'
         with:
@@ -96,7 +108,7 @@ jobs:
         if: github.ref_type == 'tag'
         run: |
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gh
-          gh release download "$GITHUB_REF_NAME" --pattern 'PshonHub-*-linux-x86_64.tar.gz'
+          gh release download "$GITHUB_REF_NAME" --pattern 'PshonHub-*-linux-x86_64.tar.gz' --pattern 'pshonhub-server-*-linux-x86_64.tar.gz'
       - name: Smoke test
         run: |
           pkg=$(ls PshonHub-*-linux-x86_64.tar.gz)
@@ -115,13 +127,22 @@ jobs:
           ./share/pshonhub/tools/ytdlp/yt-dlp_linux --version
           ./share/pshonhub/tools/deno --version
           ./pshonhub-probe "$SMOKE_URL" --seconds 3
-          HOME=/tmp xvfb-run -a -s "-screen 0 1600x1000x24" ./pshonhub --selftest "$GITHUB_WORKSPACE/shots" --selftest-url "$SMOKE_URL"
+          PSHONHUB_SELFTEST_NULL_AUDIO=1 HOME=/tmp xvfb-run -a -s "-screen 0 1600x1000x24" ./pshonhub --selftest "$GITHUB_WORKSPACE/shots" --selftest-url "$SMOKE_URL"
+      - name: Two packaged clients on Xvfb
+        run: |
+          mkdir -p live-server
+          tar -xzf pshonhub-server-*-linux-x86_64.tar.gz -C live-server
+          PSHONHUB_SELFTEST_NULL_AUDIO=1 PSHONHUB_LIVE_TEST_SOFTWARE=1 PSHONHUB_LIVE_TEST_SOURCE=test:idle \
+            LIBGL_ALWAYS_SOFTWARE=1 SDL_VIDEO_DRIVER=x11 xvfb-run -a -s "-screen 0 1600x1000x24" \
+            python3 scripts/selftest-live.py PshonHub-*-linux-x86_64/pshonhub live-server/pshonhub-server shots/live
       - uses: actions/upload-artifact@v4
         if: always()
         continue-on-error: true
         with:
           name: selftest-linux
-          path: shots/*.png
+          path: |
+            shots/**/*.png
+            shots/live/**/*.log
           retention-days: 7
 
   macos:
@@ -134,8 +155,8 @@ jobs:
         run: brew install meson ninja cmake mpv ffmpeg sdl3 boost nlohmann-json openssl webp dylibbundler
       - name: Configure
         run: |
-          meson setup build -Dbuildtype=release \
-            -Dpkg_config_path=$(brew --prefix libarchive)/lib/pkgconfig,$(brew --prefix curl)/lib/pkgconfig,$(brew --prefix zlib)/lib/pkgconfig
+          meson setup build -Dbuildtype=release -Dlive=enabled \
+            "-Dpkg_config_path=$(brew --prefix libarchive)/lib/pkgconfig,$(brew --prefix curl)/lib/pkgconfig,$(brew --prefix zlib)/lib/pkgconfig"
       - name: Build
         run: ninja -C build
       - name: Test
@@ -162,7 +183,11 @@ jobs:
           security import "$RUNNER_TEMP/signing.p12" -k "$keychain" -P "$P12_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" >/dev/null
           # codesign на раннере ищет цепочку сертификата только в списке поиска — одного --keychain мало.
-          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          existing_keychains=()
+          while IFS= read -r path; do
+            existing_keychains+=("$path")
+          done < <(security list-keychains -d user | sed -E 's/^[[:space:]]*"([^"]+)".*/\1/')
+          security list-keychains -d user -s "$keychain" "${existing_keychains[@]}"
           rm "$RUNNER_TEMP/signing.p12"
           identity=$(security find-identity -p codesigning "$keychain" | awk '/\)/ {print $2; exit}')
           echo "PH_CODESIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
@@ -193,12 +218,16 @@ jobs:
           $app/Contents/Resources/tools/deno --version
           $app/Contents/MacOS/pshonhub-probe "$SMOKE_URL" --seconds 3
           $app/Contents/MacOS/PshonHub --selftest "$GITHUB_WORKSPACE/shots" --selftest-url "$SMOKE_URL"
+      - name: Two packaged clients on the macOS desktop
+        run: python3 scripts/selftest-live.py dist/PshonHub.app/Contents/MacOS/PshonHub build/src/pshonhub-server shots/live
       - uses: actions/upload-artifact@v4
         if: always()
         continue-on-error: true
         with:
           name: selftest-macos
-          path: shots/*.png
+          path: |
+            shots/**/*.png
+            shots/live/**/*.log
           retention-days: 7
       - uses: actions/upload-artifact@v4
         if: github.ref_type != 'tag'
@@ -231,7 +260,7 @@ jobs:
             mingw-w64-ucrt-x86_64-nlohmann-json mingw-w64-ucrt-x86_64-sdl3 mingw-w64-ucrt-x86_64-mpv mingw-w64-ucrt-x86_64-zlib
             mingw-w64-ucrt-x86_64-libwebp mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ffmpeg
       - name: Configure
-        run: meson setup build -Dbuildtype=release
+        run: meson setup build -Dbuildtype=release -Dlive=enabled
       - name: Build
         run: ninja -C build
       - name: Test
@@ -254,6 +283,20 @@ jobs:
           assets\tools\deno.exe --version || exit /b 1
           pshonhub-probe.exe "%SMOKE_URL%" --seconds 3 || exit /b 1
           pshonhub-server.exe --help || exit /b 1
+      - name: Two packaged clients on the Windows desktop
+        shell: pwsh
+        env:
+          PSHONHUB_SELFTEST_NULL_AUDIO: '1'
+          PSHONHUB_LIVE_TEST_SOFTWARE: '1'
+        run: python scripts/selftest-live.py dist/PshonHub/pshonhub.exe dist/PshonHub/pshonhub-server.exe shots/live
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: selftest-windows
+          path: |
+            shots/**/*.png
+            shots/live/**/*.log
+          retention-days: 7
       - uses: actions/upload-artifact@v4
         if: github.ref_type != 'tag'
         continue-on-error: true
@@ -269,7 +312,7 @@ jobs:
 
   release-checksums:
     name: Release checksums
-    needs: [linux, macos, windows]
+    needs: [linux-package-test, macos, windows, server-image]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     steps:

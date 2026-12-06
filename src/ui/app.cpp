@@ -72,7 +72,7 @@ std::string error_text(const std::string& code, const std::string& message) {
 
 } // namespace
 
-app_t::app_t(paths_t paths, std::function<void()> wakeup) : m_paths(std::move(paths)), m_wakeup(std::move(wakeup)) {
+app_t::app_t(paths_t paths, std::function<void()> wakeup, bool null_audio) : m_paths(std::move(paths)), m_wakeup(std::move(wakeup)) {
     m_queue.set_wakeup(m_wakeup);
     if (auto loaded = config::load(m_paths.m_settings_file)) {
         m_settings = std::move(*loaded);
@@ -84,7 +84,7 @@ app_t::app_t(paths_t paths, std::function<void()> wakeup) : m_paths(std::move(pa
         const std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
         m_history = client::watch_history_t::from_json(protocol::json_t::parse(text, nullptr, false));
     }
-    build_services();
+    build_services(null_audio);
     build_updater();
 }
 
@@ -104,16 +104,21 @@ app_t::~app_t() {
     m_room->disconnect();
     m_playback.reset();
 #if PH_HAVE_LIVE
+    if (m_live) {
+        m_live->shutdown();
+    }
+#endif
+    m_pool.shutdown(); // задачи пула ссылаются на сервисы приложения
+#if PH_HAVE_LIVE
     m_live.reset();
 #endif
     m_room.reset();
-    m_pool.shutdown(); // задачи пула ссылаются на сервисы ниже
     if (m_bridge) {
         m_bridge->stop();
     }
 }
 
-void app_t::build_services() {
+void app_t::build_services(bool null_audio) {
     m_deps = std::make_unique<tools::dependency_manager_t>(m_paths.m_data / "tools", m_paths.m_resources / "tools");
     apply_dependency_settings();
     m_ytdlp = std::make_shared<tools::ytdlp_t>([this] { return m_deps->ytdlp_config(); });
@@ -128,6 +133,9 @@ void app_t::build_services() {
 
     player::mpv_config_t mpv_config;
     mpv_config.m_hwdec = m_settings.m_hwdec;
+    if (null_audio) {
+        mpv_config.m_ao = "null";
+    }
     m_player = std::make_unique<player::mpv_player_t>(mpv_config, m_wakeup);
     m_player->set_volume(m_settings.m_volume);
     m_player->set_muted(m_settings.m_muted);
@@ -151,6 +159,11 @@ void app_t::build_services() {
     cb.m_on_room_list = [this](std::vector<protocol::room_summary_t> rooms) { m_public_rooms = std::move(rooms); };
     cb.m_on_membership = [this](const std::string& server, const std::string& room, const std::string& member,
                                 const std::string& token) { remember_room(server, room, member, token); };
+#if PH_HAVE_LIVE
+    cb.m_on_stream_error = [this](int64_t seq, const std::string& code, const std::string& message) {
+        return m_live && m_live->on_stream_error(seq, code, message);
+    };
+#endif
     cb.m_on_stream = [this](const std::string& type, const protocol::json_t& message) {
 #if PH_HAVE_LIVE
         if (m_live) {

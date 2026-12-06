@@ -1,0 +1,60 @@
+--- a/deps/usrsctp/usrsctplib/netinet/sctp_callout.h
++++ b/deps/usrsctp/usrsctplib/netinet/sctp_callout.h
+@@ -88,6 +88,8 @@
+ /* Returns 1 if pending timer was stopped, 0 otherwise. */
+ int sctp_os_timer_stop(sctp_os_timer_t *);
+ void sctp_handle_tick(uint32_t);
++int sctp_os_timer_flags(sctp_os_timer_t *);
++void sctp_os_timer_deactivate(sctp_os_timer_t *);
+ 
+ #define SCTP_OS_TIMER_INIT	sctp_os_timer_init
+ /*
+@@ -99,9 +101,9 @@
+ #define SCTP_OS_TIMER_STOP	sctp_os_timer_stop
+ /* MT FIXME: Is the following correct? */
+ #define SCTP_OS_TIMER_STOP_DRAIN SCTP_OS_TIMER_STOP
+-#define	SCTP_OS_TIMER_PENDING(tmr) ((tmr)->c_flags & SCTP_CALLOUT_PENDING)
+-#define	SCTP_OS_TIMER_ACTIVE(tmr) ((tmr)->c_flags & SCTP_CALLOUT_ACTIVE)
+-#define	SCTP_OS_TIMER_DEACTIVATE(tmr) ((tmr)->c_flags &= ~SCTP_CALLOUT_ACTIVE)
++#define	SCTP_OS_TIMER_PENDING(tmr) (sctp_os_timer_flags(tmr) & SCTP_CALLOUT_PENDING)
++#define	SCTP_OS_TIMER_ACTIVE(tmr) (sctp_os_timer_flags(tmr) & SCTP_CALLOUT_ACTIVE)
++#define	SCTP_OS_TIMER_DEACTIVATE(tmr) sctp_os_timer_deactivate(tmr)
+ 
+ #if defined(__Userspace__)
+ void sctp_start_timer_thread(void);
+--- a/deps/usrsctp/usrsctplib/netinet/sctp_callout.c
++++ b/deps/usrsctp/usrsctplib/netinet/sctp_callout.c
+@@ -77,6 +77,7 @@
+ /*
+  * SCTP_TIMERQ_LOCK protects:
+  * - SCTP_BASE_INFO(callqueue)
++ * - sctp_callout.c_flags
+  * - sctp_os_timer_next: next timer to check
+  */
+ static sctp_os_timer_t *sctp_os_timer_next = NULL;
+@@ -148,6 +149,25 @@
+ 	TAILQ_REMOVE(&SCTP_BASE_INFO(callqueue), c, tqe);
+ 	SCTP_TIMERQ_UNLOCK();
+ 	return (1);
++}
++
++int
++sctp_os_timer_flags(sctp_os_timer_t *c)
++{
++	int flags;
++
++	SCTP_TIMERQ_LOCK();
++	flags = c->c_flags;
++	SCTP_TIMERQ_UNLOCK();
++	return (flags);
++}
++
++void
++sctp_os_timer_deactivate(sctp_os_timer_t *c)
++{
++	SCTP_TIMERQ_LOCK();
++	c->c_flags &= ~SCTP_CALLOUT_ACTIVE;
++	SCTP_TIMERQ_UNLOCK();
+ }
+ 
+ void

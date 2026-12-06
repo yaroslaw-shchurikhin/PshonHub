@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/worker_pool.hpp"
 #include "live/audio_encoder.hpp"
 #include "live/codec.hpp"
 #include "live/transport.hpp"
@@ -125,12 +126,13 @@ private:
     struct viewer_t;
 
     void group_loop(group_t& group);
+    static void retire_group(group_t& group);
     void ensure_group(video_codec_t codec, const encoder_desc_t& encoder);
     void connect_viewer(const std::string& id);
     void on_control(const std::string& viewer, const json_t& message);
     void request_keyframe(video_codec_t codec, bool viewer_waiting = false);
-    void update_rates(int64_t now_us);
-    void send_info(viewer_t& viewer);
+    void update_rates(int64_t now_us, std::vector<std::pair<std::shared_ptr<send_peer_t>, int64_t>>& pacing);
+    json_t viewer_info(const viewer_t& viewer);
     void send_stats();
     int64_t max_bitrate(const group_t& group) const;
     uint32_t video_rtp(int64_t capture_us) const;
@@ -140,11 +142,13 @@ private:
     sender_config_t m_config;
     callbacks_t m_callbacks;
     const int64_t m_epoch_us;
+    std::atomic<int64_t> m_manual_bitrate;
     std::atomic<int64_t> m_clock_offset_us{0};
 
     mutable std::mutex m_mutex;
     std::map<std::string, std::unique_ptr<viewer_t>> m_viewers;
-    std::map<video_codec_t, std::unique_ptr<group_t>> m_groups;
+    std::map<video_codec_t, std::shared_ptr<group_t>> m_groups;
+    worker_pool_t m_retirement{1};
     std::unique_ptr<audio_encoder_t> m_audio;
     std::mutex m_audio_mutex;
     std::string m_audio_error;
@@ -168,7 +172,8 @@ private:
     int64_t m_bytes_sent_prev_us = 0;
     int64_t m_outgoing_bps = 0;
     int64_t m_last_stats_us = 0;
-    bool m_demand = false;
+    std::atomic<bool> m_demand{false};
+    bool m_refresh_capture = false;
 };
 
 } // namespace ph::live

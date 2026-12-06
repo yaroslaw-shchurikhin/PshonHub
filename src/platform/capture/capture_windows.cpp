@@ -1,4 +1,5 @@
 #include "platform/capture/capture.hpp"
+#include "platform/capture/wasapi_silence.hpp"
 
 #include "core/log.hpp"
 #include "core/time.hpp"
@@ -44,6 +45,7 @@ struct AUDIOCLIENT_ACTIVATION_PARAMS {
 #include <charconv>
 #include <chrono>
 #include <cstring>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string_view>
@@ -712,10 +714,15 @@ WAVEFORMATEX float_format() {
 class audio_session_t {
 public:
     audio_session_t(std::shared_ptr<sink_t> sink, audio_mode_t mode, DWORD app_pid, bool exclude_own)
-        : m_sink(std::move(sink)), m_mode(mode), m_pid(app_pid), m_exclude_own(exclude_own) {
-        m_thread = std::thread([this] { loop(); });
-    }
+        : m_sink(std::move(sink)), m_mode(mode), m_pid(app_pid), m_exclude_own(exclude_own) {}
     ~audio_session_t() { stop(); }
+
+    std::string start() {
+        std::promise<std::string> ready;
+        auto result = ready.get_future();
+        m_thread = std::thread([this, ready = std::move(ready)]() mutable { loop(ready); });
+        return result.get();
+    }
 
     void stop() {
         m_stop = true;
@@ -725,24 +732,19 @@ public:
     }
 
 private:
-    ComPtr<IAudioClient> open(bool& process_loopback) {
+    ComPtr<IAudioClient> open() {
         WAVEFORMATEX format = float_format();
         constexpr REFERENCE_TIME k_buffer = 2'000'000; // 200 мс
-        process_loopback = false;
         if (m_mode == audio_mode_t::application || m_exclude_own) {
             const bool include = m_mode == audio_mode_t::application;
             if (auto client = activate_process_loopback(include ? m_pid : GetCurrentProcessId(), include)) {
                 if (SUCCEEDED(client->Initialize(AUDCLNT_SHAREMODE_SHARED,
                                                  AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
                                                  k_buffer, 0, &format, nullptr))) {
-                    process_loopback = true;
                     return client;
                 }
             }
-            if (include) {
-                log::warn(k_log, "звук приложения недоступен (нужна Windows 10 2004 или новее)");
-                return nullptr;
-            }
+            return nullptr;
         }
         ComPtr<IMMDeviceEnumerator> enumerator;
         ComPtr<IMMDevice> device;
@@ -763,31 +765,36 @@ private:
         return client;
     }
 
-    void loop() {
+    void loop(std::promise<std::string>& ready) {
         com_scope_t com;
-        bool process_loopback = false;
-        ComPtr<IAudioClient> client = open(process_loopback);
+        ComPtr<IAudioClient> client = open();
         ComPtr<IAudioCaptureClient> capture;
         if (!client || FAILED(client->GetService(__uuidof(IAudioCaptureClient),
                                                  reinterpret_cast<void**>(capture.GetAddressOf()))) ||
             FAILED(client->Start())) {
-            log::warn(k_log, "звук не захватывается: WASAPI");
+            if (m_mode == audio_mode_t::application) {
+                ready.set_value("WASAPI: не удалось запустить захват звука выбранного приложения");
+            } else if (m_exclude_own) {
+                ready.set_value("WASAPI: захват с исключением PshonHub недоступен");
+            } else {
+                ready.set_value("WASAPI: не удалось запустить захват устройства вывода");
+            }
             return;
         }
-        if (m_mode != audio_mode_t::application && !process_loopback && m_exclude_own) {
-            log::info(k_log, "звук PshonHub не исключается: петля по процессам недоступна");
-        }
+        ready.set_value({});
         // Без воспроизведения петля молчит; тишина дополняется, чтобы время звука не прерывалось.
         int64_t timeline_us = time::steady_us();
         while (!m_stop) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             UINT32 packet = 0;
             bool got = false;
-            while (SUCCEEDED(capture->GetNextPacketSize(&packet)) && packet > 0) {
+            HRESULT status = capture->GetNextPacketSize(&packet);
+            while (SUCCEEDED(status) && packet > 0) {
                 BYTE* data = nullptr;
                 UINT32 frames = 0;
                 DWORD flags = 0;
-                if (FAILED(capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr))) {
+                status = capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr);
+                if (FAILED(status)) {
                     break;
                 }
                 audio_frame_t frame;
@@ -797,20 +804,28 @@ private:
                 if (!(flags & AUDCLNT_BUFFERFLAGS_SILENT) && data) {
                     std::memcpy(frame.m_samples.data(), data, frame.m_samples.size() * sizeof(float));
                 }
-                capture->ReleaseBuffer(frames);
+                status = capture->ReleaseBuffer(frames);
+                if (FAILED(status)) {
+                    break;
+                }
                 const int64_t now = time::steady_us();
                 frame.m_capture_us = now - static_cast<int64_t>(frames) * 1'000'000 / k_sample_rate;
                 timeline_us = now;
                 got = true;
                 m_sink->audio(frame);
+                status = capture->GetNextPacketSize(&packet);
             }
-            const int64_t now = time::steady_us();
-            if (!got && now - timeline_us >= 50'000) {
-                const auto frames = static_cast<size_t>((now - timeline_us) * k_sample_rate / 1'000'000);
+            if (FAILED(status)) {
+                if (!m_stop) {
+                    m_sink->stopped("захват звука прерван: устройство WASAPI недоступно");
+                }
+                break;
+            }
+            const auto planned = wasapi_silence(time::steady_us(), got, k_sample_rate, timeline_us);
+            if (planned.m_frames != 0) {
                 audio_frame_t silence;
-                silence.m_capture_us = timeline_us;
-                silence.m_samples.assign(frames * 2, 0.0f);
-                timeline_us = now;
+                silence.m_capture_us = planned.m_capture_us;
+                silence.m_samples.assign(planned.m_frames * 2, 0.0f);
                 m_sink->audio(silence);
             }
         }
@@ -887,6 +902,8 @@ class windows_session_t final : public session_t {
 public:
     explicit windows_session_t(std::shared_ptr<sink_t> sink) : m_sink(std::move(sink)) {}
     ~windows_session_t() override { stop(); }
+    audio_mode_t audio_mode() const override { return m_audio_mode; }
+    bool excludes_own_audio() const override { return m_excludes_own_audio; }
 
     void set_frame_rate(double fps) override {
         if (m_video) {
@@ -911,6 +928,8 @@ public:
     std::shared_ptr<sink_t> m_sink;
     std::unique_ptr<session_t> m_video;
     std::unique_ptr<audio_session_t> m_audio;
+    audio_mode_t m_audio_mode = audio_mode_t::none;
+    bool m_excludes_own_audio = false;
 };
 
 class windows_backend_t final : public backend_t {
@@ -995,10 +1014,16 @@ public:
         }
         if (options.m_audio != audio_mode_t::none) {
             DWORD pid = 0;
-            if (options.m_audio == audio_mode_t::application && !parse_id(options.m_audio_app, "a:", pid)) {
+            if (options.m_audio == audio_mode_t::application &&
+                (!parse_id(options.m_audio_app, "a:", pid) || pid == GetCurrentProcessId() || process_name(pid).empty())) {
                 return make_error(errc_t::not_found, "приложение для звука не найдено");
             }
             session->m_audio = std::make_unique<audio_session_t>(sink, options.m_audio, pid, options.m_exclude_own_audio);
+            if (auto error = session->m_audio->start(); !error.empty()) {
+                return make_error(errc_t::unsupported, std::move(error));
+            }
+            session->m_audio_mode = options.m_audio;
+            session->m_excludes_own_audio = options.m_audio == audio_mode_t::system && options.m_exclude_own_audio;
         }
         if (!session->m_video && !session->m_audio) {
             return make_error(errc_t::invalid_argument, "нечего захватывать");

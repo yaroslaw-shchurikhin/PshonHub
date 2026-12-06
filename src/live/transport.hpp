@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/result.hpp"
 #include "live/audio_encoder.hpp"
 #include "live/codec.hpp"
 #include "live/frame_assembler.hpp"
@@ -77,9 +78,9 @@ public:
     peer_base_t(const peer_base_t&) = delete;
     peer_base_t& operator=(const peer_base_t&) = delete;
 
-    void handle_signal(const json_t& message);
-    // Отправить накопленных кандидатов ICE одним сообщением (вызывается периодически).
-    void flush_candidates();
+    status_t handle_signal(const json_t& message);
+    // Сначала отправить локальное описание, затем накопленных кандидатов ICE.
+    void flush_signals();
     void send_control(const json_t& message);
     peer_stats_t stats() const;
     peer_state_t state() const { return m_state.load(); }
@@ -88,13 +89,15 @@ public:
 protected:
     peer_base_t(const transport_config_t& config, callbacks_t callbacks);
     void attach_control(std::shared_ptr<rtc::DataChannel> channel);
-    virtual void on_remote_description() {}
+    virtual void detach_media() {}
 
     callbacks_t m_callbacks;
     std::shared_ptr<rtc::PeerConnection> m_pc;
     std::shared_ptr<rtc::DataChannel> m_control;
+    std::atomic<bool> m_closing{false};
     std::atomic<peer_state_t> m_state{peer_state_t::connecting};
     std::mutex m_mutex;
+    json_t m_pending_description;
     std::vector<json_t> m_pending_candidates;
     bool m_gathering_done = false;
     bool m_done_sent = false;
@@ -124,14 +127,18 @@ public:
     void send_audio(const encoded_audio_t& frame, uint32_t rtp_timestamp);
     // Скорость равномерной отправки пакетов: кадры не уходят в сеть пачкой.
     void set_pacing(int64_t bps);
-    uint64_t pacing_overflows() const { return m_overflows.load(); }
+    uint64_t pacing_overflows() const { return m_overflows->load(); }
 
 private:
     send_peer_config_t m_media;
     std::shared_ptr<rtc::Track> m_video;
     std::shared_ptr<rtc::Track> m_audio;
     std::shared_ptr<rtc::PacingHandler> m_pacing;
-    std::atomic<uint64_t> m_overflows{0};
+    struct keyframe_callback_t;
+    void detach_media() override;
+
+    std::shared_ptr<keyframe_callback_t> m_keyframe_callback;
+    std::shared_ptr<std::atomic<uint64_t>> m_overflows = std::make_shared<std::atomic<uint64_t>>(0);
 };
 
 struct receive_stats_t {
@@ -170,14 +177,15 @@ public:
 private:
     void on_track(std::shared_ptr<rtc::Track> track);
 
-    media_callbacks_t m_media;
+    void detach_media() override;
+
+    std::shared_ptr<struct receive_media_state_t> m_media;
     mutable std::mutex m_tracks_mutex;
     std::shared_ptr<rtc::Track> m_video;
     std::shared_ptr<rtc::Track> m_audio;
     std::optional<video_codec_t> m_video_codec;
     std::shared_ptr<class receive_handler_t> m_video_handler;
     std::shared_ptr<class receive_handler_t> m_audio_handler;
-    std::atomic<int64_t> m_rtt_us{50'000};
     std::atomic<int64_t> m_last_pli_us{0};
 };
 

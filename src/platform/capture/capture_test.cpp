@@ -23,7 +23,7 @@ constexpr int k_audio_chunk = 480; // 10 мс при 48 кГц
 // неподвижный «рабочий стол» с небольшим движущимся окном; "test:idle" — то же, но окно 2 с
 // движется и 3 с стоит. Как опрашивающий захват (X11, PrintWindow), источник отдаёт кадры с
 // заданной частотой, даже если они не изменились.
-enum class pattern_t { full, desktop, idle };
+enum class pattern_t { full, desktop, idle, still };
 
 pattern_t pattern_of(std::string_view id) {
     if (id == "test:desktop") {
@@ -31,6 +31,9 @@ pattern_t pattern_of(std::string_view id) {
     }
     if (id == "test:idle") {
         return pattern_t::idle;
+    }
+    if (id == "test:still") {
+        return pattern_t::still;
     }
     return pattern_t::full;
 }
@@ -43,12 +46,14 @@ public:
         m_height = options.m_height > 0 ? options.m_height & ~1 : k_default_height;
         m_fps = options.m_fps > 0 ? options.m_fps : 30;
         m_video_thread = std::thread([this] { video_loop(); });
-        if (options.m_audio != audio_mode_t::none) {
+        m_audio_mode = options.m_audio;
+        if (m_audio_mode != audio_mode_t::none) {
             m_audio_thread = std::thread([this] { audio_loop(); });
         }
     }
 
     ~test_session_t() override { stop(); }
+    audio_mode_t audio_mode() const override { return m_audio_mode; }
 
     void set_frame_rate(double fps) override {
         std::lock_guard lock(m_mutex);
@@ -139,7 +144,7 @@ private:
             }
         }
         // Окно с градиентом, которое ездит по экрану; у "test:idle" — 2 с движения, 3 с покоя.
-        int64_t step = index;
+        int64_t step = m_pattern == pattern_t::still ? 0 : index;
         if (m_pattern == pattern_t::idle) {
             const auto per_second = static_cast<int64_t>(std::max(1.0, fps));
             const int64_t cycle = index / (5 * per_second);
@@ -196,6 +201,7 @@ private:
     std::atomic<bool> m_repeat{false};
     std::thread m_video_thread;
     std::thread m_audio_thread;
+    audio_mode_t m_audio_mode = audio_mode_t::none;
 };
 
 class test_backend_t final : public backend_t {
@@ -223,7 +229,10 @@ public:
         auto idle = source;
         idle.m_id = "test:idle";
         idle.m_title = "Испытательный рабочий стол с паузами";
-        return std::vector<source_t>{source, desktop, idle};
+        auto still = source;
+        still.m_id = "test:still";
+        still.m_title = "Неподвижная испытательная картинка";
+        return std::vector<source_t>{source, desktop, idle, still};
     }
 
     result_t<std::unique_ptr<session_t>> start(const options_t& options, callbacks_t callbacks) override {

@@ -1,0 +1,133 @@
+--- a/deps/usrsctp/usrsctplib/user_atomic.h
++++ b/deps/usrsctp/usrsctplib/user_atomic.h
+@@ -41,6 +41,15 @@
+ 
+ #include <stdio.h>
+ #include <sys/types.h>
++
++/* Shared snapshots read under different SCTP locks. */
++#if defined(_WIN32)
++#define sctp_atomic_load_u32(p) ((uint32_t)InterlockedCompareExchange((LPLONG)(p), 0, 0))
++#define sctp_atomic_exchange_u32(p, v) ((uint32_t)InterlockedExchange((LPLONG)(p), (LONG)(v)))
++#else
++#define sctp_atomic_load_u32(p) __atomic_load_n((p), __ATOMIC_RELAXED)
++#define sctp_atomic_exchange_u32(p, v) __atomic_exchange_n((p), (v), __ATOMIC_RELAXED)
++#endif
+ 
+ #if defined(__APPLE__) || defined(_WIN32)
+ #if defined(_WIN32)
+--- a/deps/usrsctp/usrsctplib/netinet/sctp_indata.c
++++ b/deps/usrsctp/usrsctplib/netinet/sctp_indata.c
+@@ -1878,7 +1878,7 @@
+ 		}
+ 		if (tsn == (asoc->cumulative_tsn + 1)) {
+ 			/* Update cum-ack */
+-			asoc->cumulative_tsn = tsn;
++			sctp_atomic_exchange_u32(&asoc->cumulative_tsn, tsn);
+ 		}
+ 		return (0);
+ 	}
+@@ -2316,7 +2316,7 @@
+ 	/* Here we tidy up things */
+ 	if (tsn == (asoc->cumulative_tsn + 1)) {
+ 		/* Update cum-ack */
+-		asoc->cumulative_tsn = tsn;
++		sctp_atomic_exchange_u32(&asoc->cumulative_tsn, tsn);
+ 	}
+ 	if (last_chunk) {
+ 		*m = NULL;
+@@ -2472,7 +2472,7 @@
+ 			break;
+ 		}
+ 	}
+-	asoc->cumulative_tsn = asoc->mapping_array_base_tsn + (at-1);
++	sctp_atomic_exchange_u32(&asoc->cumulative_tsn, asoc->mapping_array_base_tsn + (at-1));
+ 
+ 	if (SCTP_TSN_GT(asoc->cumulative_tsn, asoc->highest_tsn_inside_map) &&
+             SCTP_TSN_GT(asoc->cumulative_tsn, asoc->highest_tsn_inside_nr_map)) {
+@@ -5623,7 +5623,7 @@
+ 	 * gap
+ 	 */
+ 	SCTP_CALC_TSN_TO_GAP(gap, new_cum_tsn, asoc->mapping_array_base_tsn);
+-	asoc->cumulative_tsn = new_cum_tsn;
++	sctp_atomic_exchange_u32(&asoc->cumulative_tsn, new_cum_tsn);
+ 	if (gap >= m_size) {
+ 		if ((long)gap > sctp_sbspace(&stcb->asoc, &stcb->sctp_socket->so_rcv)) {
+ 			struct mbuf *op_err;
+--- a/deps/usrsctp/usrsctplib/netinet/sctp_input.c
++++ b/deps/usrsctp/usrsctplib/netinet/sctp_input.c
+@@ -353,7 +353,8 @@
+ 	asoc->str_reset_seq_in = asoc->asconf_seq_in + 1;
+ 
+ 	asoc->mapping_array_base_tsn = ntohl(init->initial_tsn);
+-	asoc->tsn_last_delivered = asoc->cumulative_tsn = asoc->asconf_seq_in;
++	asoc->tsn_last_delivered = asoc->asconf_seq_in;
++	sctp_atomic_exchange_u32(&asoc->cumulative_tsn, asoc->asconf_seq_in);
+ 
+ 	asoc->advanced_peer_ack_point = asoc->last_acked_seq;
+ 	/* open the requested streams */
+--- a/deps/usrsctp/usrsctplib/netinet/sctp_pcb.h
++++ b/deps/usrsctp/usrsctplib/netinet/sctp_pcb.h
+@@ -600,11 +600,7 @@
+ 	struct sctp_block_entry *block_entry;	/* pointer locked by  socket
+ 						 * send buffer */
+ 	struct sctp_association asoc;
+-	/*-
+-	 * freed_by_sorcv_sincelast is protected by the sockbuf_lock NOT the
+-	 * tcb_lock. Its special in this way to help avoid extra mutex calls
+-	 * in the reading of data.
+-	 */
++	/* Shared between the socket reader and SACK generation. */
+ 	uint32_t freed_by_sorcv_sincelast;
+ 	uint32_t total_sends;
+ 	uint32_t total_recvs;
+--- a/deps/usrsctp/usrsctplib/netinet/sctp_output.c
++++ b/deps/usrsctp/usrsctplib/netinet/sctp_output.c
+@@ -11326,7 +11326,7 @@
+ 	}
+ #endif
+ 	/* reset the readers interpretation */
+-	stcb->freed_by_sorcv_sincelast = 0;
++	sctp_atomic_exchange_u32(&stcb->freed_by_sorcv_sincelast, 0);
+ 
+ 	if (type == SCTP_SELECTIVE_ACK) {
+ 		sack = mtod(a_chk->data, struct sctp_sack_chunk *);
+--- a/deps/usrsctp/usrsctplib/netinet/sctputil.c
++++ b/deps/usrsctp/usrsctplib/netinet/sctputil.c
+@@ -6058,7 +6058,7 @@
+ 		SCTP_TCB_UNLOCK(stcb);
+ 	} else {
+ 		/* Update how much we have pending */
+-		stcb->freed_by_sorcv_sincelast = dif;
++		sctp_atomic_exchange_u32(&stcb->freed_by_sorcv_sincelast, dif);
+ 	}
+  out:
+ 	if (so && r_unlocked && hold_rlock) {
+@@ -6496,8 +6496,7 @@
+ 			 * we then will go to the sctp_user_rcvd() that will
+ 			 * not lock until it KNOWs it MUST send a WUP-SACK.
+ 			 */
+-			freed_so_far = (uint32_t)stcb->freed_by_sorcv_sincelast;
+-			stcb->freed_by_sorcv_sincelast = 0;
++			freed_so_far = sctp_atomic_exchange_u32(&stcb->freed_by_sorcv_sincelast, 0);
+ 		}
+ 	}
+ 	if (stcb &&
+@@ -6557,7 +6556,7 @@
+ 		 * update off the real current cum-ack, if we have an stcb.
+ 		 */
+ 		if ((control->do_not_ref_stcb == 0) && stcb)
+-			sinfo->sinfo_cumtsn = stcb->asoc.cumulative_tsn;
++			sinfo->sinfo_cumtsn = sctp_atomic_load_u32(&stcb->asoc.cumulative_tsn);
+ 		/*
+ 		 * mask off the high bits, we keep the actual chunk bits in
+ 		 * there.
+@@ -7131,7 +7130,7 @@
+ #endif
+ 		}
+ 		/* Save the value back for next time */
+-		stcb->freed_by_sorcv_sincelast = freed_so_far;
++		sctp_atomic_exchange_u32(&stcb->freed_by_sorcv_sincelast, freed_so_far);
+ 		atomic_subtract_int(&stcb->asoc.refcnt, 1);
+ 	}
+ 	if (SCTP_BASE_SYSCTL(sctp_logging_level) &SCTP_RECV_RWND_LOGGING_ENABLE) {

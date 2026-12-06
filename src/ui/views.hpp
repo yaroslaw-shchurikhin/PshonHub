@@ -88,7 +88,9 @@ struct main_ui_state_t {
     bool m_live_initialized = false;   // поля диалога заполнены из настроек
     std::string m_live_source;
     std::string m_live_audio_app;
+    bool m_live_include_own_audio = false;
     std::array<char, 80> m_live_name{};
+    bool m_live_advanced = false;      // раскрыты «Расширенные параметры»
     float m_live_bitrate_mbps = 8.0f;
 };
 
@@ -99,7 +101,9 @@ struct pip_ui_state_t {
     bool m_hovered = false;
     // Прямоугольники элементов управления (в координатах окна) для hit-test перетаскивания.
     std::array<float, 4> m_controls_rect{0, 0, 0, 0};
+    std::array<float, 4> m_top_rect{0, 0, 0, 0}; // кнопки «вернуться» и «закрыть»
     bool m_controls_visible = false;
+    bool m_force_controls = false; // самотест: показать элементы управления без курсора
 };
 
 void draw_main_window(app_t& app, main_ui_state_t& state, const video_frame_t& frame, window_requests_t& requests);
@@ -109,6 +113,8 @@ void draw_streams_tab(app_t& app, main_ui_state_t& state);
 void draw_live_dialog(app_t& app, main_ui_state_t& state);
 // Индикатор своей трансляции в верхней панели (ничего, если трансляции нет).
 void draw_live_indicator(app_t& app, main_ui_state_t& state);
+// Ширина индикатора своей трансляции; 0 — трансляции нет.
+float live_indicator_width(app_t& app);
 // Текст поверх видео: почему трансляции не видно; пусто — показывать обычный текст.
 std::string live_placeholder_text(app_t& app);
 // Строки диагностики трансляции, которую сейчас показывает плеер (пусто — это не трансляция).

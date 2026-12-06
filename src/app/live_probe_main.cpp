@@ -57,7 +57,12 @@ struct options_t {
     double m_loss = 0;
     bool m_mpv = false;
     bool m_audio_only = false;
-    double m_leave_at = -1;  // зритель 0 уходит и возвращается через 2 с
+    double m_leave_at = -1;
+    double m_return_after = 2;
+    int m_join_cycles = 1;
+    double m_video_off_at = -1;
+    bool m_vary_bitrate = false;
+    bool m_check_offer_replacement = false;
     double m_join_at = -1;   // последний зритель подключается позже
     bool m_list = false;
     bool m_caps = false;
@@ -81,7 +86,12 @@ void usage() {
         "  --decode LIST          декодеры зрителей через запятую: all,h264,hevc+h264 ...\n"
         "  --loss R               доля пакетов видео, теряемых по пути к зрителям (0..0.5)\n"
         "  --audio-only           зрители только слушают\n"
-        "  --leave-at S           зритель 0 уходит в момент S и возвращается через 2 с\n"
+        "  --leave-at S           зритель 0 уходит в момент S\n"
+        "  --return-after S       задержка возврата зрителя (2 с)\n"
+        "  --join-cycles N        число циклов ухода и возврата (1)\n"
+        "  --check-offer-replacement  проверить отклонение SDP и замену соединения\n"
+        "  --vary-bitrate         менять потолок битрейта во время работы\n"
+        "  --video-off-at S       все зрители выключают видео на 12 с, затем проверяется восстановление\n"
         "  --join-at S            последний зритель подключается в момент S\n"
         "  --bind ADDR            локальный адрес ICE (127.0.0.1; any — все интерфейсы)\n"
         "  --hwdec MODE           аппаратное декодирование mpv (auto-safe)\n"
@@ -149,6 +159,16 @@ bool parse_args(int argc, char** argv, options_t& o) {
             o.m_audio_only = true;
         } else if (arg == "--leave-at" && next(v) && parse_double(v, d)) {
             o.m_leave_at = d;
+        } else if (arg == "--return-after" && next(v) && parse_double(v, d) && d > 0) {
+            o.m_return_after = d;
+        } else if (arg == "--join-cycles" && next(v) && parse_double(v, d) && d >= 1 && d <= 100) {
+            o.m_join_cycles = static_cast<int>(d);
+        } else if (arg == "--check-offer-replacement") {
+            o.m_check_offer_replacement = true;
+        } else if (arg == "--vary-bitrate") {
+            o.m_vary_bitrate = true;
+        } else if (arg == "--video-off-at" && next(v) && parse_double(v, d) && d >= 0) {
+            o.m_video_off_at = d;
         } else if (arg == "--join-at" && next(v) && parse_double(v, d)) {
             o.m_join_at = d;
         } else if (arg == "--bind" && next(v)) {
@@ -169,7 +189,14 @@ bool parse_args(int argc, char** argv, options_t& o) {
             return false;
         }
     }
-    return true;
+    if (o.m_check_offer_replacement &&
+        (o.m_seconds < 7 || o.m_viewers != 1 || o.m_mpv || o.m_audio_only || o.m_leave_at >= 0 ||
+         o.m_join_at >= 0 || o.m_video_off_at >= 0)) {
+        return false;
+    }
+    return o.m_video_off_at < 0 ||
+           (o.m_seconds >= o.m_video_off_at + 14 && !o.m_audio_only && o.m_audio && !o.m_mpv &&
+            o.m_leave_at < 0 && o.m_join_at < 0);
 }
 
 std::vector<live::decode_cap_t> viewer_decoders(const std::string& spec, const live::media_caps_t& local) {
@@ -492,6 +519,9 @@ int main(int argc, char** argv) {
         bus.post([&, needed] {
             if (session) {
                 session->set_frame_rate(needed ? options.m_fps : 0);
+                if (needed) {
+                    session->repeat_last_frame();
+                }
             }
         });
     };
@@ -507,6 +537,7 @@ int main(int argc, char** argv) {
                               : options.m_audio_app.empty() ? capture::audio_mode_t::system
                                                             : capture::audio_mode_t::application;
     capture_options.m_audio_app = options.m_audio_app;
+    capture_options.m_exclude_own_audio = backend->caps().m_exclude_own_audio;
     capture_options.m_hdr = options.m_hdr;
     capture::callbacks_t capture_callbacks;
     capture_callbacks.m_on_video = [&](const capture::video_frame_t& frame) { sender.push_video(frame); };
@@ -534,8 +565,10 @@ int main(int argc, char** argv) {
             }
             bus.post([&, id, message = std::move(message)] { sender.handle_signal(id, message); });
         };
-        viewer.m_receiver = std::make_unique<live::receiver_t>(rc, callbacks);
-        viewer.m_generation = 0;
+        if (!viewer.m_receiver) {
+            viewer.m_receiver = std::make_unique<live::receiver_t>(rc, callbacks);
+            viewer.m_generation = 0;
+        }
         live::viewer_caps_t vc;
         vc.m_decoders = viewer_decoders(
             index < static_cast<int>(options.m_viewer_decode.size()) ? options.m_viewer_decode[static_cast<size_t>(index)]
@@ -578,9 +611,22 @@ int main(int argc, char** argv) {
 
     const int64_t start_us = time::steady_us();
     int64_t last_report_us = start_us;
+    int64_t last_bitrate_change_us = start_us;
+    bool automatic_bitrate = true;
     int64_t cpu_prev = capture::process_cpu_time_us();
     bool left = false;
-    bool rejoined = false;
+    int join_cycles = 0;
+    double next_leave = options.m_leave_at;
+    bool video_off = false;
+    bool video_restored = false;
+    bool recovery_ok = true;
+    bool offer_preserved = false;
+    bool replacement_sent = false;
+    uint64_t original_generation = 0;
+    uint64_t original_frames = 0;
+    std::shared_ptr<media::byte_pipe_t> original_pipe;
+    std::optional<int64_t> original_clock;
+    std::map<std::string, std::pair<uint64_t, uint64_t>> before_resume;
     bool late_joined = options.m_join_at < 0;
     int64_t worst_first_frame_ms = -1;
     std::map<std::string, int64_t> join_time_us;
@@ -597,17 +643,73 @@ int main(int argc, char** argv) {
             break;
         }
         bus.drain();
+        if (options.m_vary_bitrate && now - last_bitrate_change_us >= 100'000) {
+            automatic_bitrate = !automatic_bitrate;
+            sender.set_bitrate(automatic_bitrate ? 0 : 2'000'000);
+            last_bitrate_change_us = now;
+        }
         sender.tick(now);
-        if (!left && options.m_leave_at >= 0 && t >= options.m_leave_at) {
+        if (!left && join_cycles < options.m_join_cycles && next_leave >= 0 && t >= next_leave) {
             left = true;
             std::printf("--- %.1f с: зритель v0 уходит\n", t);
             leave(*viewers.at("v0"));
         }
-        if (left && !rejoined && t >= options.m_leave_at + 2) {
-            rejoined = true;
+        if (left && t >= next_leave + options.m_return_after) {
+            left = false;
+            ++join_cycles;
+            next_leave = t + options.m_leave_at;
             std::printf("--- %.1f с: зритель v0 возвращается\n", t);
             join(*viewers.at("v0"), 0);
             join_time_us["v0"] = now;
+        }
+        if (options.m_check_offer_replacement && !replacement_sent) {
+            auto& viewer = *viewers.at("v0");
+            auto& receiver = *viewer.m_receiver;
+            if (!original_pipe && receiver.origin_server_us() && viewer.m_decoder && viewer.m_decoder->frames() > 0) {
+                original_pipe = receiver.pipe();
+                original_generation = receiver.pipe_generation();
+                original_clock = receiver.origin_server_us();
+                original_frames = viewer.m_decoder->frames();
+                receiver.handle_signal({{"type", "offer"}, {"sdp", "invalid SDP"}});
+                offer_preserved = receiver.pipe() == original_pipe && receiver.pipe_generation() == original_generation &&
+                                  receiver.origin_server_us() == original_clock &&
+                                  receiver.stats().m_peer.m_state == live::peer_state_t::connected;
+            }
+            if (offer_preserved && viewer.m_decoder && viewer.m_decoder->frames() >= original_frames + 20) {
+                offer_preserved = receiver.pipe() == original_pipe && receiver.pipe_generation() == original_generation &&
+                                  receiver.origin_server_us() == original_clock &&
+                                  receiver.stats().m_peer.m_state == live::peer_state_t::connected;
+                if (offer_preserved) {
+                    sender.remove_viewer(viewer.m_id);
+                    join(viewer, 0);
+                    replacement_sent = true;
+                }
+            }
+        }
+        if (options.m_video_off_at >= 0 && !video_off && t >= options.m_video_off_at) {
+            video_off = true;
+            for (auto& [id, viewer] : viewers) {
+                const auto stats = viewer->m_receiver->stats();
+                recovery_ok &= stats.m_peer.m_state == live::peer_state_t::connected && stats.m_video.m_frames > 0;
+                before_resume[id].first = stats.m_audio.m_frames;
+                viewer->m_receiver->set_audio_only(true);
+            }
+        }
+        if (video_off && !video_restored && t >= options.m_video_off_at + 12) {
+            video_restored = true;
+            const auto group_count = sender.stats().m_groups.size();
+            recovery_ok &= group_count == 0;
+            std::printf("--- %.1f с: групп после паузы: %zu\n", t, group_count);
+            for (auto& [id, viewer] : viewers) {
+                const auto stats = viewer->m_receiver->stats();
+                const auto prior_audio = before_resume[id].first;
+                const auto audio_during_pause = stats.m_audio.m_frames - std::min(stats.m_audio.m_frames, prior_audio);
+                recovery_ok &= audio_during_pause >= 1100 && stats.m_peer.m_state == live::peer_state_t::connected;
+                std::printf("--- %s: звук в паузе: %llu кадров\n", id.c_str(),
+                            static_cast<unsigned long long>(audio_during_pause));
+                before_resume[id] = {stats.m_audio.m_frames, stats.m_video.m_frames};
+                viewer->m_receiver->set_audio_only(false);
+            }
         }
         if (!late_joined && t >= options.m_join_at) {
             late_joined = true;
@@ -751,7 +853,18 @@ int main(int argc, char** argv) {
     }
 
     std::puts("=== итог ===");
-    bool ok = true;
+    bool ok = recovery_ok && (options.m_video_off_at < 0 || video_restored);
+    if (options.m_check_offer_replacement) {
+        const auto& viewer = *viewers.at("v0");
+        const auto& receiver = *viewer.m_receiver;
+        const bool replaced = replacement_sent && receiver.pipe() != original_pipe &&
+                              receiver.pipe_generation() == original_generation + 1 &&
+                              receiver.stats().m_peer.m_state == live::peer_state_t::connected &&
+                              viewer.m_decoder && viewer.m_decoder->frames() > 0;
+        std::printf("SDP: сохранено воспроизведение после отказа: %s, замена: %s\n",
+                    offer_preserved ? "да" : "нет", replaced ? "да" : "нет");
+        ok &= offer_preserved && replaced;
+    }
     for (auto& [id, viewer] : viewers) {
         const auto [p50, p95] = viewer->m_latency.total();
         uint64_t audio = viewer->m_decoder ? viewer->m_decoder->audio_frames() : 0;
@@ -760,6 +873,13 @@ int main(int argc, char** argv) {
                     id.c_str(), static_cast<unsigned long long>(viewer->m_total_frames),
                     static_cast<unsigned long long>(audio), p50, p95, static_cast<double>(viewer->m_idle_samples) / 10.0,
                     viewer->m_receiver ? viewer->m_receiver->stats().m_resyncs : 0);
+        if (video_restored) {
+            const auto stats = viewer->m_receiver->stats();
+            const auto [prior_audio, prior_video] = before_resume.at(id);
+            ok &= stats.m_audio.m_frames > prior_audio && stats.m_video.m_frames > prior_video &&
+                  stats.m_peer.m_state == live::peer_state_t::connected && viewer->m_decoder &&
+                  viewer->m_decoder->frames() > 0;
+        }
         if (!options.m_audio_only && !options.m_mpv && viewer->m_total_frames == 0) {
             ok = false;
         }

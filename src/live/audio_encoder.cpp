@@ -68,6 +68,9 @@ result_t<std::unique_ptr<audio_encoder_t>> audio_encoder_t::open(int bitrate) {
     auto& impl = *encoder->m_impl;
     impl.m_ctx = avcodec_alloc_context3(codec);
     auto* ctx = impl.m_ctx;
+    if (!ctx) {
+        return make_error(errc_t::internal, "нет памяти для контекста Opus");
+    }
     ctx->sample_rate = k_audio_rate;
     ctx->sample_fmt = native ? AV_SAMPLE_FMT_FLTP : AV_SAMPLE_FMT_FLT;
     av_channel_layout_default(&ctx->ch_layout, k_audio_channels);
@@ -77,11 +80,12 @@ result_t<std::unique_ptr<audio_encoder_t>> audio_encoder_t::open(int bitrate) {
         ctx->strict_std_compliance = FF_COMPLIANCE_EXPERIMENTAL;
     }
     AVDictionary* options = nullptr;
-    av_dict_set(&options, "application", "lowdelay", 0);
-    av_dict_set(&options, "frame_duration", "10", 0);
-    if (!native) {
-        // Ограниченный VBR: средний поток держится у заданного (без выбросов на тонах и тишине).
-        av_dict_set(&options, "vbr", "constrained", 0);
+    // Ограниченный VBR: средний поток держится у заданного (без выбросов на тонах и тишине).
+    if (av_dict_set(&options, "application", "lowdelay", 0) < 0 ||
+        av_dict_set(&options, "frame_duration", "10", 0) < 0 ||
+        (!native && av_dict_set(&options, "vbr", "constrained", 0) < 0)) {
+        av_dict_free(&options);
+        return make_error(errc_t::internal, "нет памяти для параметров Opus");
     }
     const int err = avcodec_open2(ctx, codec, &options);
     av_dict_free(&options);
@@ -90,14 +94,17 @@ result_t<std::unique_ptr<audio_encoder_t>> audio_encoder_t::open(int bitrate) {
     }
     impl.m_fifo = av_audio_fifo_alloc(AV_SAMPLE_FMT_FLT, k_audio_channels, k_audio_rate);
     impl.m_frame = av_frame_alloc();
-    impl.m_frame->nb_samples = ctx->frame_size;
-    impl.m_frame->format = ctx->sample_fmt;
-    av_channel_layout_copy(&impl.m_frame->ch_layout, &ctx->ch_layout);
-    impl.m_frame->sample_rate = k_audio_rate;
-    if (av_frame_get_buffer(impl.m_frame, 0) < 0) {
+    impl.m_packet = av_packet_alloc();
+    if (!impl.m_fifo || !impl.m_frame || !impl.m_packet) {
         return make_error(errc_t::internal, "нет памяти для звука");
     }
-    impl.m_packet = av_packet_alloc();
+    impl.m_frame->nb_samples = ctx->frame_size;
+    impl.m_frame->format = ctx->sample_fmt;
+    impl.m_frame->sample_rate = k_audio_rate;
+    if (av_channel_layout_copy(&impl.m_frame->ch_layout, &ctx->ch_layout) < 0 ||
+        av_frame_get_buffer(impl.m_frame, 0) < 0) {
+        return make_error(errc_t::internal, "нет памяти для звука");
+    }
     log::info(k_log, "audio encoder {} {} kbit/s, frame {} samples", codec->name, bitrate / 1000, ctx->frame_size);
     return encoder;
 }

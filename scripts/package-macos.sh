@@ -18,6 +18,8 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Framewor
 cp "$build_dir/src/app/pshonhub" "$app/Contents/MacOS/PshonHub"
 cp "$build_dir/src/app/pshonhub-probe" "$build_dir/src/app/pshonhub-updater" "$app/Contents/MacOS/"
 cp -R "$root/assets/fonts" "$root/assets/icons" "$app/Contents/Resources/"
+mkdir -p "$app/Contents/Resources/licenses"
+cp "$root/LICENSES.md" "$root/third_party/notices/"*.txt "$app/Contents/Resources/licenses/"
 
 # Иконка .icns из PNG 1024×1024 по сетке Apple (с прозрачными полями, scripts/make-icons.py).
 icon_src="$root/assets/icons/pshonhub-macos.png"
@@ -97,8 +99,12 @@ sign=(codesign --force --sign "$identity")
 if [ -n "${PH_CODESIGN_KEYCHAIN:-}" ]; then
   sign+=(--keychain "$PH_CODESIGN_KEYCHAIN")
 fi
-find "$app/Contents/Frameworks" "$app/Contents/Resources/tools" -path "$app/Contents/Resources/tools/ytdlp" -prune \
-  -o -type f -print 2>/dev/null | while read -r f; do
+sign_paths=("$app/Contents/Frameworks")
+if [ -d "$app/Contents/Resources/tools" ]; then
+  sign_paths+=("$app/Contents/Resources/tools")
+fi
+find "${sign_paths[@]}" -path "$app/Contents/Resources/tools/ytdlp" -prune \
+  -o -type f -print | while IFS= read -r f; do
   "${sign[@]}" "$f"
 done
 "${sign[@]}" "$app/Contents/MacOS/pshonhub-probe"

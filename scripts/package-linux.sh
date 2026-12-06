@@ -20,6 +20,8 @@ rm -rf "$dest"
 mkdir -p "$dest/bin" "$dest/lib" "$dest/share/pshonhub" "$dest/share/applications"
 cp "$build_dir/src/app/pshonhub" "$build_dir/src/app/pshonhub-probe" "$build_dir/src/app/pshonhub-updater" "$dest/bin/"
 cp -r "$root/assets/fonts" "$root/assets/icons" "$dest/share/pshonhub/"
+mkdir -p "$dest/share/pshonhub/licenses"
+cp "$root/LICENSES.md" "$root/third_party/notices/"*.txt "$dest/share/pshonhub/licenses/"
 if [ -d "$out_dir/tools" ]; then
   mkdir -p "$dest/share/pshonhub/tools"
   cp "$out_dir/tools/deno" "$dest/share/pshonhub/tools/"

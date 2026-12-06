@@ -1,0 +1,95 @@
+--- a/deps/libjuice/include/juice/juice.h
++++ b/deps/libjuice/include/juice/juice.h
+@@ -115,6 +115,7 @@
+ 	juice_cb_recv_t cb_recv;
+ 
+ 	void *user_ptr;
++	int relay_only;
+ 
+ } juice_config_t;
+ 
+--- a/deps/libjuice/src/agent.c
++++ b/deps/libjuice/src/agent.c
+@@ -108,6 +108,7 @@
+ 	agent->config.cb_gathering_done = config->cb_gathering_done;
+ 	agent->config.cb_recv = config->cb_recv;
+ 	agent->config.user_ptr = config->user_ptr;
++	agent->config.relay_only = config->relay_only;
+ 	if (alloc_failed) {
+ 		JLOG_FATAL("Memory allocation for configuration copy failed");
+ 		goto error;
+@@ -242,11 +243,13 @@
+ 	}
+ 
+ 	addr_record_t records[ICE_MAX_CANDIDATES_COUNT - 1];
+-	int records_count = conn_get_addrs(agent, records, ICE_MAX_CANDIDATES_COUNT - 1);
++	int records_count = agent->config.relay_only
++	                        ? 0
++	                        : conn_get_addrs(agent, records, ICE_MAX_CANDIDATES_COUNT - 1);
+ 	if (records_count < 0) {
+ 		JLOG_ERROR("Failed to gather local host candidates");
+ 		records_count = 0;
+-	} else if (records_count == 0) {
++	} else if (records_count == 0 && !agent->config.relay_only) {
+ 		JLOG_WARN("No local host candidates gathered");
+ 	} else if (records_count > ICE_MAX_CANDIDATES_COUNT - 1)
+ 		records_count = ICE_MAX_CANDIDATES_COUNT - 1;
+@@ -1361,6 +1364,8 @@
+ int agent_dispatch_stun(juice_agent_t *agent, void *buf, size_t size, stun_message_t *msg,
+                         const addr_record_t *src, const addr_record_t *relayed) {
+ 	if (msg->msg_method == STUN_METHOD_BINDING && msg->has_integrity) {
++		if (agent->config.relay_only && !relayed)
++			return 0;
+ 		JLOG_VERBOSE("STUN message is from the remote peer");
+ 		// Verify the message now
+ 		if (agent_verify_stun_binding(agent, buf, size, msg)) {
+@@ -2338,6 +2343,9 @@
+ 
+ int agent_add_local_reflexive_candidate(juice_agent_t *agent, ice_candidate_type_t type,
+                                         const addr_record_t *record) {
++	if (agent->config.relay_only)
++		return 0;
++
+ 	if (type != ICE_CANDIDATE_TYPE_SERVER_REFLEXIVE && type != ICE_CANDIDATE_TYPE_PEER_REFLEXIVE) {
+ 		JLOG_ERROR("Invalid type for local reflexive candidate");
+ 		return -1;
+@@ -2431,6 +2439,8 @@
+ 
+ int agent_add_candidate_pair(juice_agent_t *agent, ice_candidate_t *local, // local may be NULL
+                              ice_candidate_t *remote) {
++	if (agent->config.relay_only && (!local || local->type != ICE_CANDIDATE_TYPE_RELAYED))
++		return 0;
+ 	ice_candidate_pair_t pair;
+ 	bool is_controlling = agent->mode == AGENT_MODE_CONTROLLING;
+ 	if (ice_create_candidate_pair(local, remote, is_controlling, &pair)) {
+--- a/src/impl/icetransport.cpp
++++ b/src/impl/icetransport.cpp
+@@ -90,6 +90,7 @@
+ 	jconfig.cb_gathering_done = IceTransport::GatheringDoneCallback;
+ 	jconfig.cb_recv = IceTransport::RecvCallback;
+ 	jconfig.user_ptr = this;
++	jconfig.relay_only = config.iceTransportPolicy == TransportPolicy::Relay;
+ 
+ 	if (config.enableIceUdpMux) {
+ 		PLOG_DEBUG << "Enabling ICE UDP mux";
+@@ -104,7 +105,7 @@
+ 
+ 	// Pick a STUN server
+ 	for (auto &server : servers) {
+-		if (!server.hostname.empty() && server.type == IceServer::Type::Stun) {
++		if (!jconfig.relay_only && !server.hostname.empty() && server.type == IceServer::Type::Stun) {
+ 			if (server.port == 0)
+ 				server.port = 3478; // STUN UDP port
+ 			PLOG_INFO << "Using STUN server \"" << server.hostname << ":" << server.port << "\"";
+@@ -132,8 +133,9 @@
+ 		throw std::runtime_error("Failed to create the ICE agent");
+ 
+ 	// ICE-TCP
+-	juice_set_ice_tcp_mode(mAgent.get(), config.enableIceTcp ? JUICE_ICE_TCP_MODE_ACTIVE
+-	                                                         : JUICE_ICE_TCP_MODE_NONE);
++	juice_set_ice_tcp_mode(mAgent.get(), config.enableIceTcp && !jconfig.relay_only
++	                                        ? JUICE_ICE_TCP_MODE_ACTIVE
++	                                        : JUICE_ICE_TCP_MODE_NONE);
+ 
+ 	// Add TURN servers
+ 	for (const auto &server : servers)

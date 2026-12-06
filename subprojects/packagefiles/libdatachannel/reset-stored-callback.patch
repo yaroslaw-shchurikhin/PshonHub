@@ -1,0 +1,25 @@
+--- a/include/rtc/utils.hpp
++++ b/include/rtc/utils.hpp
+@@ -108,9 +108,21 @@
+ class synchronized_stored_callback final : public synchronized_callback<Args...> {
+ public:
+ 	template <typename... CArgs>
+-	synchronized_stored_callback(CArgs &&...cargs)
++	explicit synchronized_stored_callback(CArgs &&...cargs)
+ 	    : synchronized_callback<Args...>(std::forward<CArgs>(cargs)...) {}
+ 	~synchronized_stored_callback() {}
++
++	synchronized_stored_callback &operator=(std::function<void(Args...)> callback) {
++		synchronized_callback<Args...>::operator=(std::move(callback));
++		return *this;
++	}
++
++	synchronized_stored_callback &operator=(decltype(nullptr)) {
++		std::lock_guard lock(this->mutex);
++		synchronized_callback<Args...>::set(nullptr);
++		stored.reset();
++		return *this;
++	}
+ 
+ private:
+ 	void set(std::function<void(Args...)> func) {

@@ -1380,7 +1380,8 @@ TEST_CASE("live: stream lifecycle, sessions and signaling between owner and view
     h.join(3, room);
     CHECK(streams(h, 2).empty());
 
-    const std::string id = start_stream(h, 1);
+    const std::string id = start_stream(h, 1, {{"seq", 41}});
+    CHECK((*h.last(1, "stream_started"))["seq"] == 41);
     const json_t* session = h.last(1, "stream_session");
     REQUIRE(session);
     CHECK((*session)["stream"] == id);
@@ -1393,9 +1394,12 @@ TEST_CASE("live: stream lifecycle, sessions and signaling between owner and view
     CHECK(list[0]["w"] == 1920);
 
     h.send(2, {{"type", "stream_watch"},
+               {"seq", 17},
                {"stream", id},
                {"decode", json_t::array({{{"codec", "av1"}, {"hw", true}}, {{"codec", "h264"}, {"hw", true}}})}});
     REQUIRE(h.last(2, "stream_session"));
+    CHECK((*h.last(2, "stream_session"))["seq"] == 17);
+    CHECK_FALSE(h.last(1, "stream_session")->contains("seq"));
     const json_t* viewer = h.last(1, "stream_viewer");
     REQUIRE(viewer);
     CHECK((*viewer)["viewer"] == "m2");
@@ -1450,6 +1454,7 @@ TEST_CASE("live: stream lifecycle, sessions and signaling between owner and view
 TEST_CASE("live: validation and limits") {
     service_config_t config;
     config.m_max_streams_per_member = 1;
+    config.m_max_streams_per_room = 1;
     config.m_max_viewers_per_stream = 1;
     harness_t h(config);
     h.connect(1);
@@ -1465,8 +1470,12 @@ TEST_CASE("live: validation and limits") {
     CHECK((*h.last(1, "error"))["code"] == "bad_message");
 
     const std::string id = start_stream(h, 1);
-    h.send(1, {{"type", "stream_start"}});
+    h.send(1, {{"type", "stream_start"}, {"seq", 4}});
     CHECK((*h.last(1, "error"))["code"] == "limit");
+    CHECK((*h.last(1, "error"))["seq"] == 4);
+    h.send(3, {{"type", "stream_start"}, {"seq", 5}});
+    CHECK((*h.last(3, "error"))["code"] == "limit");
+    CHECK((*h.last(3, "error"))["seq"] == 5);
     CHECK(streams(h, 1).size() == 1);
 
     h.send(1, {{"type", "stream_watch"}, {"stream", id}});
@@ -1477,8 +1486,9 @@ TEST_CASE("live: validation and limits") {
     CHECK((*h.last(2, "error"))["code"] == "bad_message");
 
     h.send(2, {{"type", "stream_watch"}, {"stream", id}});
-    h.send(3, {{"type", "stream_watch"}, {"stream", id}});
+    h.send(3, {{"type", "stream_watch"}, {"stream", id}, {"seq", 7}});
     CHECK((*h.last(3, "error"))["code"] == "limit");
+    CHECK((*h.last(3, "error"))["seq"] == 7);
     // Повторный запрос того же зрителя (новое соединение) не упирается в лимит.
     h.send(2, {{"type", "stream_watch"}, {"stream", id}});
     CHECK(h.count(2, "error") == 2);
@@ -1503,8 +1513,9 @@ TEST_CASE("live: stream permission, room owner moderation, leave and kick end st
                {"perms", {{"control", true}, {"queue", true}, {"stream", false}}}});
     REQUIRE(h.last(3, "stream_ended"));
     CHECK(streams(h, 1).empty());
-    h.send(2, {{"type", "stream_start"}});
+    h.send(2, {{"type", "stream_start"}, {"seq", 5}});
     CHECK((*h.last(2, "error"))["code"] == "permission_denied");
+    CHECK((*h.last(2, "error"))["seq"] == 5);
 
     const std::string b = start_stream(h, 3);
     h.send(2, {{"type", "stream_watch"}, {"stream", b}});

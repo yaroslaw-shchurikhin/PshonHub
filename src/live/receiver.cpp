@@ -2,6 +2,7 @@
 
 #include "core/log.hpp"
 #include "core/time.hpp"
+#include "protocol/codec.hpp"
 #include "live/bitstream.hpp"
 
 #include <algorithm>
@@ -54,25 +55,39 @@ int64_t receiver_t::unwrap(uint32_t rtp, bool& have, uint32_t& last, int64_t& ex
     return ext;
 }
 
-void receiver_t::create_peer() {
+std::shared_ptr<receive_peer_t> receiver_t::create_peer(uint64_t peer_id) {
     peer_base_t::callbacks_t callbacks;
     callbacks.m_on_signal = [this](json_t message) {
         if (m_callbacks.m_on_signal) {
             m_callbacks.m_on_signal(std::move(message));
         }
     };
-    callbacks.m_on_state = [this](peer_state_t state) {
+    callbacks.m_on_state = [this, peer_id](peer_state_t state) {
+        {
+            std::lock_guard lock(m_mutex);
+            if (peer_id != m_peer_id) {
+                return;
+            }
+        }
         log::info(k_log, "stream {}: {}", m_config.m_stream_id, to_string(state));
         if (m_callbacks.m_on_changed) {
             m_callbacks.m_on_changed();
         }
     };
-    callbacks.m_on_control = [this](const json_t& message) { on_control(message); };
-    callbacks.m_on_control_open = [this] {
+    callbacks.m_on_control = [this, peer_id](const json_t& message) {
+        std::lock_guard lock(m_mutex);
+        if (peer_id == m_peer_id) {
+            m_remote.apply_control(message);
+        }
+    };
+    callbacks.m_on_control_open = [this, peer_id] {
         std::shared_ptr<receive_peer_t> peer;
         bool video = true;
         {
             std::lock_guard lock(m_mutex);
+            if (peer_id != m_peer_id) {
+                return;
+            }
             peer = m_peer;
             video = !m_audio_only;
         }
@@ -81,40 +96,73 @@ void receiver_t::create_peer() {
         }
     };
     receive_peer_t::media_callbacks_t media;
-    media.m_on_video = [this](std::vector<std::byte> data, uint32_t rtp, int64_t arrival) {
-        on_video(std::move(data), rtp, arrival);
+    media.m_on_video = [this, peer_id](std::vector<std::byte> data, uint32_t rtp, int64_t arrival) {
+        on_video(peer_id, std::move(data), rtp, arrival);
     };
-    media.m_on_audio = [this](std::vector<std::byte> data, uint32_t rtp, int64_t arrival) {
-        on_audio(std::move(data), rtp, arrival);
+    media.m_on_audio = [this, peer_id](std::vector<std::byte> data, uint32_t rtp, int64_t arrival) {
+        on_audio(peer_id, std::move(data), rtp, arrival);
     };
-    media.m_on_video_frame_start = [this](int64_t arrival, uint32_t rtp) {
+    media.m_on_video_frame_start = [this, peer_id](int64_t arrival, uint32_t rtp) {
         std::lock_guard lock(m_mutex);
-        if (m_have_video_rtp) {
+        if (peer_id == m_peer_id && m_have_video_rtp) {
             const auto delta = static_cast<int32_t>(rtp - m_last_video_rtp);
             m_estimator.on_frame(arrival, (m_video_ext + delta) * 1000 / 90);
         }
     };
-    media.m_on_video_bytes = [this](int64_t arrival, size_t bytes) {
+    media.m_on_video_bytes = [this, peer_id](int64_t arrival, size_t bytes) {
         std::lock_guard lock(m_mutex);
-        m_estimator.on_bytes(arrival, bytes);
+        if (peer_id == m_peer_id) {
+            m_estimator.on_bytes(arrival, bytes);
+        }
     };
-    auto peer = std::make_shared<receive_peer_t>(m_config.m_transport, std::move(callbacks), std::move(media));
-    std::lock_guard lock(m_mutex);
-    if (m_peer) {
-        m_retired.push_back(std::move(m_peer));
-    }
-    m_peer = std::move(peer);
+    return std::make_shared<receive_peer_t>(m_config.m_transport, std::move(callbacks), std::move(media));
 }
 
 void receiver_t::handle_signal(const json_t& message) {
-    const std::string type = message.is_object() ? message.value("type", "") : "";
+    protocol::field_reader_t fields(message);
+    const auto type = fields.string("type", 16);
     if (type == "offer") {
-        // Новое предложение — новое соединение (отправитель восстанавливает связь после сбоя).
-        create_peer();
-        std::lock_guard lock(m_mutex);
-        m_have_video_rtp = false;
-        m_have_audio_rtp = false;
-        restart_pipe_locked();
+        fields.string("sdp", protocol::limits::k_max_signal_bytes);
+    }
+    if (!fields.ok()) {
+        return;
+    }
+    if (type == "offer") {
+        const auto peer_id = ++m_next_peer_id;
+        std::shared_ptr<receive_peer_t> candidate;
+        try {
+            candidate = create_peer(peer_id);
+        } catch (const std::exception& e) {
+            log::warn(k_log, "stream {}: cannot create receiver: {}", m_config.m_stream_id, e.what());
+            return;
+        }
+        if (!candidate->handle_signal(message)) {
+            return;
+        }
+        {
+            std::lock_guard lock(m_mutex);
+            if (m_peer) {
+                m_retired.push_back(std::move(m_peer));
+            }
+            m_peer = std::move(candidate);
+            m_peer_id = peer_id;
+            m_remote = {};
+            m_estimator = bandwidth_estimator_t{};
+            m_prev_received = 0;
+            m_prev_lost = 0;
+            m_prev_frames = 0;
+            m_prev_frames_us = 0;
+            m_received_fps = 0;
+            m_latency_ms = -1;
+            m_last_feedback_us = 0;
+            m_have_video_rtp = false;
+            m_have_audio_rtp = false;
+            restart_pipe_locked();
+        }
+        if (m_callbacks.m_on_changed) {
+            m_callbacks.m_on_changed();
+        }
+        return;
     }
     std::shared_ptr<receive_peer_t> peer;
     {
@@ -122,7 +170,7 @@ void receiver_t::handle_signal(const json_t& message) {
         peer = m_peer;
     }
     if (peer) {
-        peer->handle_signal(message);
+        (void)peer->handle_signal(message);
     }
 }
 
@@ -169,12 +217,15 @@ bool receiver_t::ensure_muxer_locked(bool from_video_key) {
     return true;
 }
 
-void receiver_t::on_video(std::vector<std::byte> data, uint32_t rtp, int64_t arrival_us) {
+void receiver_t::on_video(uint64_t peer_id, std::vector<std::byte> data, uint32_t rtp, int64_t arrival_us) {
     (void)arrival_us;
     bool changed = false;
     bool want_key = false;
     {
         std::lock_guard lock(m_mutex);
+        if (peer_id != m_peer_id) {
+            return;
+        }
         const int64_t ext = unwrap(rtp, m_have_video_rtp, m_last_video_rtp, m_video_ext);
         const int64_t capture_us = ext * 1000 / 90;
         if (!m_peer || m_audio_only) {
@@ -222,7 +273,9 @@ void receiver_t::on_video(std::vector<std::byte> data, uint32_t rtp, int64_t arr
         std::shared_ptr<receive_peer_t> peer;
         {
             std::lock_guard lock(m_mutex);
-            peer = m_peer;
+            if (peer_id == m_peer_id) {
+                peer = m_peer;
+            }
         }
         if (peer) {
             peer->request_keyframe();
@@ -233,11 +286,14 @@ void receiver_t::on_video(std::vector<std::byte> data, uint32_t rtp, int64_t arr
     }
 }
 
-void receiver_t::on_audio(std::vector<std::byte> data, uint32_t rtp, int64_t arrival_us) {
+void receiver_t::on_audio(uint64_t peer_id, std::vector<std::byte> data, uint32_t rtp, int64_t arrival_us) {
     (void)arrival_us;
     bool changed = false;
     {
         std::lock_guard lock(m_mutex);
+        if (peer_id != m_peer_id) {
+            return;
+        }
         const int64_t ext = unwrap(rtp, m_have_audio_rtp, m_last_audio_rtp, m_audio_ext);
         const int64_t capture_us = ext * 1000 / 48;
         if (!m_peer) {
@@ -270,31 +326,39 @@ void receiver_t::on_audio(std::vector<std::byte> data, uint32_t rtp, int64_t arr
     }
 }
 
-void receiver_t::on_control(const json_t& message) {
-    const std::string type = message.value("t", "");
-    std::lock_guard lock(m_mutex);
+bool remote_info_t::apply_control(const json_t& message) {
+    protocol::field_reader_t fields(message);
+    const auto type = fields.string("t", 16);
+    auto remote = *this;
     if (type == "info") {
-        m_remote.m_valid = true;
-        m_remote.m_epoch_server_us = message.value("epoch", int64_t{0});
-        m_remote.m_codec = message.value("codec", "");
-        m_remote.m_encoder = message.value("enc", "");
-        m_remote.m_hardware = message.value("hw", false);
-        m_remote.m_width = std::clamp(message.value("w", 0), 0, 32768);
-        m_remote.m_height = std::clamp(message.value("h", 0), 0, 32768);
-        m_remote.m_fps = std::clamp(message.value("fps", 0.0), 0.0, 1000.0);
-        m_remote.m_audio = message.value("audio", false);
+        remote.m_valid = true;
+        remote.m_epoch_server_us = fields.integer("epoch", -INT64_MAX / 2, INT64_MAX / 2, false);
+        remote.m_codec = fields.string("codec", protocol::limits::k_max_stream_codec, false);
+        remote.m_encoder = fields.string("enc", 256, false);
+        remote.m_hardware = fields.boolean("hw", false);
+        remote.m_width = static_cast<int>(fields.integer("w", 0, 32768, false));
+        remote.m_height = static_cast<int>(fields.integer("h", 0, 32768, false));
+        remote.m_fps = fields.number("fps", 0, 1000, false);
+        remote.m_audio = fields.boolean("audio", false);
     } else if (type == "st") {
-        m_remote.m_capture_fps = std::clamp(message.value("cap", 0.0), 0.0, 1000.0);
-        m_remote.m_encoded_fps = std::clamp(message.value("enc_fps", 0.0), 0.0, 1000.0);
-        m_remote.m_encode_ms = std::clamp(message.value("enc_ms", 0.0), 0.0, 10'000.0);
-        m_remote.m_target_bps = std::clamp<int64_t>(message.value("bps", int64_t{0}), 0, 100'000'000'000);
-        const int w = message.value("w", 0);
-        const int h = message.value("h", 0);
+        remote.m_capture_fps = fields.number("cap", 0, 1000, false);
+        remote.m_encoded_fps = fields.number("enc_fps", 0, 1000, false);
+        remote.m_encode_ms = fields.number("enc_ms", 0, 10'000, false);
+        remote.m_target_bps = fields.integer("bps", 0, 100'000'000'000, false);
+        const auto w = fields.integer("w", 0, 32768, false);
+        const auto h = fields.integer("h", 0, 32768, false);
         if (w > 0 && h > 0) {
-            m_remote.m_width = std::min(w, 32768);
-            m_remote.m_height = std::min(h, 32768);
+            remote.m_width = static_cast<int>(w);
+            remote.m_height = static_cast<int>(h);
         }
+    } else {
+        return false;
     }
+    if (!fields.ok()) {
+        return false;
+    }
+    *this = std::move(remote);
+    return true;
 }
 
 void receiver_t::tick(int64_t now_us) {

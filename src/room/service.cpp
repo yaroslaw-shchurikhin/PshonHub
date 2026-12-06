@@ -1760,7 +1760,8 @@ struct service_t::impl_t {
         return list;
     }
 
-    void send_session(const room_t& room, const member_rec_t& member, std::string_view stream_id) {
+    void send_session(const room_t& room, const member_rec_t& member, std::string_view stream_id,
+                      std::optional<int64_t> seq = std::nullopt) {
         if (!member.m_session) {
             return;
         }
@@ -1768,6 +1769,9 @@ struct service_t::impl_t {
         j["stream"] = stream_id;
         j["ice"] = ice_servers(room, member);
         j["ttl"] = m_config.m_turn_ttl_s;
+        if (seq) {
+            j["seq"] = *seq;
+        }
         send(*member.m_session, j);
     }
 
@@ -1884,7 +1888,7 @@ struct service_t::impl_t {
                 stream->m_viewers.push_back(viewer);
                 stream->m_info.m_viewers.push_back(member.m_info.m_id);
             }
-            send_session(room, member, stream_id);
+            send_session(room, member, stream_id, seq);
             // Автору — свежие учётные данные TURN для нового соединения со зрителем.
             if (member_rec_t* owner = find_member(room, stream->m_info.m_owner)) {
                 send_session(room, *owner, stream_id);

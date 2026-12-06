@@ -2,6 +2,7 @@
 
 #include "core/log.hpp"
 #include "core/time.hpp"
+#include "protocol/codec.hpp"
 
 #include <rtc/rtc.hpp>
 
@@ -9,6 +10,7 @@
 #include <format>
 #include <cstdlib>
 #include <random>
+#include <utility>
 
 namespace ph::live {
 
@@ -168,14 +170,8 @@ peer_base_t::peer_base_t(const transport_config_t& config, callbacks_t callbacks
         }
     });
     m_pc->onLocalDescription([this](rtc::Description description) {
-        json_t message{{"type", description.typeString()}, {"sdp", std::string(description)}};
-        {
-            std::lock_guard lock(m_mutex);
-            m_description_sent = true;
-        }
-        if (m_callbacks.m_on_signal) {
-            m_callbacks.m_on_signal(std::move(message));
-        }
+        std::lock_guard lock(m_mutex);
+        m_pending_description = json_t{{"type", description.typeString()}, {"sdp", std::string(description)}};
     });
     m_pc->onLocalCandidate([this](rtc::Candidate candidate) {
         std::lock_guard lock(m_mutex);
@@ -196,7 +192,7 @@ peer_base_t::~peer_base_t() {
 }
 
 void peer_base_t::close() {
-    if (!m_pc) {
+    if (m_closing.exchange(true)) {
         return;
     }
     // Колбэки ссылаются на this: отключаются до закрытия, чтобы поток libdatachannel их не вызвал.
@@ -206,9 +202,15 @@ void peer_base_t::close() {
     m_pc->onGatheringStateChange(nullptr);
     m_pc->onDataChannel(nullptr);
     m_pc->onTrack(nullptr);
-    if (m_control) {
-        m_control->onOpen(nullptr);
-        m_control->onMessage(nullptr);
+    detach_media();
+    std::shared_ptr<rtc::DataChannel> channel;
+    {
+        std::lock_guard lock(m_mutex);
+        channel = std::move(m_control);
+    }
+    if (channel) {
+        channel->onOpen(nullptr);
+        channel->onMessage(nullptr);
     }
     try {
         m_pc->close();
@@ -219,13 +221,19 @@ void peer_base_t::close() {
 }
 
 void peer_base_t::attach_control(std::shared_ptr<rtc::DataChannel> channel) {
-    m_control = std::move(channel);
-    m_control->onOpen([this] {
+    {
+        std::lock_guard lock(m_mutex);
+        if (m_closing || m_control) {
+            return;
+        }
+        m_control = channel;
+    }
+    channel->onOpen([this] {
         if (m_callbacks.m_on_control_open) {
             m_callbacks.m_on_control_open();
         }
     });
-    m_control->onMessage([this](rtc::message_variant data) {
+    channel->onMessage([this](rtc::message_variant data) {
         const auto* text = std::get_if<std::string>(&data);
         if (!text || text->size() > 16 * 1024 || !m_callbacks.m_on_control) {
             return;
@@ -237,57 +245,83 @@ void peer_base_t::attach_control(std::shared_ptr<rtc::DataChannel> channel) {
     });
 }
 
-void peer_base_t::handle_signal(const json_t& message) {
-    if (!message.is_object() || !message.contains("type") || !message["type"].is_string()) {
-        return;
-    }
-    const std::string type = message["type"].get<std::string>();
+status_t peer_base_t::handle_signal(const json_t& message) {
+    protocol::field_reader_t fields(message);
+    const auto type = fields.string("type", 16);
     try {
-        if ((type == "offer" || type == "answer") && message.contains("sdp") && message["sdp"].is_string()) {
-            m_pc->setRemoteDescription(rtc::Description(message["sdp"].get<std::string>(), type));
-            on_remote_description();
-        } else if (type == "candidates" && message.contains("list") && message["list"].is_array()) {
-            size_t count = 0;
-            for (const auto& entry : message["list"]) {
-                if (++count > k_max_signal_candidates) {
-                    break;
-                }
-                if (!entry.is_object() || !entry.contains("c") || !entry["c"].is_string()) {
-                    continue;
-                }
-                const std::string mid = entry.contains("mid") && entry["mid"].is_string() ? entry["mid"].get<std::string>() : "";
-                m_pc->addRemoteCandidate(rtc::Candidate(entry["c"].get<std::string>(), mid));
+        if (type == "offer" || type == "answer") {
+            auto sdp = fields.string("sdp", protocol::limits::k_max_signal_bytes);
+            if (!fields.ok()) {
+                return make_error(errc_t::parse, "invalid SDP field");
             }
+            m_pc->setRemoteDescription(rtc::Description(std::move(sdp), type));
+            return {};
+        }
+        if (type == "candidates") {
+            const auto* list = fields.array("list", k_max_signal_candidates);
+            fields.boolean("done", false);
+            if (!list || !fields.ok()) {
+                return make_error(errc_t::parse, "invalid ICE candidate list");
+            }
+            std::vector<rtc::Candidate> candidates;
+            for (const auto& entry : *list) {
+                protocol::field_reader_t candidate(entry);
+                auto text = candidate.string("c", protocol::limits::k_max_signal_bytes);
+                auto mid = candidate.string("mid", 256, false);
+                if (!candidate.ok()) {
+                    return make_error(errc_t::parse, "invalid ICE candidate");
+                }
+                candidates.emplace_back(std::move(text), std::move(mid));
+            }
+            for (auto& candidate : candidates) {
+                m_pc->addRemoteCandidate(std::move(candidate));
+            }
+            return {};
         }
     } catch (const std::exception& e) {
-        // Данные другой стороны недоверенные: ошибка разбора не роняет соединение и процесс.
         log::warn(k_log, "bad signaling message ({}): {}", type, e.what());
+        return make_error(errc_t::parse, e.what());
     }
+    return make_error(errc_t::parse, "invalid signaling type");
 }
 
-void peer_base_t::flush_candidates() {
-    json_t message;
+void peer_base_t::flush_signals() {
+    json_t description;
+    json_t candidates;
     {
         std::lock_guard lock(m_mutex);
-        if (!m_description_sent || m_done_sent || (m_pending_candidates.empty() && !m_gathering_done)) {
-            return;
+        if (!m_pending_description.is_null()) {
+            description = std::exchange(m_pending_description, {});
+            m_description_sent = true;
         }
-        message = json_t{{"type", "candidates"}, {"list", std::move(m_pending_candidates)}, {"done", m_gathering_done}};
-        m_pending_candidates.clear();
-        m_done_sent = m_gathering_done;
+        if (m_description_sent && !m_done_sent && (!m_pending_candidates.empty() || m_gathering_done)) {
+            candidates = json_t{{"type", "candidates"}, {"list", std::move(m_pending_candidates)}, {"done", m_gathering_done}};
+            m_pending_candidates.clear();
+            m_done_sent = m_gathering_done;
+        }
     }
     if (m_callbacks.m_on_signal) {
-        m_callbacks.m_on_signal(std::move(message));
+        if (!description.is_null()) {
+            m_callbacks.m_on_signal(std::move(description));
+        }
+        if (!candidates.is_null()) {
+            m_callbacks.m_on_signal(std::move(candidates));
+        }
     }
 }
 
 void peer_base_t::send_control(const json_t& message) {
-    if (!m_control) {
+    std::shared_ptr<rtc::DataChannel> channel;
+    {
+        std::lock_guard lock(m_mutex);
+        channel = m_control;
+    }
+    if (!channel) {
         return;
     }
     try {
-        if (m_control->isOpen()) {
-            m_control->send(message.dump());
+        if (channel->isOpen()) {
+            channel->send(message.dump());
         }
     } catch (const std::exception& e) {
         log::debug(k_log, "control send: {}", e.what());
@@ -341,6 +375,10 @@ private:
 
 } // namespace
 
+struct send_peer_t::keyframe_callback_t {
+    rtc::synchronized_callback<> m_callback;
+};
+
 send_peer_t::send_peer_t(const transport_config_t& config, const send_peer_config_t& media, callbacks_t callbacks,
                          std::function<void()> on_keyframe_request)
     : peer_base_t(config, std::move(callbacks)), m_media(media) {
@@ -376,9 +414,13 @@ send_peer_t::send_peer_t(const transport_config_t& config, const send_peer_confi
         }
         packetizer->addToChain(std::make_shared<rtc::RtcpSrReporter>(rtp));
         packetizer->addToChain(std::make_shared<rtc::RtcpNackResponder>(k_nack_store));
-        packetizer->addToChain(std::make_shared<rtc::PliHandler>(std::move(on_keyframe_request)));
+        m_keyframe_callback = std::make_shared<keyframe_callback_t>();
+        m_keyframe_callback->m_callback = std::move(on_keyframe_request);
+        packetizer->addToChain(std::make_shared<rtc::PliHandler>([callback = m_keyframe_callback] {
+            callback->m_callback();
+        }));
         m_pacing = std::make_shared<rtc::PacingHandler>(20'000'000.0, std::chrono::milliseconds(2), 4096);
-        m_pacing->onOverflow([this] { ++m_overflows; });
+        m_pacing->onOverflow([overflows = m_overflows] { ++*overflows; });
         if (config.m_debug_loss > 0) {
             packetizer->addToChain(std::make_shared<loss_simulator_t>(config.m_debug_loss));
         }
@@ -405,6 +447,12 @@ send_peer_t::send_peer_t(const transport_config_t& config, const send_peer_confi
 
 send_peer_t::~send_peer_t() {
     close();
+}
+
+void send_peer_t::detach_media() {
+    if (m_keyframe_callback) {
+        m_keyframe_callback->m_callback = nullptr;
+    }
 }
 
 void send_peer_t::start() {
@@ -457,16 +505,24 @@ void send_peer_t::set_pacing(int64_t bps) {
 
 // ---- зритель ---------------------------------------------------------------------
 
+struct receive_media_state_t {
+    std::mutex m_mutex;
+    receive_peer_t::media_callbacks_t m_callbacks;
+    std::atomic<int64_t> m_rtt_us{50'000};
+};
+
 // Собирает кадры до депакетизатора: упорядочение, NACK, PLI после потерь, статистика.
 class receive_handler_t final : public rtc::MediaHandler {
 public:
-    receive_handler_t(assembler_config_t config, std::atomic<int64_t>& rtt_us, bool video,
-                      receive_peer_t::media_callbacks_t* media, std::shared_ptr<std::atomic<uint64_t>> bytes)
-        : m_assembler(config), m_rtt_us(rtt_us), m_video(video), m_media(media), m_bytes(std::move(bytes)) {}
+    receive_handler_t(assembler_config_t config, bool video, std::shared_ptr<receive_media_state_t> media,
+                      std::shared_ptr<std::atomic<uint64_t>> bytes)
+        : m_assembler(config), m_video(video), m_media(std::move(media)), m_bytes(std::move(bytes)) {}
 
     void incoming(rtc::message_vector& messages, const rtc::message_callback& send) override {
         const int64_t now = time::steady_us();
         rtc::message_vector out;
+        std::vector<uint32_t> frame_starts;
+        size_t video_bytes = 0;
         std::vector<uint16_t> nacks;
         bool keyframe = false;
         rtc::SSRC ssrc = 0;
@@ -486,19 +542,17 @@ public:
                 m_ssrc = ssrc;
                 const uint32_t ts = header->timestamp();
                 update_jitter(ts, now);
-                if (m_video && m_media) {
+                if (m_video) {
                     if (!m_have_ts || ts != m_last_frame_ts) {
                         m_have_ts = true;
                         m_last_frame_ts = ts;
-                        if (m_media->m_on_video_frame_start) {
-                            m_media->m_on_video_frame_start(now, ts);
-                        }
+                        frame_starts.push_back(ts);
                     }
-                    if (m_media->m_on_video_bytes) {
-                        m_media->m_on_video_bytes(now, message->size());
-                    }
+                    video_bytes += message->size();
                 }
-                m_assembler.push(header->seqNumber(), ts, m_video ? header->marker() != 0 : true, std::move(message), now);
+                const auto bytes = message->size();
+                m_assembler.push(header->seqNumber(), ts, m_video ? header->marker() != 0 : true,
+                                 std::move(message), now, bytes);
             }
             m_assembler.poll(now);
             for (auto& frame : m_assembler.take_frames()) {
@@ -506,9 +560,21 @@ public:
                     out.push_back(std::move(packet));
                 }
             }
-            nacks = m_assembler.take_nacks(now, m_rtt_us.load());
+            nacks = m_assembler.take_nacks(now, m_media->m_rtt_us.load());
             keyframe = m_assembler.take_keyframe_request();
             ssrc = m_ssrc;
+        }
+        if (m_video) {
+            std::lock_guard lock(m_media->m_mutex);
+            const auto& callbacks = m_media->m_callbacks;
+            if (callbacks.m_on_video_frame_start) {
+                for (const auto ts : frame_starts) {
+                    callbacks.m_on_video_frame_start(now, ts);
+                }
+            }
+            if (video_bytes > 0 && callbacks.m_on_video_bytes) {
+                callbacks.m_on_video_bytes(now, video_bytes);
+            }
         }
         messages.swap(out);
         if (!nacks.empty() && ssrc != 0) {
@@ -566,9 +632,8 @@ private:
 
     mutable std::mutex m_mutex;
     frame_assembler_t<rtc::message_ptr> m_assembler;
-    std::atomic<int64_t>& m_rtt_us;
     bool m_video;
-    receive_peer_t::media_callbacks_t* m_media;
+    std::shared_ptr<receive_media_state_t> m_media;
     std::shared_ptr<std::atomic<uint64_t>> m_bytes;
     rtc::SSRC m_ssrc = 0;
     bool m_have_ts = false;
@@ -582,10 +647,11 @@ private:
 };
 
 receive_peer_t::receive_peer_t(const transport_config_t& config, callbacks_t callbacks, media_callbacks_t media)
-    : peer_base_t(config, std::move(callbacks)), m_media(std::move(media)) {
+    : peer_base_t(config, std::move(callbacks)), m_media(std::make_shared<receive_media_state_t>()) {
+    m_media->m_callbacks = std::move(media);
     m_pc->onTrack([this](std::shared_ptr<rtc::Track> track) { on_track(std::move(track)); });
     m_pc->onDataChannel([this](std::shared_ptr<rtc::DataChannel> channel) {
-        if (channel->label() == "ctl" && !m_control) {
+        if (channel->label() == "ctl") {
             attach_control(std::move(channel));
         }
     });
@@ -593,6 +659,11 @@ receive_peer_t::receive_peer_t(const transport_config_t& config, callbacks_t cal
 
 receive_peer_t::~receive_peer_t() {
     close();
+}
+
+void receive_peer_t::detach_media() {
+    std::lock_guard lock(m_media->m_mutex);
+    m_media->m_callbacks = {};
 }
 
 void receive_peer_t::on_track(std::shared_ptr<rtc::Track> track) {
@@ -617,13 +688,14 @@ void receive_peer_t::on_track(std::shared_ptr<rtc::Track> track) {
         case video_codec_t::av1: depacketizer = std::make_shared<rtc::AV1RtpDepacketizer>(); break;
         }
         assembler_config_t assembler;
-        auto handler = std::make_shared<receive_handler_t>(assembler, m_rtt_us, true, &m_media, m_media_bytes_received);
+        auto handler = std::make_shared<receive_handler_t>(assembler, true, m_media, m_media_bytes_received);
         track->setMediaHandler(depacketizer);
         track->chainMediaHandler(handler);
         track->chainMediaHandler(std::make_shared<rtc::RtcpReceivingSession>());
-        track->onFrame([this](rtc::binary data, rtc::FrameInfo info) {
-            if (m_media.m_on_video) {
-                m_media.m_on_video(std::move(data), info.timestamp, time::steady_us());
+        track->onFrame([media = m_media](rtc::binary data, rtc::FrameInfo info) {
+            std::lock_guard lock(media->m_mutex);
+            if (media->m_callbacks.m_on_video) {
+                media->m_callbacks.m_on_video(std::move(data), info.timestamp, time::steady_us());
             }
         });
         std::lock_guard lock(m_tracks_mutex);
@@ -634,13 +706,14 @@ void receive_peer_t::on_track(std::shared_ptr<rtc::Track> track) {
         assembler_config_t assembler;
         assembler.m_nack = false;
         assembler.m_max_wait_us = 40'000;
-        auto handler = std::make_shared<receive_handler_t>(assembler, m_rtt_us, false, &m_media, m_media_bytes_received);
+        auto handler = std::make_shared<receive_handler_t>(assembler, false, m_media, m_media_bytes_received);
         track->setMediaHandler(std::make_shared<rtc::OpusRtpDepacketizer>());
         track->chainMediaHandler(handler);
         track->chainMediaHandler(std::make_shared<rtc::RtcpReceivingSession>());
-        track->onFrame([this](rtc::binary data, rtc::FrameInfo info) {
-            if (m_media.m_on_audio) {
-                m_media.m_on_audio(std::move(data), info.timestamp, time::steady_us());
+        track->onFrame([media = m_media](rtc::binary data, rtc::FrameInfo info) {
+            std::lock_guard lock(media->m_mutex);
+            if (media->m_callbacks.m_on_audio) {
+                media->m_callbacks.m_on_audio(std::move(data), info.timestamp, time::steady_us());
             }
         });
         std::lock_guard lock(m_tracks_mutex);
@@ -660,7 +733,7 @@ bool receive_peer_t::has_audio() const {
 }
 
 void receive_peer_t::set_rtt(int64_t rtt_us) {
-    m_rtt_us = std::clamp<int64_t>(rtt_us, 1'000, 2'000'000);
+    m_media->m_rtt_us = std::clamp<int64_t>(rtt_us, 1'000, 2'000'000);
 }
 
 void receive_peer_t::request_keyframe() {
@@ -687,7 +760,7 @@ void receive_peer_t::request_keyframe() {
 }
 
 void receive_peer_t::service() {
-    flush_candidates();
+    flush_signals();
     std::shared_ptr<receive_handler_t> handler;
     {
         std::lock_guard lock(m_tracks_mutex);
@@ -699,13 +772,21 @@ void receive_peer_t::service() {
 }
 
 receive_stats_t receive_peer_t::video_stats() const {
-    std::lock_guard lock(m_tracks_mutex);
-    return m_video_handler ? m_video_handler->stats() : receive_stats_t{};
+    std::shared_ptr<receive_handler_t> handler;
+    {
+        std::lock_guard lock(m_tracks_mutex);
+        handler = m_video_handler;
+    }
+    return handler ? handler->stats() : receive_stats_t{};
 }
 
 receive_stats_t receive_peer_t::audio_stats() const {
-    std::lock_guard lock(m_tracks_mutex);
-    return m_audio_handler ? m_audio_handler->stats() : receive_stats_t{};
+    std::shared_ptr<receive_handler_t> handler;
+    {
+        std::lock_guard lock(m_tracks_mutex);
+        handler = m_audio_handler;
+    }
+    return handler ? handler->stats() : receive_stats_t{};
 }
 
 } // namespace ph::live

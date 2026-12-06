@@ -135,10 +135,15 @@ const capture::source_t* find_source(const std::vector<capture::source_t>& sourc
     return it == sources.end() ? nullptr : &*it;
 }
 
+// Строка расширенных параметров: подпись в колонке слева, элемент — до правого края.
 void label_cell(const char* text) {
-    ImGui::AlignTextToFramePadding();
+    const float y = ImGui::GetCursorPosY();
+    push_role(text_role_t::meta);
+    ImGui::SetCursorPosY(y + (ImGui::GetFrameHeight() - ImGui::GetTextLineHeight()) * 0.5f);
     text_dim(text);
-    ImGui::SameLine(scaled(tok::dialog_live_label_w));
+    ImGui::PopFont();
+    ImGui::SameLine(ImGui::GetCursorStartPos().x + scaled(tok::label_w));
+    ImGui::SetCursorPosY(y);
     ImGui::SetNextItemWidth(-1);
 }
 
@@ -162,6 +167,7 @@ client::live_start_options_t options_from_settings(app_t& app, const main_ui_sta
                 : s.m_live_audio == "application" ? capture::audio_mode_t::application
                                                   : capture::audio_mode_t::system;
     o.m_audio_app = state.m_live_audio_app;
+    o.m_include_own_audio = state.m_live_include_own_audio;
     o.m_audio_bitrate = s.m_live_audio_kbps * 1000;
     o.m_cursor = s.m_live_cursor;
     o.m_relay_only = s.m_live_relay_only;
@@ -170,6 +176,12 @@ client::live_start_options_t options_from_settings(app_t& app, const main_ui_sta
 
 void draw_sender_diagnostics(client::live_service_t& live) {
     const auto& st = live.sender_stats();
+    const auto& options = live.options();
+    const char* audio = options.m_audio == capture::audio_mode_t::none ? "Без звука"
+                        : options.m_audio == capture::audio_mode_t::application ? "Звук выбранного приложения"
+                        : options.m_include_own_audio ? "Звук системы, включая PshonHub"
+                                                      : "Звук системы без PshonHub";
+    text_dim(audio);
     text_dim(std::format("Захват: {:.0f} к/с (без изменений {:.0f}), {}×{} · исходящий поток {} (измерено) · звук {}",
                          st.m_capture_fps, st.m_unchanged_fps, st.m_capture_width, st.m_capture_height,
                          format_bps(st.m_outgoing_bps), format_bps(st.m_audio_bps)));
@@ -243,19 +255,23 @@ void draw_streams_tab(app_t& app, main_ui_state_t& state) {
     if (!live) {
         return;
     }
+    const float width = ImGui::GetContentRegionAvail().x;
+    const float gap = scaled(tok::space_sm);
+    ImGui::PushTextWrapPos(0);
     const auto live_state = live->state();
     if (live_state == client::live_state_t::idle) {
         const bool allowed = room.can_stream();
-        if (accent_button("Начать трансляцию", ImVec2(-1, 0), allowed)) {
+        if (accent_button("Начать трансляцию", ImVec2(width, 0), allowed)) {
             state.m_live_open = true;
         }
         if (!allowed) {
-            ImGui::SetItemTooltip("Владелец комнаты не разрешил вам трансляции");
+            text_meta("Владелец комнаты не разрешил вам трансляции");
         }
     } else {
-        status_dot(color(p.m_danger), tok::dot_md);
-        ImGui::SameLine();
-        ImGui::PushFont(fonts().m_semibold, 0);
+        // Свой эфир: состояние и остановка.
+        push_role(text_role_t::body_strong);
+        status_dot(color(p.m_danger));
+        ImGui::SameLine(0, gap);
         const int64_t elapsed_s = (time::steady_us() - live->started_us()) / 1'000'000;
         if (live_state == client::live_state_t::live) {
             const auto* own = room.stream(live->stream_id());
@@ -266,116 +282,169 @@ void draw_streams_tab(app_t& app, main_ui_state_t& state) {
             ImGui::TextUnformatted("Запуск трансляции…");
         }
         ImGui::PopFont();
-        if (ImGui::Button("Параметры")) {
+        const float half = std::floor((width - gap) * 0.5f);
+        if (ImGui::Button("Параметры", ImVec2(half, 0))) {
             state.m_live_open = true;
         }
-        ImGui::SameLine();
-        if (ImGui::Button("Остановить")) {
+        ImGui::SameLine(0, gap);
+        if (ImGui::Button("Остановить", ImVec2(half, 0))) {
             live->stop();
         }
-        if (live_state == client::live_state_t::live && ImGui::CollapsingHeader("Диагностика отправки")) {
+        if (live_state == client::live_state_t::live && app.settings().m_show_diagnostics &&
+            disclosure("##send_diag", "Диагностика отправки")) {
             draw_sender_diagnostics(*live);
         }
     }
-    ImGui::Separator();
+    ImGui::Dummy(ImVec2(0, scaled(tok::space_xs)));
 
     const auto& streams = room.streams();
     if (streams.empty()) {
-        text_dim("Сейчас никто не транслирует");
+        text_meta("Сейчас никто не транслирует");
     }
     const auto& over = app.playback().override_item();
     const std::string watching_here = over ? protocol::parse_live_locator(over->m_locator).value_or("") : "";
     for (const auto& s : streams) {
         ImGui::PushID(s.m_id.c_str());
+        const ImVec2 row = ImGui::GetCursorScreenPos();
+        ImGui::GetWindowDrawList()->AddRectFilled(row, ImVec2(row.x + width, row.y + scaled(tok::line)), color(p.m_border));
+        ImGui::Dummy(ImVec2(0, scaled(tok::space_xs)));
         const bool own = s.m_owner == room.member_id();
-        status_dot(color(p.m_danger), tok::dot_sm);
-        ImGui::SameLine();
-        ImGui::PushFont(fonts().m_semibold, 0);
+        push_role(text_role_t::body_strong);
+        status_dot(color(p.m_danger));
+        ImGui::SameLine(0, gap);
         text_ellipsis(s.m_name, ImGui::GetContentRegionAvail().x);
         ImGui::PopFont();
-        text_dim(std::format("{} · {}", own ? std::string("вы") : member_name(app, s.m_owner), viewers_text(s.m_viewers.size())));
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() - ImGui::GetStyle().ItemSpacing.y + scaled(tok::space_hair));
+        text_meta(std::format("В эфире · {} · {}", own ? std::string("вы") : member_name(app, s.m_owner),
+                              viewers_text(s.m_viewers.size())));
         if (const std::string meta = stream_meta(s); !meta.empty()) {
-            text_dim(meta);
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() - ImGui::GetStyle().ItemSpacing.y + scaled(tok::space_hair));
+            text_meta(meta);
         }
+        // Кнопки в ряд, перенос — если ряд не помещается.
+        float x = 0;
+        const auto place = [&](const char* label) {
+            const float w = ImGui::CalcTextSize(label).x + ImGui::GetStyle().FramePadding.x * 2;
+            if (x > 0 && x + gap + w <= width) {
+                ImGui::SameLine(0, gap);
+                x += gap + w;
+            } else {
+                x = w;
+            }
+        };
         if (!own) {
-            if (watching_here == s.m_id) {
-                if (ImGui::Button("Вернуться к комнате")) {
+            const char* label = watching_here == s.m_id ? "Вернуться к комнате" : "Смотреть у себя";
+            place(label);
+            if (ImGui::Button(label)) {
+                if (watching_here == s.m_id) {
                     app.stop_watching_here();
+                } else {
+                    app.watch_stream_here(s.m_id);
                 }
-            } else if (ImGui::Button("Смотреть")) {
-                app.watch_stream_here(s.m_id);
             }
             ImGui::SetItemTooltip("Только у вас: комната продолжает своё, вы её не задерживаете");
-            ImGui::SameLine();
         }
+        place("Показать всем");
         ImGui::BeginDisabled(!room.can_edit_queue());
         if (ImGui::Button("Показать всем")) {
             app.play_stream_for_all(s.m_id);
         }
         ImGui::EndDisabled();
-        ImGui::SetItemTooltip("Добавить в очередь комнаты и включить у всех");
+        ImGui::SetItemTooltip(room.can_edit_queue() ? "Добавить в очередь комнаты и включить у всех"
+                                                    : "Владелец комнаты не разрешил вам менять очередь");
         if (!own && room.is_owner()) {
-            ImGui::SameLine();
+            place("Остановить");
             if (ImGui::Button("Остановить")) {
                 room.stream_stop(s.m_id);
             }
             ImGui::SetItemTooltip("Остановить чужую трансляцию (владелец комнаты)");
         }
-        ImGui::Dummy(ImVec2(0, scaled(tok::space_sm)));
+        ImGui::Dummy(ImVec2(0, scaled(tok::space_xs)));
         ImGui::PopID();
     }
 
     const auto diags = live->watch_diagnostics();
-    if (!diags.empty() && ImGui::CollapsingHeader("Диагностика просмотра")) {
+    if (!diags.empty() && app.settings().m_show_diagnostics && disclosure("##watch_diag", "Диагностика просмотра")) {
         for (const auto& d : diags) {
             const auto* info = room.stream(d.m_stream);
             ImGui::TextUnformatted(info ? info->m_name.c_str() : d.m_stream.c_str());
             if (!d.m_state.empty()) {
-                text_dim(d.m_state);
+                text_meta(d.m_state);
                 continue;
             }
             const auto& st = d.m_stats;
-            text_dim(std::format("{} · {} {}{} · {} · {}", live::to_string(st.m_peer.m_state),
-                                 st.m_remote.m_codec, st.m_remote.m_encoder, st.m_remote.m_hardware ? " (аппаратно)" : "",
-                                 st.m_peer.m_route == live::route_t::relay ? "через TURN" : "напрямую",
-                                 st.m_peer.m_ipv6 ? "IPv6" : "IPv4"));
-            text_dim(std::format("принято {} · {:.0f} к/с · потери {:.1f}% · восстановлено {} из {} · джиттер {:.0f} мс",
-                                 format_bps(st.m_receive_bps), st.m_received_fps, st.m_loss * 100, st.m_video.m_recovered,
-                                 st.m_video.m_lost + st.m_video.m_recovered, st.m_video.m_jitter_ms));
-            text_dim(std::format("RTT {} мс · канал ≈{} (оценка) · задержка ≈{:.0f} мс (оценка) · скорость {:.2f}",
-                                 st.m_peer.m_rtt_ms, format_bps(st.m_estimate_bps), d.m_latency_ms, d.m_speed));
+            text_meta(std::format("{} · {} {}{} · {} · {}", live::to_string(st.m_peer.m_state), st.m_remote.m_codec,
+                                  st.m_remote.m_encoder, st.m_remote.m_hardware ? " (аппаратно)" : "",
+                                  st.m_peer.m_route == live::route_t::relay ? "через TURN" : "напрямую",
+                                  st.m_peer.m_ipv6 ? "IPv6" : "IPv4"));
+            text_meta(std::format("принято {} · {:.0f} к/с · потери {:.1f}% · восстановлено {} из {} · джиттер {:.0f} мс",
+                                  format_bps(st.m_receive_bps), st.m_received_fps, st.m_loss * 100, st.m_video.m_recovered,
+                                  st.m_video.m_lost + st.m_video.m_recovered, st.m_video.m_jitter_ms));
+            text_meta(std::format("RTT {} мс · канал ≈{} (оценка) · задержка ≈{:.0f} мс (оценка) · скорость {:.2f}",
+                                  st.m_peer.m_rtt_ms, format_bps(st.m_estimate_bps), d.m_latency_ms, d.m_speed));
         }
     }
 
-    ImGui::Dummy(ImVec2(0, scaled(tok::space_md)));
-    ImGui::PushTextWrapPos(0);
-    text_dim(k_p2p_notice);
+    ImGui::Dummy(ImVec2(0, scaled(tok::space_sm)));
+    notice_block(k_p2p_notice, p.m_border);
     ImGui::PopTextWrapPos();
 #endif
 }
 
-void draw_live_indicator(app_t& app, main_ui_state_t& state) {
+namespace {
+
+std::string live_indicator_text(app_t& app) {
 #if PH_HAVE_LIVE
     auto* live = app.live();
     if (!live || live->state() == client::live_state_t::idle) {
-        return;
+        return {};
     }
-    ImGui::SameLine(0, scaled(tok::space_xl));
-    ImGui::AlignTextToFramePadding();
-    status_dot(color(palette().m_danger), tok::dot_md);
-    ImGui::SameLine();
     const auto* own = app.room().stream(live->stream_id());
-    const std::string text = live->state() == client::live_state_t::live
-                                 ? std::format("В эфире · {}", viewers_text(own ? own->m_viewers.size() : 0))
-                                 : std::string("Запуск трансляции…");
-    if (ImGui::SmallButton(text.c_str())) {
-        state.m_tab = sidebar_tab_t::streams;
-    }
-    ImGui::SetItemTooltip("Идёт захват экрана для трансляции. Открыть список трансляций");
+    return live->state() == client::live_state_t::live ? std::format("В эфире · {}", viewers_text(own ? own->m_viewers.size() : 0))
+                                                       : std::string("Запуск трансляции…");
 #else
     (void)app;
-    (void)state;
+    return {};
 #endif
+}
+
+} // namespace
+
+float live_indicator_width(app_t& app) {
+    const std::string text = live_indicator_text(app);
+    if (text.empty()) {
+        return 0.0f;
+    }
+    push_role(text_role_t::meta);
+    const float w = scaled(tok::space_sm) * 3 + scaled(tok::dot_r) * 2 + ImGui::CalcTextSize(text.c_str()).x;
+    ImGui::PopFont();
+    return w;
+}
+
+void draw_live_indicator(app_t& app, main_ui_state_t& state) {
+    const std::string text = live_indicator_text(app);
+    if (text.empty()) {
+        return;
+    }
+    const palette_t& p = palette();
+    const ImVec2 min = ImGui::GetCursorScreenPos();
+    const ImVec2 size(live_indicator_width(app), scaled(tok::control_h));
+    if (ImGui::InvisibleButton("##live_indicator", size)) {
+        state.m_tab = sidebar_tab_t::streams;
+    }
+    const bool hovered = ImGui::IsItemHovered();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    if (hovered) {
+        dl->AddRectFilled(min, ImVec2(min.x + size.x, min.y + size.y), color(p.m_elevated), scaled(tok::radius_md));
+    }
+    focus_ring(min, ImVec2(min.x + size.x, min.y + size.y), scaled(tok::radius_md));
+    const float r = scaled(tok::dot_r);
+    const float pad = scaled(tok::space_sm);
+    dl->AddCircleFilled(ImVec2(min.x + pad + r, min.y + size.y * 0.5f), r, color(p.m_danger), 12);
+    push_role(text_role_t::meta);
+    dl->AddText(ImVec2(min.x + pad + r * 2 + pad, min.y + (size.y - ImGui::GetTextLineHeight()) * 0.5f), color(p.m_text), text.c_str());
+    ImGui::PopFont();
+    ImGui::SetItemTooltip("Идёт захват экрана для трансляции. Открыть список трансляций");
 }
 
 void draw_live_dialog(app_t& app, main_ui_state_t& state) {
@@ -404,51 +473,59 @@ void draw_live_dialog(app_t& app, main_ui_state_t& state) {
         }
         ImGui::OpenPopup(k_dialog);
     }
-    const ImGuiViewport* viewport = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + viewport->WorkSize.x * 0.5f,
-                                   viewport->WorkPos.y + viewport->WorkSize.y * 0.5f),
-                            ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(scaled(tok::dialog_live_w), 0));
-    if (!ImGui::BeginPopupModal(k_dialog, nullptr, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove)) {
+    if (!begin_dialog(k_dialog, tok::dialog_live_w)) {
         return;
     }
     const auto& caps = live->caps();
     const bool running = live->state() != client::live_state_t::idle;
     const palette_t& p = palette();
+    const ImGuiStyle& style = ImGui::GetStyle();
     bool changed = false;
+    bool close = dialog_header(running ? "Трансляция" : "Начать трансляцию");
 
-    if (!caps.m_encoders_ready || caps.m_probing) {
-        spinner("##live_probe", scaled(tok::spinner), color(p.m_accent));
-        ImGui::SameLine();
-        text_dim("Проверка кодировщиков видео…");
-    }
-    if (!caps.m_backend_ok && !caps.m_probing && caps.m_decoders_ready && !test_source_enabled()) {
-        ImGui::TextColored(p.m_danger, "%s",
-                           caps.m_backend_error.empty() ? "Захват экрана недоступен" : caps.m_backend_error.c_str());
-    }
-
-    // Поля прокручиваются, если окно ниже диалога: кнопки внизу должны оставаться видны.
-    {
-        const ImGuiStyle& style = ImGui::GetStyle();
-        // Внизу вне прокрутки: расчёт исходящего потока с предупреждением (до 6 строк) и кнопки.
-        const float footer = ImGui::GetTextLineHeightWithSpacing() * 6 + scaled(tok::space_sm) + style.ItemSpacing.y * 2 +
-                             ImGui::GetFrameHeight() + style.WindowPadding.y;
-        const float max_h = std::max(ImGui::GetFrameHeightWithSpacing() * 4,
-                                     viewport->WorkSize.y - scaled(tok::space_6xl) - ImGui::GetCursorPosY() - footer);
-        ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(FLT_MAX, max_h));
-        ImGui::BeginChild("##live_fields", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY, ImGuiWindowFlags_None);
-    }
-
-    // Источник
     const auto sources = usable_sources(caps);
     if (state.m_live_source.empty() || !find_source(sources, state.m_live_source)) {
         state.m_live_source = sources.empty() ? std::string() : sources.front().m_id;
     }
     const capture::source_t* source = find_source(sources, state.m_live_source);
+    const auto options = options_from_settings(app, state, source);
+    const int64_t video_bps = live->planned_video_bitrate(options, source ? source->m_width : 1920, source ? source->m_height : 1080);
+    const int audio_bps = options.m_audio == capture::audio_mode_t::none ? 0 : options.m_audio_bitrate;
+    const std::string estimate =
+        std::format("Исходящий поток (оценка): ≈{} для одного зрителя · ≈{} для трёх · ≈{} для восьми",
+                    format_bps(live::sender_t::estimate_outgoing(video_bps, audio_bps, 1)),
+                    format_bps(live::sender_t::estimate_outgoing(video_bps, audio_bps, 3)),
+                    format_bps(live::sender_t::estimate_outgoing(video_bps, audio_bps, 8)));
+    const char* caveat = "При потерях пакетов повторы увеличивают трафик. Медленное соединение зрителя может снизить "
+                         "качество у всех зрителей с тем же кодеком.";
+
+    // Подвал закреплён: оценка трафика, P2P-предупреждение и кнопки видны даже в низком окне.
+    const float content_w = ImGui::GetContentRegionAvail().x;
+    float footer_h = scaled(tok::space_md) * 3 + scaled(tok::line) + ImGui::GetFrameHeight() + style.ItemSpacing.y * 3;
+    footer_h += ImGui::CalcTextSize(estimate.c_str(), nullptr, false, content_w).y;
+    push_role(text_role_t::meta);
+    footer_h += ImGui::CalcTextSize(caveat, nullptr, false, content_w).y;
+    footer_h += ImGui::CalcTextSize(k_p2p_notice, nullptr, false, content_w - scaled(tok::marker) - scaled(tok::space_sm)).y;
+    ImGui::PopFont();
+    {
+        const ImGuiViewport* viewport = ImGui::GetMainViewport();
+        const float max_h = std::max(ImGui::GetFrameHeightWithSpacing() * 3,
+                                     viewport->WorkSize.y - scaled(tok::dialog_margin) * 2 - ImGui::GetCursorPosY() - footer_h -
+                                         style.WindowPadding.y);
+        ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(FLT_MAX, max_h));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+        ImGui::BeginChild("##live_fields", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY, ImGuiWindowFlags_None);
+        ImGui::PopStyleVar();
+    }
+    ImGui::PushTextWrapPos(0);
+    const float gap = scaled(tok::space_sm);
+    const float half = std::floor((ImGui::GetContentRegionAvail().x - scaled(tok::space_md)) * 0.5f);
+
+    // Источник и его ошибка — наверху.
     ImGui::BeginDisabled(running);
-    label_cell("Что транслировать");
-    ImGui::SetNextItemWidth(-scaled(tok::icon_md) - ImGui::GetStyle().ItemSpacing.x);
-    if (ImGui::BeginCombo("##live_source", source ? source_label(*source).c_str()
+    field_label("Что транслировать");
+    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - scaled(tok::control_h) - gap);
+    if (begin_combo("##live_source", source ? source_label(*source).c_str()
                                                   : (caps.m_listing ? "Загрузка списка…" : "Нет доступных источников"))) {
         const char* group = nullptr;
         for (const auto& s : sources) {
@@ -464,22 +541,37 @@ void draw_live_dialog(app_t& app, main_ui_state_t& state) {
         }
         ImGui::EndCombo();
     }
-    ImGui::SameLine();
-    if (icon_button("##live_refresh", icon_t::refresh, {.m_size = tok::icon_md, .m_tooltip = "Обновить список"})) {
+    ImGui::SameLine(0, gap);
+    if (icon_button("##live_refresh", icon_t::refresh, {.m_tooltip = "Обновить список источников"})) {
         live->list_sources();
     }
-    if (!caps.m_sources_error.empty()) {
-        ImGui::PushTextWrapPos(0);
-        ImGui::TextColored(p.m_danger, "%s", caps.m_sources_error.c_str());
-        ImGui::PopTextWrapPos();
-    }
-    label_cell("Название");
-    ImGui::InputText("##live_name", state.m_live_name.data(), state.m_live_name.size());
     ImGui::EndDisabled();
+    if (!caps.m_encoders_ready || caps.m_probing) {
+        spinner("##live_probe", tok::spinner, color(p.m_accent));
+        ImGui::SameLine();
+        text_meta("Проверка кодировщиков видео…");
+    }
+    const bool capture_blocked = !caps.m_backend_ok && !caps.m_probing && caps.m_decoders_ready && !test_source_enabled();
+    if (capture_blocked) {
+        error_block("Нет доступа к захвату экрана",
+                    caps.m_backend_error.empty() ? std::string_view("Захват экрана недоступен на этом компьютере.")
+                                                 : std::string_view(caps.m_backend_error));
+        if (ImGui::Button("Проверить снова")) {
+            live->probe(true);
+            live->list_sources();
+        }
+        ImGui::SetItemTooltip("После изменения разрешений в системе может понадобиться перезапуск PshonHub");
+    }
+    if (!caps.m_sources_error.empty()) {
+        error_block("Не удалось получить список источников", caps.m_sources_error);
+    }
 
-    // Видео
-    ImGui::SeparatorText("Видео");
     ImGui::BeginDisabled(running);
+    field_label("Название");
+    ImGui::SetNextItemWidth(-1);
+    ImGui::InputText("##live_name", state.m_live_name.data(), state.m_live_name.size());
+
+    // Разрешение и частота кадров — в две колонки.
     {
         const int src_h = source ? source->m_height : 0;
         const int src_w = source ? source->m_width : 0;
@@ -496,8 +588,10 @@ void draw_live_dialog(app_t& app, main_ui_state_t& state) {
         if (current > 0 && src_h > 0 && current >= src_h) {
             current = 0;
         }
-        label_cell("Разрешение");
-        if (ImGui::BeginCombo("##live_res", height_label(current).c_str())) {
+        ImGui::BeginGroup();
+        field_label("Разрешение");
+        ImGui::SetNextItemWidth(half);
+        if (begin_combo("##live_res", height_label(current).c_str())) {
             if (ImGui::Selectable(native.c_str(), current == 0)) {
                 settings.m_live_height = 0;
                 changed = true;
@@ -513,10 +607,14 @@ void draw_live_dialog(app_t& app, main_ui_state_t& state) {
             }
             ImGui::EndCombo();
         }
+        ImGui::EndGroup();
+        ImGui::SameLine(0, scaled(tok::space_md));
         static constexpr double k_fps[] = {15, 24, 30, 60, 90, 120, 144, 165, 240};
         const double max_fps = source && source->m_refresh > 0 ? source->m_refresh + 0.5 : 240;
-        label_cell("Частота кадров");
-        if (ImGui::BeginCombo("##live_fps", std::format("{:g} к/с", settings.m_live_fps).c_str())) {
+        ImGui::BeginGroup();
+        field_label("Частота кадров");
+        ImGui::SetNextItemWidth(half);
+        if (begin_combo("##live_fps", std::format("{:g} к/с", settings.m_live_fps).c_str())) {
             for (const double f : k_fps) {
                 if (f > max_fps) {
                     continue;
@@ -528,13 +626,77 @@ void draw_live_dialog(app_t& app, main_ui_state_t& state) {
             }
             ImGui::EndCombo();
         }
+        ImGui::EndGroup();
     }
-    // Кодек и кодировщик — только из проверенных на этом компьютере.
+
+    // Звук
+    const auto& bc = caps.m_backend;
+    const bool test = state.m_live_source == "test";
     {
+        const char* audio_label = settings.m_live_audio == "none"          ? "Без звука"
+                                  : settings.m_live_audio == "application" ? "Звук приложения"
+                                                                           : "Звук системы";
+        field_label("Звук");
+        ImGui::SetNextItemWidth(-1);
+        if (begin_combo("##live_audio", audio_label)) {
+            if (ImGui::Selectable("Без звука", settings.m_live_audio == "none")) {
+                settings.m_live_audio = "none";
+                changed = true;
+            }
+            if ((bc.m_system_audio || test) && ImGui::Selectable("Звук системы", settings.m_live_audio == "system")) {
+                settings.m_live_audio = "system";
+                changed = true;
+            }
+            if (bc.m_application_audio && ImGui::Selectable("Звук приложения", settings.m_live_audio == "application")) {
+                settings.m_live_audio = "application";
+                changed = true;
+            }
+            ImGui::EndCombo();
+        }
+        if (settings.m_live_audio == "application") {
+            std::vector<const capture::source_t*> apps;
+            for (const auto& s : caps.m_sources) {
+                if (s.m_kind == capture::source_kind_t::application) {
+                    apps.push_back(&s);
+                }
+            }
+            if (state.m_live_audio_app.empty() && source && source->m_kind == capture::source_kind_t::application) {
+                state.m_live_audio_app = source->m_id;
+            }
+            const auto it = std::ranges::find_if(apps, [&](const auto* a) { return a->m_id == state.m_live_audio_app; });
+            field_label("Приложение");
+            ImGui::SetNextItemWidth(-1);
+            if (begin_combo("##live_audio_app", it != apps.end() ? (*it)->m_title.c_str() : "Выберите приложение")) {
+                for (const auto* a : apps) {
+                    ImGui::PushID(a->m_id.c_str());
+                    if (ImGui::Selectable(a->m_title.c_str(), a->m_id == state.m_live_audio_app)) {
+                        state.m_live_audio_app = a->m_id;
+                    }
+                    ImGui::PopID();
+                }
+                ImGui::EndCombo();
+            }
+        }
+        if (settings.m_live_audio == "system" && !test) {
+            toggle_row("##live_own_audio", "Включать звук PshonHub", &state.m_live_include_own_audio);
+            if (!bc.m_exclude_own_audio) {
+                text_meta("На этой системе захват общего звука требует включить звук PshonHub");
+            }
+        }
+    }
+    changed |= toggle_row("##live_cursor", "Показывать курсор", &settings.m_live_cursor);
+    changed |= toggle_row("##live_relay", "Только через TURN (скрыть IP-адрес)", &settings.m_live_relay_only);
+    ImGui::SetItemTooltip("Зрители не узнают ваш IP-адрес. Работает, только если на сервере настроен TURN");
+    ImGui::EndDisabled();
+
+    // Расширенные параметры — по запросу.
+    disclosure("##live_advanced", "Расширенные параметры", &state.m_live_advanced);
+    if (state.m_live_advanced) {
         const auto& encoders = caps.m_media.m_encoders;
+        ImGui::BeginDisabled(running);
         const auto pref = live::parse_codec_preference(settings.m_live_codec).value_or(live::codec_preference_t::automatic);
         label_cell("Кодек");
-        if (ImGui::BeginCombo("##live_codec", codec_label(pref))) {
+        if (begin_combo("##live_codec", codec_label(pref))) {
             if (ImGui::Selectable(codec_label(live::codec_preference_t::automatic), pref == live::codec_preference_t::automatic)) {
                 settings.m_live_codec = "auto";
                 settings.m_live_encoder.clear();
@@ -563,7 +725,7 @@ void draw_live_dialog(app_t& app, main_ui_state_t& state) {
                 return nullptr;
             }();
             label_cell("Кодировщик");
-            if (ImGui::BeginCombo("##live_encoder", selected ? selected->m_label.c_str() : "Автоматически")) {
+            if (begin_combo("##live_encoder", selected ? selected->m_label.c_str() : "Автоматически")) {
                 if (ImGui::Selectable("Автоматически", !selected)) {
                     settings.m_live_encoder.clear();
                     changed = true;
@@ -583,18 +745,12 @@ void draw_live_dialog(app_t& app, main_ui_state_t& state) {
         }
         const bool any_hw = std::ranges::any_of(encoders, [](const auto& e) { return e.m_hardware; });
         if (any_hw && settings.m_live_encoder.empty()) {
-            ImGui::AlignTextToFramePadding();
-            text_dim("Аппаратное кодирование");
-            ImGui::SameLine(scaled(tok::dialog_live_label_w));
-            changed |= toggle("##live_hw", &settings.m_live_hardware);
-            if (!settings.m_live_hardware) {
-                ImGui::SameLine();
-                text_dim("процессор нагружен сильнее");
-            }
+            changed |= toggle_row("##live_hw", "Аппаратное кодирование", &settings.m_live_hardware,
+                                  settings.m_live_hardware ? nullptr : "Процессор нагружен сильнее");
         }
         const auto mode = live::parse_quality_mode(settings.m_live_mode).value_or(live::quality_mode_t::balanced);
         label_cell("Режим");
-        if (ImGui::BeginCombo("##live_mode", mode_label(mode))) {
+        if (begin_combo("##live_mode", mode_label(mode))) {
             for (const auto m : {live::quality_mode_t::low_latency, live::quality_mode_t::balanced, live::quality_mode_t::quality}) {
                 if (ImGui::Selectable(mode_label(m), mode == m)) {
                     settings.m_live_mode = std::string(live::to_string(m));
@@ -605,90 +761,13 @@ void draw_live_dialog(app_t& app, main_ui_state_t& state) {
         }
         const bool ten_bit = std::ranges::any_of(encoders, [](const auto& e) { return e.m_ten_bit; });
         if (caps.m_backend.m_hdr && ten_bit && source && source->m_hdr) {
-            ImGui::AlignTextToFramePadding();
-            text_dim("HDR (10 бит)");
-            ImGui::SameLine(scaled(tok::dialog_live_label_w));
-            changed |= toggle("##live_hdr", &settings.m_live_hdr);
+            changed |= toggle_row("##live_hdr", "HDR (10 бит)", &settings.m_live_hdr);
             ImGui::SetItemTooltip("BT.2020 PQ, 10 бит. Зрителям без HDR-экрана картинка может казаться тусклее");
-        }
-    }
-    ImGui::EndDisabled();
-    // Битрейт меняется и во время трансляции.
-    {
-        ImGui::AlignTextToFramePadding();
-        text_dim("Битрейт");
-        ImGui::SameLine(scaled(tok::dialog_live_label_w));
-        bool automatic = settings.m_live_bitrate_kbps == 0;
-        if (toggle("##live_bitrate_auto", &automatic)) {
-            settings.m_live_bitrate_kbps = automatic ? 0 : static_cast<int>(state.m_live_bitrate_mbps * 1000);
-            changed = true;
-        }
-        ImGui::SameLine();
-        if (automatic) {
-            text_dim("автоматически");
-            ImGui::SetItemTooltip("Поток подстраивается под канал каждого зрителя");
-        } else {
-            ImGui::SetNextItemWidth(-1);
-            if (ImGui::SliderFloat("##live_bitrate", &state.m_live_bitrate_mbps, 0.5f, 100.0f, "%.1f Мбит/с",
-                                   ImGuiSliderFlags_Logarithmic)) {
-                settings.m_live_bitrate_kbps = static_cast<int>(state.m_live_bitrate_mbps * 1000);
-                changed = true;
-            }
-        }
-    }
-
-    // Звук
-    ImGui::SeparatorText("Звук");
-    ImGui::BeginDisabled(running);
-    {
-        const auto& bc = caps.m_backend;
-        const bool test = state.m_live_source == "test";
-        const char* audio_label = settings.m_live_audio == "none"          ? "Без звука"
-                                  : settings.m_live_audio == "application" ? "Звук приложения"
-                                                                           : "Звук системы";
-        label_cell("Звук");
-        if (ImGui::BeginCombo("##live_audio", audio_label)) {
-            if (ImGui::Selectable("Без звука", settings.m_live_audio == "none")) {
-                settings.m_live_audio = "none";
-                changed = true;
-            }
-            if ((bc.m_system_audio || test) && ImGui::Selectable("Звук системы", settings.m_live_audio == "system")) {
-                settings.m_live_audio = "system";
-                changed = true;
-            }
-            if (bc.m_application_audio && ImGui::Selectable("Звук приложения", settings.m_live_audio == "application")) {
-                settings.m_live_audio = "application";
-                changed = true;
-            }
-            ImGui::EndCombo();
-        }
-        if (settings.m_live_audio == "application") {
-            std::vector<const capture::source_t*> apps;
-            for (const auto& s : caps.m_sources) {
-                if (s.m_kind == capture::source_kind_t::application) {
-                    apps.push_back(&s);
-                }
-            }
-            if (state.m_live_audio_app.empty() && source && source->m_kind == capture::source_kind_t::application) {
-                state.m_live_audio_app = source->m_id;
-            }
-            const auto it = std::ranges::find_if(apps, [&](const auto* a) { return a->m_id == state.m_live_audio_app; });
-            label_cell("Приложение");
-            if (ImGui::BeginCombo("##live_audio_app", it != apps.end() ? (*it)->m_title.c_str() : "Выберите приложение")) {
-                for (const auto* a : apps) {
-                    ImGui::PushID(a->m_id.c_str());
-                    if (ImGui::Selectable(a->m_title.c_str(), a->m_id == state.m_live_audio_app)) {
-                        state.m_live_audio_app = a->m_id;
-                    }
-                    ImGui::PopID();
-                }
-                ImGui::EndCombo();
-            }
         }
         if (settings.m_live_audio != "none") {
             static constexpr int k_audio[] = {64, 96, 128, 160, 192, 256, 320};
             label_cell("Битрейт звука");
-            if (ImGui::BeginCombo("##live_abr", std::format("Opus {} кбит/с", settings.m_live_audio_kbps).c_str())) {
+            if (begin_combo("##live_abr", std::format("Opus {} кбит/с", settings.m_live_audio_kbps).c_str())) {
                 for (const int k : k_audio) {
                     if (ImGui::Selectable(std::format("Opus {} кбит/с", k).c_str(), settings.m_live_audio_kbps == k)) {
                         settings.m_live_audio_kbps = k;
@@ -697,67 +776,81 @@ void draw_live_dialog(app_t& app, main_ui_state_t& state) {
                 }
                 ImGui::EndCombo();
             }
-            if (bc.m_exclude_own_audio) {
-                text_dim("Звук самого PshonHub в трансляцию не попадает");
+        }
+        ImGui::EndDisabled();
+        // Битрейт видео меняется и во время трансляции.
+        bool automatic = settings.m_live_bitrate_kbps == 0;
+        if (toggle_row("##live_bitrate_auto", "Битрейт видео автоматически", &automatic)) {
+            settings.m_live_bitrate_kbps = automatic ? 0 : static_cast<int>(state.m_live_bitrate_mbps * 1000);
+            changed = true;
+        }
+        ImGui::SetItemTooltip("Поток подстраивается под канал каждого зрителя");
+        if (!automatic) {
+            label_cell("Битрейт видео");
+            if (ImGui::SliderFloat("##live_bitrate", &state.m_live_bitrate_mbps, 0.5f, 100.0f, "%.1f Мбит/с",
+                                   ImGuiSliderFlags_Logarithmic)) {
+                settings.m_live_bitrate_kbps = static_cast<int>(state.m_live_bitrate_mbps * 1000);
+                changed = true;
             }
         }
     }
-    ImGui::SeparatorText("Прочее");
-    ImGui::AlignTextToFramePadding();
-    text_dim("Курсор");
-    ImGui::SameLine(scaled(tok::dialog_live_label_w));
-    changed |= toggle("##live_cursor", &settings.m_live_cursor);
-    ImGui::AlignTextToFramePadding();
-    text_dim("Только через TURN");
-    ImGui::SameLine(scaled(tok::dialog_live_label_w));
-    changed |= toggle("##live_relay", &settings.m_live_relay_only);
-    ImGui::SetItemTooltip("Зрители не узнают ваш IP-адрес. Работает, только если на сервере настроен TURN");
-    ImGui::EndDisabled();
+    ImGui::PopTextWrapPos();
     ImGui::EndChild();
 
-    // Расчёт исходящего потока до начала.
-    {
-        const auto options = options_from_settings(app, state, source);
-        const int64_t video = live->planned_video_bitrate(options, source ? source->m_width : 1920,
-                                                          source ? source->m_height : 1080);
-        const int audio = options.m_audio == capture::audio_mode_t::none ? 0 : options.m_audio_bitrate;
-        ImGui::Dummy(ImVec2(0, scaled(tok::space_sm)));
-        ImGui::PushTextWrapPos(0);
-        ImGui::TextUnformatted(std::format("Исходящий поток (оценка, не больше): до ≈{} на зрителя · 3 зрителя до ≈{} · "
-                                           "8 зрителей до ≈{}",
-                                           format_bps(live::sender_t::estimate_outgoing(video, audio, 1)),
-                                           format_bps(live::sender_t::estimate_outgoing(video, audio, 3)),
-                                           format_bps(live::sender_t::estimate_outgoing(video, audio, 8)))
-                                   .c_str());
-        text_dim("Каждому зрителю — своё соединение. Если канал зрителя у́же, поток для него снижается. "
-                 "Неподвижный экран почти не расходует канал.");
-        ImGui::TextColored(p.m_warning, "%s", k_p2p_notice);
-        ImGui::PopTextWrapPos();
-    }
+    // Подвал
+    ImGui::Dummy(ImVec2(0, scaled(tok::space_xs)));
+    zone_divider();
+    ImGui::PushTextWrapPos(0);
+    ImGui::TextUnformatted(estimate.c_str());
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() - style.ItemSpacing.y + scaled(tok::space_xs));
+    text_meta(caveat);
+    notice_block(k_p2p_notice, p.m_warning);
+    ImGui::PopTextWrapPos();
     if (changed) {
         app.save_settings();
     }
-
-    ImGui::Separator();
+    ImGui::Dummy(ImVec2(0, scaled(tok::space_xs)));
+    const float close_w = scaled(tok::button_w);
+    const bool audio_scope_unavailable = !test && settings.m_live_audio == "system" &&
+                                         !bc.m_exclude_own_audio && !state.m_live_include_own_audio;
     if (!running) {
-        const bool can_start = source != nullptr && caps.m_encoders_ready && !caps.m_probing && app.room().can_stream() &&
-                               (settings.m_live_audio != "application" || !state.m_live_audio_app.empty());
-        if (accent_button("Начать", ImVec2(scaled(tok::button_md), 0), can_start)) {
-            live->start(options_from_settings(app, state, source));
-            ImGui::CloseCurrentPopup();
+        const char* reason = capture_blocked                                ? "Нет доступа к захвату экрана"
+                             : !app.room().can_stream()                      ? "Владелец комнаты не разрешил вам трансляции"
+                             : audio_scope_unavailable                       ? "Разрешите включать звук PshonHub"
+                             : source == nullptr                             ? "Выберите, что транслировать"
+                             : !caps.m_encoders_ready || caps.m_probing      ? "Идёт проверка кодировщиков"
+                             : settings.m_live_audio == "application" && state.m_live_audio_app.empty() ? "Выберите приложение для звука"
+                                                                                                         : nullptr;
+        const float start_w = scaled(tok::button_w);
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - close_w - start_w - gap);
+        if (ImGui::Button("Отмена", ImVec2(close_w, 0))) {
+            close = true;
         }
-        ImGui::SameLine();
+        ImGui::SameLine(0, gap);
+        if (accent_button("Начать", ImVec2(start_w, 0), reason == nullptr)) {
+            live->start(options_from_settings(app, state, source));
+            close = true;
+        }
+        if (reason) {
+            ImGui::SetItemTooltip("%s", reason);
+        }
     } else {
-        if (ImGui::Button("Перезапустить с этими параметрами")) {
-            const auto options = options_from_settings(app, state, source);
+        const char* restart = "Перезапустить с этими параметрами";
+        const float restart_w = ImGui::CalcTextSize(restart).x + style.FramePadding.x * 2;
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - close_w - restart_w - gap));
+        if (ImGui::Button("Закрыть", ImVec2(close_w, 0))) {
+            close = true;
+        }
+        ImGui::SameLine(0, gap);
+        if (accent_button(restart, ImVec2(restart_w, 0), !audio_scope_unavailable)) {
+            const auto restart_options = options_from_settings(app, state, source);
             live->stop();
-            live->start(options);
-            ImGui::CloseCurrentPopup();
+            live->start(restart_options);
+            close = true;
         }
         ImGui::SetItemTooltip("Разрешение, кодек и звук меняются только перезапуском: зрители переподключатся сами");
-        ImGui::SameLine();
     }
-    if (ImGui::Button("Закрыть", ImVec2(scaled(tok::button_md), 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+    if (close) {
         ImGui::CloseCurrentPopup();
     }
     ImGui::EndPopup();

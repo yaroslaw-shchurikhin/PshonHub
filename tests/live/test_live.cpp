@@ -1,7 +1,10 @@
+#include "platform/capture/wasapi_silence.hpp"
+#include "core/time.hpp"
 #include "live/bitstream.hpp"
 #include "live/codec.hpp"
 #include "live/frame_assembler.hpp"
 #include "live/rate_control.hpp"
+#include "live/receiver.hpp"
 #include "live/sender.hpp"
 #include "live/video_encoder.hpp"
 #include "media/byte_pipe.hpp"
@@ -9,6 +12,9 @@
 #include <doctest/doctest.h>
 
 #include <array>
+#include <chrono>
+#include <future>
+#include <semaphore>
 #include <cstdint>
 #include <memory>
 #include <thread>
@@ -470,4 +476,146 @@ TEST_CASE("byte pipe: bounded, never blocks the writer, reader sees close and ca
     cancelled.cancel();
     waiter.join();
     CHECK_FALSE(cancelled.write(five, 5));
+}
+
+TEST_CASE("live assembler: packet, byte and gap limits preserve the next complete frame") {
+    assembler_config_t config;
+    config.m_max_packets = 3;
+    config.m_max_bytes = 12;
+    frame_assembler_t<int> assembler(config);
+
+    SUBCASE("a marker at the exact limit is accepted") {
+        assembler.push(1, 10, false, 1, 0);
+        assembler.push(2, 10, false, 2, 1);
+        assembler.push(3, 10, true, 3, 2);
+        CHECK(assembler.retained_slots() == config.m_max_packets);
+        CHECK(assembler.retained_bytes() == config.m_max_bytes);
+        CHECK(assembler.take_frames() == std::vector<std::vector<int>>{{1, 2, 3}});
+        CHECK(assembler.retained_bytes() == 0);
+        return;
+    }
+    SUBCASE("unterminated frame reaches the packet limit") {
+        for (uint16_t seq = 1; seq <= 8; ++seq) {
+            assembler.push(seq, 10, false, seq, seq, 1);
+            CHECK(assembler.retained_slots() <= config.m_max_packets);
+        }
+    }
+    SUBCASE("one partial frame exceeds the byte limit") {
+        assembler.push(1, 10, false, 1, 0, 8);
+        assembler.push(2, 10, false, 2, 1, 5);
+    }
+    SUBCASE("a large gap is rejected before recording missing packets") {
+        assembler.push(1, 10, false, 1, 0);
+        assembler.push(80, 10, false, 80, 1);
+        CHECK(assembler.take_nacks(100'000, 0).empty());
+    }
+    CHECK(assembler.retained_slots() == 0);
+    CHECK(assembler.retained_bytes() == 0);
+    CHECK(assembler.take_frames().empty());
+    CHECK(assembler.take_keyframe_request());
+    assembler.push(81, 11, false, 81, 10);
+    assembler.push(82, 11, true, 82, 11);
+    CHECK(assembler.take_frames() == std::vector<std::vector<int>>{{81, 82}});
+}
+
+TEST_CASE("live peer: invalid control fields leave previous stream information intact") {
+    remote_info_t info;
+    REQUIRE(info.apply_control({{"t", "info"}, {"w", 1280}, {"h", 720}, {"fps", 30}, {"audio", true}}));
+    CHECK_FALSE(info.apply_control({{"t", "info"}, {"w", 1920}, {"h", "1080"}, {"audio", false}}));
+    CHECK_FALSE(info.apply_control({{"t", "st"}, {"cap", 60}, {"bps", json_t::array()}}));
+    CHECK_FALSE(info.apply_control({{"t", false}, {"w", 100}}));
+    CHECK(info.m_width == 1280);
+    CHECK(info.m_height == 720);
+    CHECK(info.m_audio);
+    CHECK(info.m_capture_fps == 0);
+    REQUIRE(info.apply_control({{"t", "st"}, {"w", 1920}, {"h", 1080}, {"cap", 58}, {"bps", 4'000'000}}));
+    CHECK(info.m_width == 1920);
+    CHECK(info.m_capture_fps == 58);
+    CHECK(info.m_target_bps == 4'000'000);
+}
+
+TEST_CASE("live peer: wrong signaling field types do not change receiver state") {
+    receiver_t receiver({}, {});
+    const auto before = receiver.pipe_generation();
+    CHECK_NOTHROW(receiver.handle_signal({{"type", 42}}));
+    CHECK_NOTHROW(receiver.handle_signal({{"type", "offer"}, {"sdp", false}}));
+    CHECK(receiver.pipe_generation() == before);
+    CHECK_FALSE(receiver.started());
+}
+
+
+TEST_CASE("live sender: tick detaches an idle group while its encoder is blocked") {
+    using namespace std::chrono_literals;
+    ph::capture::video_frame_t frame;
+    frame.m_width = 64;
+    frame.m_height = 64;
+    frame.m_format = ph::capture::pixel_format_t::bgra;
+    frame.m_capture_us = ph::time::steady_us();
+    auto desc = encoder(video_codec_t::h264, "libx264", false);
+    encoder_config_t config;
+    config.m_encoder = desc;
+    if (!video_encoder_t::open(config, frame)) {
+        MESSAGE("libx264 unavailable on this build");
+        return;
+    }
+
+    auto pixels = std::make_shared<std::array<uint8_t, 64 * 64 * 4>>();
+    std::weak_ptr<const void> held = pixels;
+    std::binary_semaphore entered(0);
+    std::binary_semaphore resume(0);
+    frame.m_storage = ph::capture::frame_storage_t::cv_pixel_buffer;
+    frame.m_hold = pixels;
+    frame.m_map_cpu = [ptr = pixels->data(), &entered, &resume](ph::capture::cpu_view_t& view) {
+        entered.release();
+        if (!resume.try_acquire_for(8s)) {
+            return false;
+        }
+        view.m_planes[0] = ptr;
+        view.m_strides[0] = 64 * 4;
+        return true;
+    };
+    pixels.reset();
+
+    sender_config_t sender_config;
+    sender_config.m_audio = false;
+    sender_config.m_caps.m_encoders = {desc};
+    sender_t sender(sender_config, {});
+    sender.add_viewer("viewer", {.m_decoders = {{video_codec_t::h264, false}}});
+    sender.push_video(frame);
+    frame.m_hold.reset();
+    REQUIRE(entered.try_acquire_for(8s));
+    sender.remove_viewer("viewer");
+    const auto now = ph::time::steady_us();
+    sender.tick(now);
+    auto retirement_tick = std::async(std::launch::async, [&] { sender.tick(now + 11'000'000); });
+    const auto status = retirement_tick.wait_for(1s);
+    const bool frame_still_in_use = !held.expired();
+    resume.release();
+    retirement_tick.get();
+
+    CHECK(status == std::future_status::ready);
+    CHECK(frame_still_in_use);
+    CHECK(sender.stats().m_groups.empty());
+    const auto deadline = ph::time::steady_us() + 2'000'000;
+    while (!held.expired() && ph::time::steady_us() < deadline) {
+        std::this_thread::sleep_for(5ms);
+    }
+    CHECK(held.expired());
+}
+
+
+TEST_CASE("WASAPI: a long gap reanchors silence at current audio time") {
+    constexpr int k_sample_rate = 48'000;
+    int64_t timeline_us = 100'000;
+    const auto before = ph::capture::wasapi_silence(200'000, false, k_sample_rate, timeline_us);
+    CHECK(before.m_capture_us == 100'000);
+    CHECK(before.m_frames * 2 * sizeof(float) == 38'400);
+    CHECK(timeline_us == 200'000);
+    const auto gap = ph::capture::wasapi_silence(60'200'000, false, k_sample_rate, timeline_us);
+    CHECK(gap.m_frames == 0);
+    CHECK(timeline_us == 60'200'000);
+    const auto after = ph::capture::wasapi_silence(60'250'000, false, k_sample_rate, timeline_us);
+    CHECK(after.m_capture_us == 60'200'000);
+    CHECK(after.m_frames == 2400);
+    CHECK(timeline_us == 60'250'000);
 }

@@ -1,4 +1,5 @@
 #include "protocol/codec.hpp"
+#include "protocol/messages.hpp"
 
 #include <doctest/doctest.h>
 
@@ -262,4 +263,28 @@ TEST_CASE("live: locator, stream permission and away status are optional for old
     json_t old_status = to_json(status);
     old_status.erase("away");
     CHECK_FALSE(parse_member_status(old_status)->m_away);
+}
+
+TEST_CASE("live session and rejection sequence fields are optional and bounded") {
+    auto message = make_message(msg::k_stream_session);
+    field_reader_t legacy(message);
+    CHECK_FALSE(legacy.optional_integer("seq", 1, INT64_MAX));
+    CHECK(legacy.ok());
+
+    message["seq"] = 17;
+    const auto parsed = parse_message(serialize(message));
+    REQUIRE(parsed);
+    field_reader_t session(*parsed);
+    CHECK(session.optional_integer("seq", 1, INT64_MAX) == 17);
+    CHECK(session.ok());
+
+    message["seq"] = "17";
+    field_reader_t invalid(message);
+    CHECK_FALSE(invalid.optional_integer("seq", 1, INT64_MAX));
+    CHECK_FALSE(invalid.ok());
+
+    const auto rejection = make_error_message("limit", "too many viewers", 17);
+    field_reader_t error(rejection);
+    CHECK(error.optional_integer("seq", 1, INT64_MAX) == 17);
+    CHECK(error.ok());
 }

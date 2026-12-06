@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -15,6 +16,7 @@ struct assembler_config_t {
     int m_max_nack_retries = 3;
     bool m_nack = true;
     size_t m_max_packets = 4096;
+    size_t m_max_bytes = 8 * 1024 * 1024;
 };
 
 struct assembler_stats_t {
@@ -35,7 +37,7 @@ class frame_assembler_t {
 public:
     explicit frame_assembler_t(assembler_config_t config = {}) : m_config(config) {}
 
-    void push(uint16_t seq, uint32_t timestamp, bool marker, P packet, int64_t now_us) {
+    void push(uint16_t seq, uint32_t timestamp, bool marker, P packet, int64_t now_us, size_t bytes = sizeof(P)) {
         ++m_stats.m_received;
         const int64_t ext = unwrap(seq);
         if (!m_started) {
@@ -47,8 +49,38 @@ public:
             ++m_stats.m_late;
             return;
         }
+        if (m_overflow_ts) {
+            if (timestamp == *m_overflow_ts) {
+                m_next = ext + 1;
+                m_highest = ext;
+                if (marker) {
+                    m_overflow_ts.reset();
+                }
+                return;
+            }
+            m_overflow_ts.reset();
+            m_next = ext;
+            m_highest = ext - 1;
+        }
+        const auto first_missing = std::max(m_highest + 1, m_next);
+        const auto gap = static_cast<size_t>(std::max<int64_t>(0, ext - first_missing));
+        const auto added_slots = gap + (m_missing.contains(ext) ? 0 : 1);
+        if (added_slots > m_config.m_max_packets - retained_slots() ||
+            bytes > m_config.m_max_bytes - retained_bytes()) {
+            drop_current();
+            m_buffer.clear();
+            m_buffer_bytes = 0;
+            m_missing.clear();
+            m_next = ext + 1;
+            m_highest = ext;
+            m_skip_until_marker = false;
+            if (!marker) {
+                m_overflow_ts = timestamp;
+            }
+            return;
+        }
         if (ext > m_highest) {
-            for (int64_t s = std::max(m_highest + 1, m_next); s < ext; ++s) {
+            for (int64_t s = first_missing; s < ext; ++s) {
                 m_missing.emplace(s, missing_t{now_us, 0, 0});
             }
             m_highest = ext;
@@ -59,7 +91,8 @@ public:
             }
             m_missing.erase(it);
         }
-        m_buffer.emplace(ext, entry_t{timestamp, marker, std::move(packet)});
+        m_buffer_bytes += bytes;
+        m_buffer.emplace(ext, entry_t{timestamp, marker, std::move(packet), bytes});
         drain();
         poll(now_us);
     }
@@ -73,8 +106,7 @@ public:
             }
             const auto& miss = it->second;
             const bool expired = now_us - miss.m_first_us >= m_config.m_max_wait_us;
-            const bool overflow = m_buffer.size() > m_config.m_max_packets;
-            if (!expired && !overflow) {
+            if (!expired) {
                 break;
             }
             give_up();
@@ -106,16 +138,27 @@ public:
         return out;
     }
 
-    std::vector<std::vector<P>> take_frames() { return std::exchange(m_frames, {}); }
+    std::vector<std::vector<P>> take_frames() {
+        m_ready_bytes = 0;
+        m_ready_packets = 0;
+        return std::exchange(m_frames, {});
+    }
     bool take_keyframe_request() { return std::exchange(m_need_keyframe, false); }
     const assembler_stats_t& stats() const { return m_stats; }
-    size_t buffered() const { return m_buffer.size(); }
+    size_t retained_slots() const { return m_buffer.size() + m_missing.size() + m_current.size() + m_ready_packets; }
+    size_t retained_bytes() const { return m_buffer_bytes + m_current_bytes + m_ready_bytes; }
 
     void reset() {
         m_started = false;
+        m_have_last = false;
         m_buffer.clear();
+        m_buffer_bytes = 0;
         m_missing.clear();
         m_current.clear();
+        m_current_bytes = 0;
+        take_frames();
+        m_overflow_ts.reset();
+        m_need_keyframe = false;
         m_skip_until_marker = false;
     }
 
@@ -124,6 +167,7 @@ private:
         uint32_t m_timestamp = 0;
         bool m_marker = false;
         P m_packet;
+        size_t m_bytes;
     };
     struct missing_t {
         int64_t m_first_us = 0;
@@ -154,6 +198,7 @@ private:
             }
             entry_t entry = std::move(it->second);
             m_buffer.erase(it);
+            m_buffer_bytes -= entry.m_bytes;
             ++m_next;
             if (!m_current.empty() && entry.m_timestamp != m_current_ts) {
                 // Метка времени сменилась без маркера: конец кадра потерян раньше — кадр неполный.
@@ -167,7 +212,10 @@ private:
             }
             m_current_ts = entry.m_timestamp;
             m_current.push_back(std::move(entry.m_packet));
+            m_current_bytes += entry.m_bytes;
             if (entry.m_marker) {
+                m_ready_packets += m_current.size();
+                m_ready_bytes += std::exchange(m_current_bytes, 0);
                 m_frames.push_back(std::move(m_current));
                 m_current.clear();
                 ++m_stats.m_frames;
@@ -178,6 +226,7 @@ private:
     void drop_current() {
         if (!m_current.empty()) {
             m_current.clear();
+            m_current_bytes = 0;
             ++m_stats.m_dropped_frames;
         }
         m_need_keyframe = true;
@@ -224,6 +273,11 @@ private:
     bool m_skip_until_marker = false;
     bool m_need_keyframe = false;
     std::vector<std::vector<P>> m_frames;
+    std::optional<uint32_t> m_overflow_ts;
+    size_t m_buffer_bytes = 0;
+    size_t m_current_bytes = 0;
+    size_t m_ready_bytes = 0;
+    size_t m_ready_packets = 0;
 };
 
 } // namespace ph::live

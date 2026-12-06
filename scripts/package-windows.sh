@@ -17,6 +17,8 @@ mkdir -p "$dest/assets"
 cp "$build_dir/src/app/pshonhub.exe" "$build_dir/src/app/pshonhub-probe.exe" "$build_dir/src/app/pshonhub-updater.exe" \
   "$build_dir/src/pshonhub-server.exe" "$dest/"
 cp -r "$root/assets/fonts" "$root/assets/icons" "$dest/assets/"
+mkdir -p "$dest/assets/licenses"
+cp "$root/LICENSES.md" "$root/third_party/notices/"*.txt "$dest/assets/licenses/"
 
 # DLL из префикса MSYS2. Берём по имени: если на сборочной машине одноимённая библиотека
 # нашлась в System32 (например, vulkan-1.dll из драйвера GPU), у пользователя её может не быть.

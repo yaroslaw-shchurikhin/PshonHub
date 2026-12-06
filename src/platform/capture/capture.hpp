@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/cancel.hpp"
 #include "core/result.hpp"
 
 #include <cstdint>
@@ -73,6 +74,7 @@ struct options_t {
     // Не захватывать звук самого PshonHub (иначе зрители слышат эхо комнаты).
     bool m_exclude_own_audio = true;
     bool m_hdr = false;
+    cancel_token_t m_cancel;
 };
 
 // Колбэки вызываются из потоков захвата и не должны блокировать надолго.
@@ -86,6 +88,8 @@ struct callbacks_t {
 class session_t {
 public:
     virtual ~session_t() = default;
+    virtual audio_mode_t audio_mode() const { return audio_mode_t::none; }
+    virtual bool excludes_own_audio() const { return false; }
     // 0 — приостановить доставку кадров (зрителей нет); звук продолжается.
     virtual void set_frame_rate(double fps) = 0;
     // Повторить последний кадр (для опорного кадра на статичном экране).

@@ -27,8 +27,9 @@ endif
 if get_option('client') and live_enabled
   live_tests = executable('live_tests',
     'live/test_live.cpp',
+    'live/test_live_service.cpp',
     link_with : test_main,
     include_directories : include_directories('..'),
-    dependencies : [doctest_dep, live_dep])
+    dependencies : [doctest_dep, live_dep] + live_client_deps)
   test('live_tests', live_tests)
 endif

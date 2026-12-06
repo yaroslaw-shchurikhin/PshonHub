@@ -33,6 +33,7 @@ const palette_t k_dark = {
     rgb(0xF0, 0x47, 0x47),        // ошибка
     rgb(0x00, 0x00, 0x00),        // видео
     rgb(0x00, 0x00, 0x00, 0.72f), // подложка поверх видео
+    rgb(0xFF, 0xFF, 0xFF),        // поверх видео
     rgb(0xFF, 0xFF, 0xFF),        // «Pshon»
 };
 
@@ -52,6 +53,7 @@ const palette_t k_light = {
     rgb(0xCF, 0x22, 0x2E),
     rgb(0x00, 0x00, 0x00),
     rgb(0x00, 0x00, 0x00, 0.66f),
+    rgb(0xFF, 0xFF, 0xFF),
     rgb(0x11, 0x11, 0x11),
 };
 
@@ -61,7 +63,7 @@ bool g_backdrop = false;
 // У каждого контекста ImGui (основное окно, PiP) собственный атлас и шрифты.
 std::map<ImGuiContext*, fonts_t> g_fonts;
 
-ImVec4 mix(const ImVec4& a, const ImVec4& b, float t) {
+ImVec4 blend(const ImVec4& a, const ImVec4& b, float t) {
     return ImVec4(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, a.w + (b.w - a.w) * t);
 }
 
@@ -116,16 +118,33 @@ void draw_logo(float font_size) {
     const ImVec2 first_size = ImGui::CalcTextSize(first);
     const ImVec2 second_size = ImGui::CalcTextSize(second);
     const float pad_x = scaled(tok::space_xs);
-    const float pad_y = scaled(tok::space_2xs) * 0.5f;
-    const float gap = scaled(tok::space_2xs);
+    const float pad_y = scaled(tok::space_hair) * 0.5f;
+    const float gap = scaled(tok::space_hair);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     dl->AddText(pos, color(p.m_logo_text), first);
     const ImVec2 badge_min(pos.x + first_size.x + gap, pos.y - pad_y);
     const ImVec2 badge_max(badge_min.x + second_size.x + pad_x * 2, pos.y + second_size.y + pad_y);
-    dl->AddRectFilled(badge_min, badge_max, color(p.m_accent), scaled(tok::radius_logo));
+    dl->AddRectFilled(badge_min, badge_max, color(p.m_accent), scaled(tok::radius_sm));
     dl->AddText(ImVec2(badge_min.x + pad_x, pos.y), color(p.m_accent_text), second);
     ImGui::Dummy(ImVec2(badge_max.x - pos.x, first_size.y));
     ImGui::PopFont();
+}
+
+void push_role(text_role_t role) {
+    const fonts_t& f = fonts();
+    switch (role) {
+    case text_role_t::screen: ImGui::PushFont(f.m_semibold, tok::font_screen); return;
+    case text_role_t::section: ImGui::PushFont(f.m_semibold, tok::font_section); return;
+    case text_role_t::body: ImGui::PushFont(f.m_regular, tok::font_body); return;
+    case text_role_t::body_strong: ImGui::PushFont(f.m_semibold, tok::font_body); return;
+    case text_role_t::meta: ImGui::PushFont(f.m_regular, tok::font_meta); return;
+    case text_role_t::tab: ImGui::PushFont(f.m_regular, tok::font_tab); return;
+    case text_role_t::tab_strong: ImGui::PushFont(f.m_semibold, tok::font_tab); return;
+    }
+}
+
+ImVec4 mix(const ImVec4& a, const ImVec4& b, float t) {
+    return ImVec4(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, 1.0f);
 }
 
 ImU32 color(const ImVec4& c, float alpha) {
@@ -141,23 +160,26 @@ void apply_theme(config::theme_t theme, float scale) {
     style.WindowRounding = tok::radius_lg;
     style.ChildRounding = tok::radius_lg;
     style.FrameRounding = tok::radius_md;
-    style.PopupRounding = tok::radius_lg;
-    style.ScrollbarRounding = tok::radius_md;
+    style.PopupRounding = tok::radius_md;
+    style.ScrollbarRounding = tok::radius_sm;
     style.GrabRounding = tok::radius_sm;
-    style.TabRounding = tok::radius_md;
+    style.TabRounding = tok::radius_sm;
     style.WindowBorderSize = 0.0f;
     style.ChildBorderSize = 0.0f;
-    style.PopupBorderSize = 1.0f;
+    style.PopupBorderSize = tok::line;
     style.FrameBorderSize = 0.0f;
-    style.WindowPadding = ImVec2(tok::space_2xl, tok::space_2xl);
-    style.FramePadding = ImVec2(tok::space_lg, tok::space_sm + 1.0f);
-    style.ItemSpacing = ImVec2(tok::space_md, tok::space_md);
-    style.ItemInnerSpacing = ImVec2(tok::space_sm, tok::space_sm);
+    style.WindowPadding = ImVec2(tok::space_lg, tok::space_lg);
+    // Высота полей и кнопок — tok::control_h при основном шрифте.
+    style.FramePadding = ImVec2(tok::space_md, (tok::control_h - tok::font_body) * 0.5f);
+    style.ItemSpacing = ImVec2(tok::space_sm, tok::space_sm);
+    style.ItemInnerSpacing = ImVec2(tok::space_sm, tok::space_xs);
     style.CellPadding = ImVec2(tok::space_sm, tok::space_xs);
-    style.ScrollbarSize = tok::space_lg;
-    style.GrabMinSize = tok::space_xl;
-    style.IndentSpacing = tok::space_3xl;
-    style.SeparatorTextBorderSize = 1.0f;
+    style.ScrollbarSize = tok::space_sm;
+    style.GrabMinSize = tok::space_xs; // узкий ползунок меньше перекрывает значение в поле
+    style.IndentSpacing = tok::space_lg;
+    style.SeparatorTextBorderSize = tok::line;
+    style.SeparatorTextPadding = ImVec2(0.0f, tok::space_xs);
+    style.DisabledAlpha = 0.45f;
     style.WindowTitleAlign = ImVec2(0.5f, 0.5f);
 
     ImVec4* c = style.Colors;
@@ -169,7 +191,7 @@ void apply_theme(config::theme_t theme, float scale) {
     c[ImGuiCol_Border] = p.m_border;
     c[ImGuiCol_BorderShadow] = ImVec4(0, 0, 0, 0);
     c[ImGuiCol_FrameBg] = p.m_elevated;
-    c[ImGuiCol_FrameBgHovered] = mix(p.m_elevated, p.m_border, 0.6f);
+    c[ImGuiCol_FrameBgHovered] = blend(p.m_elevated, p.m_border, 0.6f);
     c[ImGuiCol_FrameBgActive] = p.m_border;
     c[ImGuiCol_TitleBg] = p.m_panel;
     c[ImGuiCol_TitleBgActive] = p.m_panel;
@@ -177,17 +199,18 @@ void apply_theme(config::theme_t theme, float scale) {
     c[ImGuiCol_MenuBarBg] = p.m_panel;
     c[ImGuiCol_ScrollbarBg] = ImVec4(0, 0, 0, 0);
     c[ImGuiCol_ScrollbarGrab] = p.m_border;
-    c[ImGuiCol_ScrollbarGrabHovered] = mix(p.m_border, p.m_text_dim, 0.4f);
+    c[ImGuiCol_ScrollbarGrabHovered] = blend(p.m_border, p.m_text_dim, 0.4f);
     c[ImGuiCol_ScrollbarGrabActive] = p.m_text_dim;
     c[ImGuiCol_CheckMark] = p.m_accent;
     c[ImGuiCol_SliderGrab] = p.m_accent;
     c[ImGuiCol_SliderGrabActive] = p.m_accent_hover;
     c[ImGuiCol_Button] = p.m_elevated;
-    c[ImGuiCol_ButtonHovered] = mix(p.m_elevated, p.m_border, 0.7f);
+    c[ImGuiCol_ButtonHovered] = blend(p.m_elevated, p.m_border, 0.7f);
     c[ImGuiCol_ButtonActive] = p.m_border;
-    c[ImGuiCol_Header] = mix(p.m_elevated, p.m_accent, 0.18f);
-    c[ImGuiCol_HeaderHovered] = mix(p.m_elevated, p.m_accent, 0.28f);
-    c[ImGuiCol_HeaderActive] = mix(p.m_elevated, p.m_accent, 0.4f);
+    // Выбранный пункт — с оттенком акцента, наведение — нейтральное.
+    c[ImGuiCol_Header] = blend(p.m_elevated, p.m_accent, 0.18f);
+    c[ImGuiCol_HeaderHovered] = p.m_elevated;
+    c[ImGuiCol_HeaderActive] = p.m_border;
     c[ImGuiCol_Separator] = p.m_border;
     c[ImGuiCol_SeparatorHovered] = p.m_accent;
     c[ImGuiCol_SeparatorActive] = p.m_accent;
@@ -203,8 +226,8 @@ void apply_theme(config::theme_t theme, float scale) {
     c[ImGuiCol_TableHeaderBg] = p.m_elevated;
     c[ImGuiCol_TableBorderLight] = p.m_border;
     c[ImGuiCol_TableBorderStrong] = p.m_border;
-    c[ImGuiCol_TextSelectedBg] = mix(p.m_panel, p.m_accent, 0.45f);
-    c[ImGuiCol_NavCursor] = p.m_accent;
+    c[ImGuiCol_TextSelectedBg] = blend(p.m_panel, p.m_accent, 0.45f);
+    c[ImGuiCol_NavCursor] = p.m_text; // фокус — нейтральный, оранжевый остаётся за активными элементами
     c[ImGuiCol_ModalWindowDimBg] = ImVec4(0, 0, 0, theme == config::theme_t::light ? 0.25f : 0.55f);
     c[ImGuiCol_PlotHistogram] = p.m_accent;
 

@@ -14,6 +14,7 @@
 
 #include <imgui_internal.h>
 
+#include <cstdio>
 #include <cstdlib>
 #include <string_view>
 
@@ -211,7 +212,8 @@ SDL_HitTestResult SDLCALL pip_hit_test(SDL_Window* window, const SDL_Point* p, v
         if (r[2] > 0 && x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3]) {
             return SDL_HITTEST_NORMAL;
         }
-        if (y < 44 && x > static_cast<float>(w) - 84) { // кнопки «вернуться» и «закрыть»
+        const auto& t = g_pip_state->m_top_rect;
+        if (t[2] > 0 && x >= t[0] && y >= t[1] && x < t[0] + t[2] && y < t[1] + t[3]) {
             return SDL_HITTEST_NORMAL;
         }
     }
@@ -260,9 +262,14 @@ private:
         bool m_failed = false;
         std::vector<std::string> m_report;
         std::string m_saved_auth_browser;
+        // Переопределения вида для снимков (PSHONHUB_SELFTEST_THEME/SCALE/SIZE) не сохраняются в настройки.
+        std::optional<config::theme_t> m_saved_theme;
+        std::optional<float> m_saved_ui_scale;
+        bool m_size_override = false;
         // Трансляция: «stream» — ведёт трансляцию, «watch» — смотрит её (второй процесс).
         std::string m_live_role;
         std::string m_stream_id;
+        std::string m_live_room_id;
         std::vector<double> m_latencies;
         uint64_t m_frames = 0;
         int64_t m_list_ms = 0;
@@ -334,7 +341,7 @@ bool application_t::init() {
         return false;
     }
     SDL_GL_MakeCurrent(m_main.m_window, m_gl);
-    SDL_GL_SetSwapInterval(1);
+    SDL_GL_SetSwapInterval(m_selftest ? 0 : 1);
     if (!ui::gl::load()) {
         log::error(k_log, "required OpenGL functions are missing");
         return false;
@@ -352,8 +359,20 @@ bool application_t::init() {
     log::info(k_log, "PshonHub {} on {}, data: {}", PH_APP_VERSION, platform::platform_name(), path_to_utf8(m_data));
 
     ui::app_t::paths_t paths{m_data, m_resources, m_data / "settings.json"};
-    m_app = std::make_unique<ui::app_t>(paths, wakeup);
+    const bool null_audio = m_selftest && std::getenv("PSHONHUB_SELFTEST_NULL_AUDIO");
+    m_app = std::make_unique<ui::app_t>(paths, wakeup, null_audio);
     m_app->set_automatic_updates(!m_selftest);
+    if (m_selftest) {
+        auto& s = m_app->settings();
+        if (const char* theme = std::getenv("PSHONHUB_SELFTEST_THEME")) {
+            m_selftest->m_saved_theme = s.m_theme;
+            s.m_theme = std::string_view(theme) == "light" ? config::theme_t::light : config::theme_t::dark;
+        }
+        if (const char* scale = std::getenv("PSHONHUB_SELFTEST_SCALE")) {
+            m_selftest->m_saved_ui_scale = s.m_ui_scale;
+            s.m_ui_scale = std::strtof(scale, nullptr);
+        }
+    }
     const auto& settings = m_app->settings();
     m_main.m_imgui = create_imgui(m_main.m_window, m_gl, m_resources, settings);
 
@@ -372,6 +391,27 @@ bool application_t::init() {
     }
 
     restore_main_geometry();
+    if (const char* size = m_selftest ? std::getenv("PSHONHUB_SELFTEST_SIZE") : nullptr) {
+        int w = 0;
+        int h = 0;
+        if (std::sscanf(size, "%dx%d", &w, &h) == 2 && w > 0 && h > 0) {
+            SDL_SetWindowSize(m_main.m_window, w, h);
+            m_selftest->m_size_override = true;
+        }
+    }
+    if (m_selftest && !m_selftest->m_live_role.empty() && platform::window_caps().m_positioning) {
+        SDL_Rect bounds{};
+        if (SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(m_main.m_window), &bounds)) {
+            int min_w = 0;
+            int min_h = 0;
+            SDL_GetWindowMinimumSize(m_main.m_window, &min_w, &min_h);
+            const int width = std::max(min_w, bounds.w * 3 / 4);
+            const int height = std::max(min_h, std::min(k_default_h, bounds.h));
+            const int x = m_selftest->m_live_role == "watch" ? bounds.x + std::max(0, bounds.w - width) : bounds.x;
+            SDL_SetWindowSize(m_main.m_window, width, height);
+            SDL_SetWindowPosition(m_main.m_window, x, bounds.y);
+        }
+    }
     set_window_icon(m_main.m_window, m_resources);
     SDL_ShowWindow(m_main.m_window);
     m_main.touch(time::steady_ms()); // несколько первых кадров, пока ImGui стабилизирует раскладку
@@ -404,8 +444,12 @@ void application_t::restore_main_geometry() {
 void application_t::save_geometry() {
     auto& s = m_app->settings();
     const SDL_WindowFlags flags = SDL_GetWindowFlags(m_main.m_window);
-    s.m_main_window.m_maximized = (flags & SDL_WINDOW_MAXIMIZED) != 0;
-    if (!(flags & (SDL_WINDOW_MAXIMIZED | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MINIMIZED))) {
+    // Размер окна, заданный самотесту через PSHONHUB_SELFTEST_SIZE, не должен стать сохранённым.
+    const bool keep_main = m_selftest && m_selftest->m_size_override;
+    if (!keep_main) {
+        s.m_main_window.m_maximized = (flags & SDL_WINDOW_MAXIMIZED) != 0;
+    }
+    if (!keep_main && !(flags & (SDL_WINDOW_MAXIMIZED | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MINIMIZED))) {
         SDL_GetWindowPosition(m_main.m_window, &s.m_main_window.m_x, &s.m_main_window.m_y);
         SDL_GetWindowSize(m_main.m_window, &s.m_main_window.m_width, &s.m_main_window.m_height);
     }
@@ -846,6 +890,31 @@ void application_t::save_screenshot(const std::string& path, int width, int heig
     if (stbi_write_png(path.c_str(), width, height, 4, pixels.data(), width * 4)) {
         log::info("selftest", "screenshot {}", path);
     }
+    const auto name = utf8_to_path(path).filename();
+    if (m_selftest && m_selftest->m_live_role == "watch" &&
+        (name == "31-watching.png" || name == "33-reconnected.png")) {
+        // У испытательного рабочего стола светлый нейтральный фон и окно с зелёным градиентом.
+        size_t light = 0;
+        size_t color = 0;
+        for (int y = height / 5; y < 4 * height / 5; ++y) {
+            for (int x = width / 20; x < 3 * width / 5; ++x) {
+                const size_t i = (static_cast<size_t>(y) * width + x) * 4;
+                const int r = pixels[i];
+                const int g = pixels[i + 1];
+                const int b = pixels[i + 2];
+                light += r > 190 && std::abs(r - g) < 20 && std::abs(g - b) < 20;
+                color += g >= 112 && g <= 190 && r + 35 < g && b + 35 < g;
+            }
+        }
+        const size_t area = static_cast<size_t>(width) * height;
+        if (light < area / 20 || color < area / 1000) {
+            log::error("selftest", "live fixture missing in {} (light={}, color={})", path, light, color);
+            m_selftest->m_failed = true;
+            m_selftest->m_step = 100;
+        } else {
+            log::info("selftest", "live fixture visible in {} (light={}, color={})", path_to_utf8(name), light, color);
+        }
+    }
 }
 
 void application_t::selftest_step(int64_t now_ms) {
@@ -919,6 +988,11 @@ void application_t::selftest_step(int64_t now_ms) {
             t.m_step_at_ms = now_ms;
             log::info("selftest", "PiP opened");
         }
+        if (m_pip_open && elapsed > 2000) {
+            // Элементы управления поверх кадра — на снимке (внедрённую позицию мыши SDL перезаписывает).
+            m_pip_state.m_force_controls = true;
+            m_pip.m_dirty = true;
+        }
         if (m_pip_open && elapsed > 2500) {
             m_pip_state.m_controls_until_ms = now_ms + 3000;
             m_pip_state.m_controls_visible = true;
@@ -934,6 +1008,7 @@ void application_t::selftest_step(int64_t now_ms) {
         }
         break;
     case 6:
+        m_pip_state.m_force_controls = false;
         if (elapsed > 600) {
             close_pip();
             next("PiP closed");
@@ -1308,7 +1383,12 @@ void application_t::selftest_live_step(int64_t now_ms) {
                 auto options = ui::live_options_from_settings(*m_app, m_main_state, nullptr);
                 // PSHONHUB_LIVE_TEST_SOURCE=test:idle — проверка задержки на неподвижном экране.
                 const char* source = std::getenv("PSHONHUB_LIVE_TEST_SOURCE");
-                options.m_source_id = source != nullptr && std::string_view(source).starts_with("test") ? source : "test";
+                options.m_source_id = source != nullptr && std::string_view(source).starts_with("test") ? source : "test:idle";
+                if (std::getenv("PSHONHUB_LIVE_TEST_SOFTWARE")) {
+                    options.m_fps = 24;
+                    options.m_hardware = false;
+                    options.m_codec = live::codec_preference_t::h264;
+                }
                 options.m_name = "Испытательная трансляция";
                 live->start(options);
                 next("start requested");
@@ -1355,14 +1435,17 @@ void application_t::selftest_live_step(int64_t now_ms) {
             }
             break;
         }
-        case 8:
-            if (const auto* s = room.stream(t.m_stream_id); s && s->m_viewers.empty() && elapsed > 1000) {
+        case 8: {
+            std::error_code ec;
+            const bool rejoined = std::filesystem::is_regular_file(t.m_dir / "33-reconnected.png", ec);
+            if (const auto* s = room.stream(t.m_stream_id); rejoined && s && s->m_viewers.empty() && elapsed > 1000) {
                 live->stop();
                 next("viewer left, stopping");
             } else if (elapsed > 120'000) {
-                fail("viewer did not leave");
+                fail("viewer did not finish reconnect and leave");
             }
             break;
+        }
         case 9:
             if (live->state() == client::live_state_t::idle && room.streams().empty() && elapsed > 500) {
                 t.m_step = 100;
@@ -1414,6 +1497,7 @@ void application_t::selftest_live_step(int64_t now_ms) {
     case 2:
         if (room.in_room() && !room.streams().empty()) {
             t.m_stream_id = room.streams().front().m_id;
+            t.m_live_room_id = room.room().m_room_id;
             m_main_state.m_tab = ui::sidebar_tab_t::streams;
             next("stream listed: " + t.m_stream_id);
         } else if (elapsed > 60'000) {
@@ -1463,14 +1547,19 @@ void application_t::selftest_live_step(int64_t now_ms) {
             double expected = info && info->m_fps > 0 ? info->m_fps : 60;
             // Источник с паузами: одинаковые кадры не отправляются, гарантирован лишь повтор раз в 100 мс.
             const char* source = std::getenv("PSHONHUB_LIVE_TEST_SOURCE");
-            if (source != nullptr && std::string_view(source) == "test:idle") {
+            if (source == nullptr || std::string_view(source) == "test:idle") {
                 expected = 10;
             }
             if (fps < expected * 0.8) {
                 fail(std::format("only {:.1f} frames per second received", fps));
             } else if (p50 > 400) {
                 fail(std::format("latency too high: p50 {:.0f} ms", p50));
+            } else if (std::getenv("PSHONHUB_SELFTEST_EXPECT_RELAY") && d->m_stats.m_peer.m_route != live::route_t::relay) {
+                fail("expected a relayed ICE route");
             } else {
+                const auto& peer = d->m_stats.m_peer;
+                log::info("selftest", "ICE route {} ({}/{})", live::to_string(peer.m_route),
+                          peer.m_local_type, peer.m_remote_type);
                 next(std::format("{} via {}, {:.1f} fps received, player latency p50 {:.0f} ms p95 {:.0f} ms (estimate), "
                                  "mpv decoder {}",
                                  d->m_stats.m_remote.m_codec, d->m_stats.m_remote.m_encoder, fps, p50, p95,
@@ -1487,7 +1576,7 @@ void application_t::selftest_live_step(int64_t now_ms) {
         next("audio only on");
         break;
     case 7:
-        if (elapsed > 3000) {
+        if (elapsed > 12'000) {
             const auto d = diag();
             if (!d) {
                 fail("watch disappeared");
@@ -1533,13 +1622,50 @@ void application_t::selftest_live_step(int64_t now_ms) {
         break;
     }
     case 11:
-        if (elapsed > 3000) {
+        m_app->disconnect();
+        next("disconnected viewer from server");
+        break;
+    case 12:
+        if (room.state() == client::connection_state_t::offline && !room.in_room() && !st.m_has_media) {
+            m_app->connect_server(t.m_server);
+            m_app->join(t.m_live_room_id, {});
+            next("reconnecting viewer");
+        } else if (elapsed > 10'000) {
+            fail("viewer did not disconnect");
+        }
+        break;
+    case 13:
+        if (room.in_room() && room.stream(t.m_stream_id)) {
+            m_app->watch_stream_here(t.m_stream_id);
+            next("watching after reconnect");
+        } else if (elapsed > 20'000) {
+            fail("viewer did not rejoin the room");
+        }
+        break;
+    case 14:
+        if (const auto d = diag(); d && d->m_stats.m_video.m_frames > 20 && st.m_has_media && st.m_started &&
+                                   st.m_width > 0 && m_app->playback().phase() == client::local_phase_t::ready) {
+            const auto& peer = d->m_stats.m_peer;
+            if (std::getenv("PSHONHUB_SELFTEST_EXPECT_RELAY") && peer.m_route != live::route_t::relay) {
+                fail("expected a relayed ICE route after reconnect");
+                break;
+            }
+            log::info("selftest", "ICE route after reconnect {} ({}/{})", live::to_string(peer.m_route),
+                      peer.m_local_type, peer.m_remote_type);
+            shot("33-reconnected.png");
+            next("video received after reconnect");
+        } else if (elapsed > 30'000) {
+            fail("stream did not play after reconnect: " + live_state_text());
+        }
+        break;
+    case 15:
+        if (elapsed > 1000) {
             room.leave_room();
             next("left the room");
         }
         break;
-    case 12:
-        if (elapsed > 1500) {
+    case 16:
+        if (room.streams().empty() && elapsed > 1500) {
             t.m_step = 100;
         }
         break;
@@ -1556,6 +1682,14 @@ void application_t::shutdown() {
     SDL_RemoveEventWatch(event_watch, this);
     g_pip_state = nullptr;
     if (m_app) {
+        if (m_selftest) {
+            if (m_selftest->m_saved_theme) {
+                m_app->settings().m_theme = *m_selftest->m_saved_theme;
+            }
+            if (m_selftest->m_saved_ui_scale) {
+                m_app->settings().m_ui_scale = *m_selftest->m_saved_ui_scale;
+            }
+        }
         save_geometry();
         m_app->save_settings();
         m_app->install_update_on_exit();

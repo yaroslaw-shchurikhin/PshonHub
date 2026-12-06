@@ -165,7 +165,7 @@ struct live_service_t::hub_state_t final : sources::live_hub_t {
         std::string title;
         {
             std::lock_guard lock(m_mutex);
-            if (!m_decoders_ready) {
+            if (!m_main || !m_decoders_ready) {
                 return make_error(errc_t::unsupported, "трансляции недоступны: декодеры ещё проверяются");
             }
             const auto it = std::ranges::find_if(m_streams, [&](const auto& s) { return s.m_id == stream_id; });
@@ -187,8 +187,8 @@ struct live_service_t::hub_state_t final : sources::live_hub_t {
                 feed = std::make_shared<feed_t>(std::string(stream_id), m_offset, m_output_floor);
                 slot = feed;
             }
+            m_main->post([] {}); // разбудить GUI-поток: он начнёт соединение
         }
-        m_main->post([] {}); // разбудить GUI-поток: он начнёт соединение
         media::playback_request_t request;
         request.m_title = title;
         request.m_is_live = true;
@@ -216,6 +216,7 @@ struct live_service_t::watch_t {
     std::weak_ptr<feed_t> m_feed;
     std::shared_ptr<live::receiver_t> m_receiver;
     bool m_waiting_session = false;
+    int64_t m_watch_seq = 0;
     int64_t m_requested_us = 0;
     int64_t m_bad_since_us = 0;
     int64_t m_retry_at_us = 0;
@@ -241,17 +242,38 @@ struct live_service_t::capture_sink_t {
 
 // ---- сервис ------------------------------------------------------------------------------
 
-live_service_t::live_service_t(room_client_t& room, worker_pool_t& pool, task_queue_t& main, notify_t notify)
-    : m_room(room), m_pool(pool), m_main(main), m_notify(std::move(notify)), m_hub(std::make_shared<hub_state_t>()) {
+live_service_t::live_service_t(room_client_t& room, worker_pool_t& pool, task_queue_t& main, notify_t notify,
+                               backend_factory_t backend_factory)
+    : m_room(room), m_pool(pool), m_main(main), m_notify(std::move(notify)),
+      m_backend_factory(std::move(backend_factory)), m_hub(std::make_shared<hub_state_t>()) {
     m_hub->m_offset = m_clock_offset;
     m_hub->m_main = &m_main;
     probe(false);
 }
 
+struct live_service_t::capture_start_t {
+    std::mutex m_mutex;
+    cancel_source_t m_cancel;
+    std::shared_ptr<capture::session_t> m_session;
+};
+
 live_service_t::~live_service_t() {
-    *m_alive = false;
+    shutdown();
+}
+
+void live_service_t::shutdown() {
+    if (!std::exchange(*m_alive, false)) {
+        return;
+    }
+    {
+        std::lock_guard lock(m_hub->m_mutex);
+        m_hub->m_main = nullptr;
+    }
     stop_local("", false);
     for (auto& [id, watch] : m_watches) {
+        if (auto feed = watch->m_feed.lock()) {
+            feed->attach(nullptr);
+        }
         drop_receiver(*watch);
     }
     m_watches.clear();
@@ -266,11 +288,11 @@ void live_service_t::probe(bool encoders) {
         return;
     }
     m_caps.m_probing = true;
-    m_pool.submit([this, alive = m_alive, encoders] {
-        auto backend = std::shared_ptr<capture::backend_t>(capture::make_backend());
+    m_pool.submit([this, alive = m_alive, &main = m_main, factory = m_backend_factory, encoders] {
+        auto backend = std::shared_ptr<capture::backend_t>(factory());
         const auto hw = capture::query_hw_decode();
         auto media = live::probe_media_caps(hw, encoders);
-        m_main.post([this, alive, encoders, backend = std::move(backend), media = std::move(media)]() mutable {
+        main.post([this, alive, encoders, backend = std::move(backend), media = std::move(media)]() mutable {
             if (!*alive) {
                 return;
             }
@@ -300,9 +322,9 @@ void live_service_t::list_sources() {
         return;
     }
     m_caps.m_listing = true;
-    m_pool.submit([this, alive = m_alive, backend = m_backend] {
+    m_pool.submit([this, alive = m_alive, &main = m_main, backend = m_backend] {
         auto result = backend->list_sources();
-        m_main.post([this, alive, result = std::move(result)]() mutable {
+        main.post([this, alive, result = std::move(result)]() mutable {
             if (!*alive) {
                 return;
             }
@@ -355,11 +377,17 @@ void live_service_t::start(const live_start_options_t& options) {
         m_notify("Захват экрана недоступен", true);
         return;
     }
+    auto backend = test ? std::shared_ptr<capture::backend_t>(capture::make_test_backend()) : m_backend;
+    const bool exclude_own_audio = !test && options.m_audio == capture::audio_mode_t::system &&
+                                   !options.m_include_own_audio;
+    if (exclude_own_audio && !backend->caps().m_exclude_own_audio) {
+        m_notify("Захват системы без звука PshonHub недоступен. Разрешите включать звук PshonHub или выберите другой источник звука.", true);
+        return;
+    }
     m_options = options;
     m_state = live_state_t::preparing;
     m_started_us = time::steady_us();
     const uint64_t serial = ++m_start_serial;
-    auto backend = test ? std::shared_ptr<capture::backend_t>(capture::make_test_backend()) : m_backend;
     if (test) {
         m_test_backend = backend;
     }
@@ -374,6 +402,7 @@ void live_service_t::start(const live_start_options_t& options) {
     capture_options.m_cursor = options.m_cursor;
     capture_options.m_audio = options.m_audio;
     capture_options.m_audio_app = options.m_audio_app;
+    capture_options.m_exclude_own_audio = exclude_own_audio;
     capture_options.m_hdr = options.m_hdr;
 
     capture::callbacks_t callbacks;
@@ -387,8 +416,8 @@ void live_service_t::start(const live_start_options_t& options) {
             sender->push_audio(frame);
         }
     };
-    callbacks.m_on_stopped = [this, alive = m_alive, serial](std::string reason) {
-        m_main.post([this, alive, serial, reason = std::move(reason)] {
+    callbacks.m_on_stopped = [this, alive = m_alive, &main = m_main, serial](std::string reason) {
+        main.post([this, alive, serial, reason = std::move(reason)] {
             if (*alive && serial == m_start_serial && m_state != live_state_t::idle) {
                 m_notify("Трансляция остановлена: " + reason, true);
                 stop_local(reason, true);
@@ -396,11 +425,19 @@ void live_service_t::start(const live_start_options_t& options) {
         });
     };
 
-    m_pool.submit([this, alive = m_alive, serial, backend, capture_options, callbacks = std::move(callbacks),
-                   need_encoders]() mutable {
+    m_capture_start = std::make_shared<capture_start_t>();
+    capture_options.m_cancel = m_capture_start->m_cancel.token();
+    m_pool.submit([this, alive = m_alive, &main = m_main, pending = m_capture_start, serial, backend, capture_options,
+                   callbacks = std::move(callbacks), need_encoders]() mutable {
+        if (pending->m_cancel.cancelled()) {
+            return;
+        }
         std::optional<live::media_caps_t> media;
         if (need_encoders) {
             media = live::probe_media_caps(capture::query_hw_decode(), true);
+        }
+        if (pending->m_cancel.cancelled()) {
+            return;
         }
         auto session = backend->start(capture_options, std::move(callbacks));
         std::shared_ptr<capture::session_t> shared;
@@ -411,13 +448,26 @@ void live_service_t::start(const live_start_options_t& options) {
         } else {
             error = session.error().m_message;
         }
-        m_main.post([this, alive, serial, shared, error, media = std::move(media)]() mutable {
+        {
+            std::lock_guard lock(pending->m_mutex);
+            if (!pending->m_cancel.cancelled()) {
+                pending->m_session = std::move(shared);
+            }
+        }
+        if (shared) {
+            shared->stop();
+            return;
+        }
+        main.post([this, alive, serial, pending, error, media = std::move(media)]() mutable {
             if (!*alive || serial != m_start_serial || m_state != live_state_t::preparing) {
-                if (shared) {
-                    m_pool.submit([shared] { shared->stop(); });
-                }
                 return;
             }
+            std::shared_ptr<capture::session_t> shared;
+            {
+                std::lock_guard lock(pending->m_mutex);
+                shared = std::move(pending->m_session);
+            }
+            m_capture_start.reset();
             if (media) {
                 m_caps.m_media = std::move(*media);
                 m_caps.m_encoders_ready = true;
@@ -435,6 +485,9 @@ void live_service_t::start(const live_start_options_t& options) {
                 m_notify("Нет доступных кодировщиков видео", true);
                 return;
             }
+            m_options.m_audio = shared->audio_mode();
+            m_options.m_include_own_audio = m_options.m_audio == capture::audio_mode_t::system &&
+                                            !shared->excludes_own_audio();
             m_capture = std::move(shared);
             announce();
         });
@@ -448,6 +501,9 @@ void live_service_t::announce() {
     }
     m_state = live_state_t::starting;
     m_stream_id.clear();
+    if (m_cancelled_start_seq != 0) {
+        return; // сервер сначала должен освободить место для новой трансляции
+    }
     json_t fields = json_t::object();
     fields["name"] = m_options.m_name.empty() ? std::string("Трансляция") : m_options.m_name;
     fields["fps"] = m_options.m_fps;
@@ -461,7 +517,15 @@ void live_service_t::announce() {
     m_announced_w = m_options.m_width;
     m_announced_h = m_options.m_height;
     m_announced_codec.clear();
-    m_room.stream_start(fields);
+    m_start_seq = m_room.stream_start(fields);
+    m_start_deadline_us = time::steady_us() + k_session_timeout_us;
+}
+
+void live_service_t::finish_cancelled_start() {
+    m_cancelled_start_seq = 0;
+    if (m_state == live_state_t::starting && m_start_seq == 0) {
+        announce();
+    }
 }
 
 void live_service_t::create_sender() {
@@ -479,24 +543,27 @@ void live_service_t::create_sender() {
     config.m_audio = m_options.m_audio != capture::audio_mode_t::none;
     config.m_audio_bitrate = m_options.m_audio_bitrate;
     config.m_transport = m_transport;
+    config.m_transport.m_relay_only = m_options.m_relay_only;
     config.m_caps = m_caps.m_media;
 
     live::sender_t::callbacks_t callbacks;
     const std::string stream = m_stream_id;
-    callbacks.m_on_signal = [this, alive = m_alive, stream](const std::string& viewer, json_t message) {
-        m_main.post([this, alive, stream, viewer, message = std::move(message)] {
+    callbacks.m_on_signal = [this, alive = m_alive, &main = m_main, stream](const std::string& viewer, json_t message) {
+        main.post([this, alive, stream, viewer, message = std::move(message)] {
             if (*alive && stream == m_stream_id) {
                 m_room.stream_signal(stream, viewer, message);
             }
         });
     };
-    callbacks.m_on_demand = [this, alive = m_alive, stream](bool needed) {
-        m_main.post([this, alive, stream, needed] {
-            if (!*alive || stream != m_stream_id || !m_capture || needed == m_demand) {
+    callbacks.m_on_demand = [this, alive = m_alive, &main = m_main, stream](bool needed) {
+        main.post([this, alive, stream, needed] {
+            if (!*alive || stream != m_stream_id || !m_capture) {
                 return;
             }
-            m_demand = needed;
-            m_capture->set_frame_rate(needed ? m_options.m_fps : 0);
+            if (needed != m_demand) {
+                m_demand = needed;
+                m_capture->set_frame_rate(needed ? m_options.m_fps : 0);
+            }
             if (needed) {
                 m_capture->repeat_last_frame();
             }
@@ -528,11 +595,21 @@ void live_service_t::stop_local(const std::string& reason, bool notify_server) {
         m_room.stream_stop(m_stream_id);
     }
     ++m_start_serial;
+    if (m_start_seq != 0 && m_room.in_room()) {
+        m_cancelled_start_seq = m_start_seq;
+        m_cancelled_start_deadline_us = m_start_deadline_us;
+    }
+    m_start_seq = 0;
     if (m_sink) {
         m_sink->set(nullptr);
     }
     // Остановка захвата и закрытие соединений могут занять время — не в GUI-потоке.
     auto capture = std::move(m_capture);
+    if (auto pending = std::exchange(m_capture_start, {})) {
+        pending->m_cancel.cancel();
+        std::lock_guard lock(pending->m_mutex);
+        capture = std::move(pending->m_session);
+    }
     auto sender = std::move(m_sender);
     if (capture || sender) {
         m_pool.submit([capture, sender]() mutable {
@@ -596,6 +673,31 @@ json_t live_service_t::decode_caps() const {
     return list;
 }
 
+bool live_service_t::on_stream_error(int64_t seq, const std::string& code, const std::string& message) {
+    if (seq == m_cancelled_start_seq && seq > 0) {
+        finish_cancelled_start();
+        return true;
+    }
+    if (m_state == live_state_t::starting && seq == m_start_seq && seq > 0) {
+        m_start_seq = 0; // сервер уже отказал, освобождать место не требуется
+        stop_local("", false);
+        m_notify("Не удалось начать трансляцию: " + message, true);
+        return true;
+    }
+    for (auto& [id, watch] : m_watches) {
+        if (watch->m_waiting_session && !watch->m_ended && watch->m_watch_seq == seq) {
+            if (code == protocol::error_code::k_stale) {
+                watch->m_waiting_session = false;
+                watch->m_retry_at_us = time::steady_us() + backoff_us(watch->m_attempts);
+            } else {
+                fail_watch(*watch, "Не удалось смотреть трансляцию: " + message);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
 void live_service_t::on_stream_message(const std::string& type, const json_t& message) {
     protocol::field_reader_t r(message);
     if (type == protocol::msg::k_streams) {
@@ -619,11 +721,20 @@ void live_service_t::on_stream_message(const std::string& type, const json_t& me
         return;
     }
     if (type == protocol::msg::k_stream_started) {
-        if (m_state != live_state_t::starting) {
-            // Ответ на устаревший запрос: трансляция уже не нужна.
-            m_room.stream_stop(stream);
+        const auto seq = r.integer("seq", 1, INT64_MAX);
+        if (!r.ok()) {
             return;
         }
+        if (m_state != live_state_t::starting || seq != m_start_seq || time::steady_us() >= m_start_deadline_us) {
+            if (stream != m_stream_id) {
+                m_room.stream_stop(stream);
+            }
+            if (seq == m_cancelled_start_seq) {
+                finish_cancelled_start();
+            }
+            return;
+        }
+        m_start_seq = 0;
         m_stream_id = stream;
         m_state = live_state_t::live;
         create_sender();
@@ -643,20 +754,28 @@ void live_service_t::on_stream_message(const std::string& type, const json_t& me
         if (!r.ok()) {
             return;
         }
-        m_sender->remove_viewer(viewer);
+        live::viewer_caps_t caps;
         if (on) {
-            live::viewer_caps_t caps;
             caps.m_audio_only = r.boolean("audio_only", false, false);
-            if (const json_t* decode = r.array("decode", protocol::limits::k_max_decoders, false)) {
+            if (const auto* decode = r.array("decode", protocol::limits::k_max_decoders, false)) {
                 for (const auto& entry : *decode) {
-                    if (!entry.is_object()) {
-                        continue;
+                    protocol::field_reader_t fields(entry);
+                    const auto codec = live::parse_codec(fields.string("codec", protocol::limits::k_max_stream_codec));
+                    const bool hardware = fields.boolean("hw", false);
+                    if (!fields.ok()) {
+                        return;
                     }
-                    if (auto codec = live::parse_codec(entry.value("codec", ""))) {
-                        caps.m_decoders.push_back({*codec, entry.value("hw", false)});
+                    if (codec) {
+                        caps.m_decoders.push_back({*codec, hardware});
                     }
                 }
             }
+        }
+        if (!r.ok()) {
+            return;
+        }
+        m_sender->remove_viewer(viewer);
+        if (on) {
             m_sender->add_viewer(viewer, caps);
         }
         return;
@@ -701,7 +820,13 @@ void live_service_t::on_stream_message(const std::string& type, const json_t& me
 }
 
 void live_service_t::on_session(const std::string& stream, const json_t& message) {
-    const json_t ice = message.contains("ice") ? message["ice"] : json_t::array();
+    protocol::field_reader_t fields(message);
+    const auto seq = fields.optional_integer("seq", 1, INT64_MAX);
+    const auto* servers = fields.array("ice", 32, false);
+    if (!fields.ok()) {
+        return;
+    }
+    const auto ice = servers ? *servers : json_t::array();
     if (stream == m_stream_id) {
         m_transport = transport_from(ice);
         if (m_sender) {
@@ -710,7 +835,8 @@ void live_service_t::on_session(const std::string& stream, const json_t& message
         return;
     }
     const auto it = m_watches.find(stream);
-    if (it == m_watches.end() || !it->second->m_waiting_session) {
+    if (it == m_watches.end() || it->second->m_ended || !it->second->m_waiting_session ||
+        (seq && *seq != it->second->m_watch_seq)) {
         return;
     }
     auto& watch = *it->second;
@@ -724,8 +850,8 @@ void live_service_t::on_session(const std::string& stream, const json_t& message
     config.m_transport = transport_from(ice);
     config.m_audio_only = watch.m_audio_only;
     live::receiver_t::callbacks_t callbacks;
-    callbacks.m_on_signal = [this, alive = m_alive, stream](json_t data) {
-        m_main.post([this, alive, stream, data = std::move(data)] {
+    callbacks.m_on_signal = [this, alive = m_alive, &main = m_main, stream](json_t data) {
+        main.post([this, alive, stream, data = std::move(data)] {
             if (*alive && m_watches.contains(stream)) {
                 m_room.stream_signal(stream, "", data);
             }
@@ -750,7 +876,7 @@ void live_service_t::request_watch(watch_t& watch, int64_t now_us) {
     watch.m_requested_us = now_us;
     watch.m_bad_since_us = 0;
     ++watch.m_attempts;
-    m_room.stream_watch(watch.m_stream, decode_caps(), watch.m_audio_only);
+    watch.m_watch_seq = m_room.stream_watch(watch.m_stream, decode_caps(), watch.m_audio_only);
     if (auto feed = watch.m_feed.lock()) {
         feed->attach(nullptr);
     }
@@ -759,6 +885,19 @@ void live_service_t::request_watch(watch_t& watch, int64_t now_us) {
 void live_service_t::drop_receiver(watch_t& watch) {
     if (auto receiver = std::move(watch.m_receiver)) {
         m_pool.submit([receiver]() mutable { receiver.reset(); });
+    }
+}
+
+void live_service_t::fail_watch(watch_t& watch, const std::string& reason) {
+    watch.m_ended = true;
+    watch.m_waiting_session = false;
+    if (auto feed = watch.m_feed.lock()) {
+        feed->fail(reason);
+    }
+    drop_receiver(watch);
+    const auto* stream = m_room.stream(watch.m_stream);
+    if (stream && std::ranges::find(stream->m_viewers, m_room.member_id()) != stream->m_viewers.end()) {
+        m_room.stream_unwatch(watch.m_stream);
     }
 }
 
@@ -818,7 +957,11 @@ void live_service_t::update_watches(int64_t now_us) {
         if (!watch.m_receiver && !watch.m_waiting_session) {
             if (watch.m_retry_at_us == 0 || now_us >= watch.m_retry_at_us) {
                 watch.m_retry_at_us = 0;
-                request_watch(watch, now_us);
+                if (watch.m_attempts >= k_max_attempts) {
+                    fail_watch(watch, "Сервер не подтвердил подключение к трансляции");
+                } else {
+                    request_watch(watch, now_us);
+                }
             }
             continue;
         }
@@ -844,11 +987,8 @@ void live_service_t::update_watches(int64_t now_us) {
             const bool hard = state == live::peer_state_t::failed || state == live::peer_state_t::closed;
             if (hard || now_us - watch.m_bad_since_us > k_broken_after_us) {
                 if (watch.m_attempts >= k_max_attempts) {
-                    watch.m_ended = true;
-                    feed->fail("Не удалось соединиться с автором трансляции. Возможно, прямое соединение "
-                               "блокирует сеть — нужен сервер TURN.");
-                    drop_receiver(watch);
-                    m_room.stream_unwatch(watch.m_stream);
+                    fail_watch(watch, "Не удалось соединиться с автором трансляции. Возможно, прямое соединение "
+                                      "блокирует сеть — нужен сервер TURN.");
                     continue;
                 }
                 log::info(k_log, "stream {}: connection {}, reconnecting", watch.m_stream, live::to_string(state));
@@ -865,8 +1005,20 @@ void live_service_t::tick(int64_t now_us) {
     sync_hub();
     update_watches(now_us);
 
-    if (m_state != live_state_t::idle && !m_room.in_room()) {
-        stop_local("", false);
+    if (!m_room.in_room()) {
+        m_cancelled_start_seq = 0;
+        if (m_state != live_state_t::idle) {
+            stop_local("", false);
+        }
+    } else {
+        if (m_cancelled_start_seq != 0 && now_us >= m_cancelled_start_deadline_us) {
+            finish_cancelled_start();
+        }
+        if (m_state == live_state_t::starting && m_start_seq != 0 && now_us >= m_start_deadline_us) {
+            m_start_seq = 0;
+            stop_local("", false);
+            m_notify("Сервер не подтвердил запуск трансляции", true);
+        }
     }
     if (m_sender) {
         m_sender->set_clock_offset(m_clock_offset->load());
@@ -898,7 +1050,7 @@ void live_service_t::tick(int64_t now_us) {
 }
 
 int64_t live_service_t::next_wakeup_ms() const {
-    if (m_state != live_state_t::idle || !m_watches.empty()) {
+    if (m_state != live_state_t::idle || m_cancelled_start_seq != 0 || !m_watches.empty()) {
         return k_tick_us / 1000;
     }
     return 1000;

@@ -13,6 +13,7 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -875,6 +876,8 @@ public:
             pw_properties_set(props, PW_KEY_STREAM_CAPTURE_SINK, "true");
         } else {
             pw_properties_set(props, PW_KEY_TARGET_OBJECT, target_serial.c_str());
+            pw_properties_set(props, "node.dont-fallback", "true");
+            pw_properties_set(props, "node.dont-reconnect", "true");
         }
         uint8_t buffer[1024];
         spa_pod_builder builder = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
@@ -888,17 +891,42 @@ public:
         m_events.version = PW_VERSION_STREAM_EVENTS;
         m_events.process = [](void* data) { static_cast<pw_audio_t*>(data)->process(); };
         m_events.state_changed = [](void* data, pw_stream_state, pw_stream_state state, const char* message) {
-            if (state == PW_STREAM_STATE_ERROR) {
-                log::warn(k_log, "PipeWire audio: {}", message ? message : "error");
-            }
-            (void)data;
+            static_cast<pw_audio_t*>(data)->state_changed(state, message);
         };
-        return m_runner.start(-1, "PshonHub Live audio", props, PW_ID_ANY, params, 1, &m_events, this, error);
+        if (!m_runner.start(-1, "PshonHub Live audio", props, PW_ID_ANY, params, 1, &m_events, this, error)) {
+            return false;
+        }
+        std::unique_lock lock(m_mutex);
+        if (!m_ready.wait_for(lock, std::chrono::seconds(3), [this] { return m_streaming || !m_error.empty(); })) {
+            error = "PipeWire: источник звука не подключился";
+            return false;
+        }
+        error = m_error;
+        return error.empty();
     }
 
     void stop() { m_runner.stop(); }
 
 private:
+    void state_changed(pw_stream_state state, const char* message) {
+        std::string lost;
+        {
+            std::lock_guard lock(m_mutex);
+            if (state == PW_STREAM_STATE_STREAMING) {
+                m_streaming = true;
+            } else if (state == PW_STREAM_STATE_ERROR || (state == PW_STREAM_STATE_UNCONNECTED && m_streaming)) {
+                m_error = message ? message : "соединение со звуковым устройством потеряно";
+                if (m_streaming) {
+                    lost = m_error;
+                }
+            }
+        }
+        m_ready.notify_one();
+        if (!lost.empty()) {
+            m_sink->stopped("захват звука прерван: " + lost);
+        }
+    }
+
     void process() {
         pw_buffer* b = pw_stream_dequeue_buffer(m_runner.stream());
         if (!b) {
@@ -920,6 +948,10 @@ private:
     }
 
     std::shared_ptr<sink_t> m_sink;
+    std::mutex m_mutex;
+    std::condition_variable m_ready;
+    bool m_streaming = false;
+    std::string m_error;
     pw_stream_events m_events{};
     pw_stream_runner_t m_runner;
 };
@@ -989,7 +1021,7 @@ public:
     }
 
     // Выбор и запуск: узел PipeWire и дескриптор удалённого доступа.
-    result_t<void> open(bool cursor, const std::atomic<bool>& cancel) {
+    result_t<void> open(bool cursor, const cancel_token_t& cancel) {
         const uint32_t cursor_modes = property_u("AvailableCursorModes");
         const uint32_t source_types = property_u("AvailableSourceTypes");
         const uint32_t cursor_mode = cursor && (cursor_modes & 2) ? 2u : (cursor_modes & 1 ? 1u : 0u);
@@ -1099,7 +1131,7 @@ public:
 
 private:
     template <typename F>
-    result_t<GVariant*> request(const char* method, const std::atomic<bool>& cancel, F make_args) {
+    result_t<GVariant*> request(const char* method, const cancel_token_t& cancel, F make_args) {
         struct response_t {
             bool m_done = false;
             uint32_t m_code = 2;
@@ -1123,7 +1155,7 @@ private:
             g_dbus_connection_call_sync(m_bus, k_portal_bus, k_portal_path, k_screencast, method, make_args(token),
                                         G_VARIANT_TYPE("(o)"), G_DBUS_CALL_FLAGS_NONE, 5000, nullptr, &error.m_error);
         const int64_t deadline = time::steady_us() + k_portal_timeout_us;
-        while (reply && !response.m_done && !cancel && time::steady_us() < deadline) {
+        while (reply && !response.m_done && !cancel.cancelled() && time::steady_us() < deadline) {
             if (!g_main_context_iteration(m_ctx, FALSE)) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
@@ -1135,6 +1167,9 @@ private:
         }
         g_variant_unref(reply);
         if (!response.m_done) {
+            if (cancel.cancelled()) {
+                return make_error(errc_t::cancelled, "выбор источника отменён");
+            }
             return make_error(errc_t::timeout, "выбор источника не завершён");
         }
         if (response.m_code != 0) {
@@ -1334,6 +1369,7 @@ class linux_session_t final : public session_t {
 public:
     explicit linux_session_t(std::shared_ptr<sink_t> sink) : m_sink(std::move(sink)) {}
     ~linux_session_t() override { stop(); }
+    audio_mode_t audio_mode() const override { return m_audio_mode; }
 
     void set_frame_rate(double fps) override {
 #if PH_CAPTURE_XCB
@@ -1385,6 +1421,7 @@ public:
     }
 
     std::shared_ptr<sink_t> m_sink;
+    audio_mode_t m_audio_mode = audio_mode_t::none;
 #if PH_CAPTURE_XCB
     std::unique_ptr<x11_session_t> m_x11;
 #endif
@@ -1539,8 +1576,7 @@ public:
             if (!session->m_portal->available()) {
                 return make_error(errc_t::unsupported, "нет подключения к D-Bus сеанса");
             }
-            const std::atomic<bool> never{false};
-            auto opened = session->m_portal->open(options.m_cursor, never);
+            auto opened = session->m_portal->open(options.m_cursor, options.m_cancel);
             if (!opened) {
                 return opened.error();
             }
@@ -1573,12 +1609,16 @@ public:
             session->m_audio = std::make_unique<pw_audio_t>(sink);
             std::string error;
             if (!session->m_audio->start(target, error)) {
-                log::warn(k_log, "звук не захватывается: {}", error);
-                session->m_audio.reset();
+                return make_error(errc_t::unsupported, "звук не захватывается: " + error);
             }
+            session->m_audio_mode = options.m_audio;
+        }
+#else
+        if (options.m_audio != audio_mode_t::none) {
+            return make_error(errc_t::unsupported, "захват звука требует PipeWire");
         }
 #endif
-        if (!video && options.m_audio == audio_mode_t::none) {
+        if (!video && session->audio_mode() == audio_mode_t::none) {
             return make_error(errc_t::invalid_argument, "нечего захватывать");
         }
         return std::unique_ptr<session_t>(std::move(session));

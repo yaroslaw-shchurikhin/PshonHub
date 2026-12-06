@@ -36,6 +36,8 @@ struct remote_info_t {
     double m_encoded_fps = 0;
     double m_encode_ms = 0;
     int64_t m_target_bps = 0;
+
+    bool apply_control(const json_t& message);
 };
 
 struct receiver_stats_t {
@@ -65,6 +67,7 @@ public:
     receiver_t(const receiver_t&) = delete;
     receiver_t& operator=(const receiver_t&) = delete;
 
+    // Сигнализация и tick вызываются из одного управляющего потока.
     void handle_signal(const json_t& message);
     void tick(int64_t now_us);
 
@@ -86,10 +89,9 @@ public:
     receiver_stats_t stats() const;
 
 private:
-    void on_video(std::vector<std::byte> data, uint32_t rtp, int64_t arrival_us);
-    void on_audio(std::vector<std::byte> data, uint32_t rtp, int64_t arrival_us);
-    void on_control(const json_t& message);
-    void create_peer();
+    void on_video(uint64_t peer_id, std::vector<std::byte> data, uint32_t rtp, int64_t arrival_us);
+    void on_audio(uint64_t peer_id, std::vector<std::byte> data, uint32_t rtp, int64_t arrival_us);
+    std::shared_ptr<receive_peer_t> create_peer(uint64_t peer_id);
     void restart_pipe_locked();
     bool ensure_muxer_locked(bool from_video_key);
     static int64_t unwrap(uint32_t rtp, bool& have, uint32_t& last, int64_t& ext);
@@ -100,6 +102,8 @@ private:
     std::vector<std::shared_ptr<receive_peer_t>> m_retired;
 
     mutable std::mutex m_mutex;
+    uint64_t m_next_peer_id = 0;
+    uint64_t m_peer_id = 0;
     remote_info_t m_remote;
     std::shared_ptr<media::byte_pipe_t> m_pipe;
     uint64_t m_generation = 0;

@@ -9,6 +9,7 @@ extern "C" {
 #include <libavutil/mem.h>
 }
 
+#include <algorithm>
 #include <cstring>
 
 namespace ph::live {
@@ -66,11 +67,25 @@ result_t<std::unique_ptr<stream_muxer_t>> stream_muxer_t::open(std::shared_ptr<m
         return make_error(errc_t::unsupported, "мультиплексор NUT недоступен");
     }
     auto* buffer = static_cast<uint8_t*>(av_malloc(k_io_buffer));
+    if (!buffer) {
+        return make_error(errc_t::internal, "нет памяти для буфера NUT");
+    }
     impl.m_io = avio_alloc_context(buffer, k_io_buffer, 1, impl.m_pipe.get(), nullptr, write_packet, nullptr);
+    if (!impl.m_io) {
+        av_free(buffer);
+        return make_error(errc_t::internal, "нет памяти для вывода NUT");
+    }
+    impl.m_packet = av_packet_alloc();
+    if (!impl.m_packet) {
+        return make_error(errc_t::internal, "нет памяти для пакета NUT");
+    }
     impl.m_format->pb = impl.m_io;
     impl.m_format->flags |= AVFMT_FLAG_FLUSH_PACKETS;
     if (video) {
         AVStream* stream = avformat_new_stream(impl.m_format, nullptr);
+        if (!stream) {
+            return make_error(errc_t::internal, "нет памяти для дорожки NUT");
+        }
         stream->time_base = AVRational{1, 1'000'000};
         stream->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
         stream->codecpar->codec_id = codec_id(*video);
@@ -80,6 +95,9 @@ result_t<std::unique_ptr<stream_muxer_t>> stream_muxer_t::open(std::shared_ptr<m
     }
     if (audio) {
         AVStream* stream = avformat_new_stream(impl.m_format, nullptr);
+        if (!stream) {
+            return make_error(errc_t::internal, "нет памяти для дорожки NUT");
+        }
         stream->time_base = AVRational{1, 1'000'000};
         auto* par = stream->codecpar;
         par->codec_type = AVMEDIA_TYPE_AUDIO;
@@ -90,19 +108,27 @@ result_t<std::unique_ptr<stream_muxer_t>> stream_muxer_t::open(std::shared_ptr<m
         static constexpr uint8_t k_head[19] = {'O', 'p', 'u', 's', 'H', 'e', 'a', 'd', 1, 2, 0x38, 0x01,
                                                0x80, 0xBB, 0, 0, 0, 0, 0};
         par->extradata = static_cast<uint8_t*>(av_mallocz(sizeof(k_head) + AV_INPUT_BUFFER_PADDING_SIZE));
+        if (!par->extradata) {
+            return make_error(errc_t::internal, "нет памяти для заголовка Opus");
+        }
         std::memcpy(par->extradata, k_head, sizeof(k_head));
         par->extradata_size = sizeof(k_head);
         muxer->m_audio_index = stream->index;
     }
     AVDictionary* options = nullptr;
-    av_dict_set(&options, "write_index", "0", 0);
+    if (av_dict_set(&options, "write_index", "0", 0) < 0) {
+        av_dict_free(&options);
+        return make_error(errc_t::internal, "нет памяти для параметров NUT");
+    }
     const int err = avformat_write_header(impl.m_format, &options);
     av_dict_free(&options);
     if (err < 0) {
         return make_error(errc_t::internal, "NUT: заголовок не записан");
     }
     avio_flush(impl.m_io);
-    impl.m_packet = av_packet_alloc();
+    if (impl.m_io->error < 0) {
+        return make_error(errc_t::internal, "NUT: заголовок не записан");
+    }
     return muxer;
 }
 
@@ -112,17 +138,16 @@ bool stream_muxer_t::write(int index, std::span<const std::byte> data, int64_t p
         return !impl.m_broken;
     }
     const int slot = index == m_video_index ? 0 : 1;
-    if (pts_us <= impl.m_last_pts[slot]) {
-        pts_us = impl.m_last_pts[slot] + 1;
-    }
-    impl.m_last_pts[slot] = pts_us;
+    const AVRational us{1, 1'000'000};
+    const int64_t pts = std::max(av_rescale_q(pts_us, us, impl.m_format->streams[index]->time_base),
+                                 impl.m_last_pts[slot] + 1);
+    impl.m_last_pts[slot] = pts;
     if (av_new_packet(impl.m_packet, static_cast<int>(data.size())) < 0) {
         return false;
     }
     std::memcpy(impl.m_packet->data, data.data(), data.size());
     impl.m_packet->stream_index = index;
-    const AVRational us{1, 1'000'000};
-    impl.m_packet->pts = av_rescale_q(pts_us, us, impl.m_format->streams[index]->time_base);
+    impl.m_packet->pts = pts;
     impl.m_packet->dts = impl.m_packet->pts;
     if (key) {
         impl.m_packet->flags |= AV_PKT_FLAG_KEY;

@@ -1,0 +1,27 @@
+--- a/include/rtc/rtcpnackresponder.hpp
++++ b/include/rtc/rtcpnackresponder.hpp
+@@ -70,6 +70,7 @@
+ 
+ 	public:
+ 		Storage(size_t _maxSize);
++		~Storage();
+ 
+ 		/// Returns packet with given sequence number
+ 		message_ptr get(uint16_t sequenceNumber);
+--- a/src/rtcpnackresponder.cpp
++++ b/src/rtcpnackresponder.cpp
+@@ -188,6 +188,14 @@
+ 	storage.reserve(maxSize);
+ }
+ 
++RtcpNackResponder::Storage::~Storage() {
++	// Break the owning chain before destroying the index on the transport thread.
++	while (oldest) {
++		auto next = std::move(oldest->next);
++		oldest = std::move(next);
++	}
++}
++
+ message_ptr RtcpNackResponder::Storage::get(uint16_t sequenceNumber) {
+ 	std::lock_guard lock(mutex);
+ 	auto position = storage.find(sequenceNumber);
