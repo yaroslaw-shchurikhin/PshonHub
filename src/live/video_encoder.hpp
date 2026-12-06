@@ -59,8 +59,13 @@ public:
     int height() const;
     double last_encode_ms() const { return m_last_encode_ms; }
 
+    // Постоянное качество с потолком (rc_max_rate = битрейт) или постоянный битрейт.
+    bool capped_quality() const;
+
 private:
     video_encoder_t() = default;
+    static result_t<std::unique_ptr<video_encoder_t>> open_with(const encoder_config_t& config,
+                                                                const capture::video_frame_t& first, bool capped);
     struct impl_t;
     std::unique_ptr<impl_t> m_impl;
     encoder_config_t m_config;

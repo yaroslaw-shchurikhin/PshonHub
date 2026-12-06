@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -64,6 +65,7 @@ struct sender_group_stats_t {
     int64_t m_target_bps = 0;
     int64_t m_max_bps = 0;
     int64_t m_actual_bps = 0;
+    bool m_capped = false;         // постоянное качество, m_target_bps — потолок
     uint64_t m_dropped_frames = 0; // кадры захвата, не дошедшие до кодировщика (он был занят)
     int m_viewers = 0;
     std::string m_error;
@@ -71,6 +73,7 @@ struct sender_group_stats_t {
 
 struct sender_stats_t {
     double m_capture_fps = 0;
+    double m_unchanged_fps = 0;   // из них кадров без изменений (не кодируются и не отправляются)
     int m_capture_width = 0;
     int m_capture_height = 0;
     std::vector<sender_group_stats_t> m_groups;
@@ -149,7 +152,13 @@ private:
     // Частота захвата (измеряется по приходящим кадрам).
     int64_t m_capture_window_start_us = 0;
     int m_capture_frames = 0;
+    int m_unchanged_frames = 0;
     double m_capture_fps = 0;
+    double m_unchanged_fps = 0;
+    // Предыдущий кадр захвата в памяти процесса — для пропуска одинаковых кадров.
+    std::mutex m_previous_mutex;
+    std::optional<capture::video_frame_t> m_previous;
+    size_t m_diff_row = 0;
     std::atomic<double> m_capture_fps_now{0};
     int m_capture_width = 0;
     int m_capture_height = 0;

@@ -80,6 +80,9 @@ public:
     // Начать новый поток с ближайшего опорного кадра (плеер отстал или потерял поток).
     void resync();
     void report_latency(double latency_ms);
+    // Плеер дошёл до последних записанных данных (position_s — позиция от нулевой метки), а новых
+    // нет дольше 100 мс: автор не присылает кадров (экран не меняется) или сеть задержала поток.
+    bool waiting_for_data(double position_s, int64_t now_us) const;
     receiver_stats_t stats() const;
 
 private:
@@ -102,6 +105,8 @@ private:
     uint64_t m_generation = 0;
     std::unique_ptr<stream_muxer_t> m_muxer;
     std::optional<int64_t> m_origin_capture_us; // время захвата (от эпохи отправителя) нулевой позиции
+    int64_t m_newest_pts_us = -1;  // самая поздняя метка, записанная в поток плеера
+    int64_t m_last_write_us = 0;   // когда это было (steady)
     bool m_need_key = true;
     bool m_audio_only = false;
     bool m_muxer_failed = false;

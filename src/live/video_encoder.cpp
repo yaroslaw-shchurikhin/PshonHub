@@ -66,8 +66,45 @@ bool caps_max_rate(const std::string& encoder) {
     return encoder != "libsvtav1";
 }
 
+// Постоянное качество с потолком вместо постоянного битрейта: на неподвижной или малоподвижной
+// картинке кодировщик не тратит весь канал, а на динамичной упирается в потолок — оценку канала
+// зрителей. Не для всех:
+// - VideoToolbox: режим качества несовместим с управлением скоростью для малой задержки (+12 мс), а в
+//   режиме битрейта он и так не тратит лишнего на простой картинке (замерено);
+// - SVT-AV1: потолок битрейта работает только с TPL, которого нет в режиме малой задержки;
+// - Quick Sync: режим качества с потолком зависит от драйвера и lookahead.
+bool supports_capped_quality(const std::string& name) {
+    return name == "libx264" || name == "libx265" || name.ends_with("_nvenc") || name.ends_with("_amf") ||
+           name.ends_with("_vaapi");
+}
+
+// Целевое качество по режиму: малая задержка, баланс, качество.
+int pick(quality_mode_t mode, int latency, int balanced, int quality) {
+    return mode == quality_mode_t::low_latency ? latency : (mode == quality_mode_t::quality ? quality : balanced);
+}
+
+void apply_rate(AVCodecContext* ctx, const encoder_config_t& config, bool capped, int64_t bitrate) {
+    const auto& name = config.m_encoder.m_name;
+    // Небольшой буфер скорости: кадры не копятся в сети, задержка остаётся малой.
+    ctx->rc_buffer_size = static_cast<int>(std::min<int64_t>(bitrate / 2, INT32_MAX));
+    if (!capped) {
+        ctx->bit_rate = bitrate;
+        ctx->rc_max_rate = caps_max_rate(name) ? bitrate : 0;
+        return;
+    }
+    ctx->rc_max_rate = bitrate;
+    if (name.ends_with("_vaapi")) {
+        ctx->bit_rate = bitrate; // QVBR: качество + предельный битрейт
+        ctx->global_quality = pick(config.m_mode, 27, 25, 23);
+    } else if (name.ends_with("_amf")) {
+        ctx->bit_rate = bitrate;
+    } else {
+        ctx->bit_rate = 0; // x264, x265, NVENC: CRF/CQ решает качество, потолок — rc_max_rate
+    }
+}
+
 // Параметры малой задержки для каждого семейства кодировщиков.
-void encoder_options(const encoder_config_t& config, AVDictionary** options) {
+void encoder_options(const encoder_config_t& config, bool capped, AVDictionary** options) {
     const auto& name = config.m_encoder.m_name;
     const auto mode = config.m_mode;
     const bool ten_bit = config.m_hdr;
@@ -83,7 +120,12 @@ void encoder_options(const encoder_config_t& config, AVDictionary** options) {
     } else if (name.ends_with("_nvenc")) {
         set_option(options, "preset", mode == quality_mode_t::quality ? "p5" : (mode == quality_mode_t::balanced ? "p4" : "p2"));
         set_option(options, "tune", mode == quality_mode_t::low_latency ? "ull" : "ll");
-        set_option(options, "rc", "cbr");
+        if (capped) {
+            set_option(options, "rc", "vbr");
+            set_option(options, "cq", std::to_string(pick(mode, 27, 25, 23)));
+        } else {
+            set_option(options, "rc", "cbr");
+        }
         set_option(options, "zerolatency", "1");
         set_option(options, "delay", "0");
         set_option(options, "forced-idr", "1");
@@ -92,7 +134,12 @@ void encoder_options(const encoder_config_t& config, AVDictionary** options) {
         }
     } else if (name.ends_with("_amf")) {
         set_option(options, "usage", mode == quality_mode_t::quality ? "lowlatency" : "ultralowlatency");
-        set_option(options, "rc", "cbr");
+        if (capped) {
+            set_option(options, "rc", "qvbr");
+            set_option(options, "qvbr_quality_level", std::to_string(pick(mode, 21, 23, 26)));
+        } else {
+            set_option(options, "rc", "cbr");
+        }
         set_option(options, "quality", mode == quality_mode_t::quality ? "quality" : (mode == quality_mode_t::balanced ? "balanced" : "speed"));
     } else if (name.ends_with("_qsv")) {
         set_option(options, "preset", mode == quality_mode_t::quality ? "medium" : (mode == quality_mode_t::balanced ? "faster" : "veryfast"));
@@ -100,16 +147,22 @@ void encoder_options(const encoder_config_t& config, AVDictionary** options) {
         set_option(options, "look_ahead", "0");
         set_option(options, "low_delay_brc", "1");
     } else if (name.ends_with("_vaapi")) {
-        set_option(options, "rc_mode", "CBR");
+        set_option(options, "rc_mode", capped ? "QVBR" : "CBR");
         set_option(options, "async_depth", "1");
     } else if (name == "libx264") {
         set_option(options, "preset", mode == quality_mode_t::quality ? "faster" : (mode == quality_mode_t::balanced ? "veryfast" : "superfast"));
         set_option(options, "tune", "zerolatency");
         set_option(options, "x264-params", "repeat-headers=1:sliced-threads=1:rc-lookahead=0:sync-lookahead=0");
+        if (capped) {
+            set_option(options, "crf", std::to_string(pick(mode, 25, 23, 21)));
+        }
     } else if (name == "libx265") {
         set_option(options, "preset", mode == quality_mode_t::quality ? "superfast" : "ultrafast");
         set_option(options, "tune", "zerolatency");
         set_option(options, "x265-params", "repeat-headers=1:bframes=0:rc-lookahead=0:log-level=error");
+        if (capped) {
+            set_option(options, "crf", std::to_string(pick(mode, 29, 27, 25)));
+        }
     } else if (name == "libsvtav1") {
         set_option(options, "preset", mode == quality_mode_t::quality ? "9" : (mode == quality_mode_t::balanced ? "10" : "12"));
         set_option(options, "svtav1-params",
@@ -157,6 +210,7 @@ struct video_encoder_t::impl_t {
     int64_t m_base_us = -1;
     int64_t m_last_pts = -1;
     bool m_passthrough = false; // кадры GPU идут в кодировщик без преобразования
+    bool m_capped = false;      // постоянное качество с потолком (иначе постоянный битрейт)
 
     ~impl_t() {
         if (m_ctx) {
@@ -186,6 +240,22 @@ int video_encoder_t::height() const {
 
 result_t<std::unique_ptr<video_encoder_t>> video_encoder_t::open(const encoder_config_t& config,
                                                                  const capture::video_frame_t& first) {
+    if (supports_capped_quality(config.m_encoder.m_name)) {
+        auto encoder = open_with(config, first, true);
+        if (encoder) {
+            return encoder;
+        }
+        // Драйвер или сборка не умеют режим качества (старые NVENC и AMF, VA-API без QVBR) —
+        // постоянный битрейт работает везде.
+        log::info(k_log, "encoder {}: capped quality unavailable ({}), using constant bitrate",
+                  config.m_encoder.m_name, encoder.error().m_message);
+    }
+    return open_with(config, first, false);
+}
+
+result_t<std::unique_ptr<video_encoder_t>> video_encoder_t::open_with(const encoder_config_t& config,
+                                                                      const capture::video_frame_t& first,
+                                                                      bool capped) {
     const AVCodec* codec = avcodec_find_encoder_by_name(config.m_encoder.m_name.c_str());
     if (!codec) {
         return make_error(errc_t::unsupported, std::format("кодировщик {} недоступен", config.m_encoder.m_name));
@@ -229,10 +299,8 @@ result_t<std::unique_ptr<video_encoder_t>> video_encoder_t::open(const encoder_c
     ctx->framerate = av_d2q(fps, 100'000);
     ctx->gop_size = static_cast<int>(std::clamp(fps * 10, 30.0, 6000.0));
     ctx->max_b_frames = 0;
-    ctx->bit_rate = config.m_bitrate;
-    ctx->rc_max_rate = caps_max_rate(config.m_encoder.m_name) ? config.m_bitrate : 0;
-    // Небольшой буфер скорости: кадры не копятся в сети, задержка остаётся малой.
-    ctx->rc_buffer_size = static_cast<int>(std::min<int64_t>(config.m_bitrate / 2, INT32_MAX));
+    impl.m_capped = capped;
+    apply_rate(ctx, config, capped, config.m_bitrate);
     ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
     if (!config.m_encoder.m_hardware) {
         ctx->thread_count = software_threads();
@@ -277,14 +345,14 @@ result_t<std::unique_ptr<video_encoder_t>> video_encoder_t::open(const encoder_c
     }
 
     AVDictionary* options = nullptr;
-    encoder_options(config, &options);
+    encoder_options(config, capped, &options);
     const int err = avcodec_open2(ctx, codec, &options);
     av_dict_free(&options);
     if (err < 0) {
         return make_error(errc_t::unsupported, std::format("{}: {}", config.m_encoder.m_name, av_error(err)));
     }
-    log::info(k_log, "encoder {} {}x{} @{:.0f} fps, {} kbit/s{}", config.m_encoder.m_name, width, height, fps,
-              config.m_bitrate / 1000, impl.m_passthrough ? ", zero-copy" : "");
+    log::info(k_log, "encoder {} {}x{} @{:.0f} fps, {} {} kbit/s{}", config.m_encoder.m_name, width, height, fps,
+              capped ? "quality, cap" : "constant", config.m_bitrate / 1000, impl.m_passthrough ? ", zero-copy" : "");
     return encoder;
 }
 
@@ -293,14 +361,16 @@ bool video_encoder_t::accepts(const capture::video_frame_t& frame) const {
            frame.m_storage == m_impl->m_storage && frame.m_format == m_impl->m_source_format;
 }
 
+bool video_encoder_t::capped_quality() const {
+    return m_impl->m_capped;
+}
+
 bool video_encoder_t::set_bitrate(int64_t bitrate) {
     if (!m_config.m_encoder.m_dynamic_bitrate) {
         return false;
     }
     m_config.m_bitrate = bitrate;
-    m_impl->m_ctx->bit_rate = bitrate;
-    m_impl->m_ctx->rc_max_rate = caps_max_rate(m_config.m_encoder.m_name) ? bitrate : 0;
-    m_impl->m_ctx->rc_buffer_size = static_cast<int>(std::min<int64_t>(bitrate / 2, INT32_MAX));
+    apply_rate(m_impl->m_ctx, m_config, m_impl->m_capped, bitrate);
     return true;
 }
 

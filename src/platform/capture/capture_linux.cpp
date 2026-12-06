@@ -58,7 +58,9 @@ namespace ph::capture {
 namespace {
 
 constexpr const char* k_log = "capture";
-constexpr int k_pool_size = 6; // кадр может одновременно ждать в нескольких кодировщиках
+// Кадр может одновременно ждать в нескольких группах кодирования (последний, ожидающий, отложенный)
+// и храниться отправителем для сравнения со следующим; при нехватке буфера захват пропускает кадр.
+constexpr int k_pool_size = 8;
 
 template <typename T>
 bool parse_id(std::string_view text, std::string_view prefix, T& out) {

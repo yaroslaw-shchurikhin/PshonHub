@@ -3,11 +3,14 @@
 #include "live/frame_assembler.hpp"
 #include "live/rate_control.hpp"
 #include "live/sender.hpp"
+#include "live/video_encoder.hpp"
 #include "media/byte_pipe.hpp"
 
 #include <doctest/doctest.h>
 
 #include <array>
+#include <cstdint>
+#include <memory>
 #include <thread>
 
 using namespace ph::live;
@@ -299,6 +302,136 @@ TEST_CASE("live latency: a jump while not at minimum latency is not a stall") {
     c.update(t, 400, 20, 2);
     c.update(t + 100'000, 700, 20, 2);
     CHECK(c.floor_ms() == 0);
+}
+
+TEST_CASE("live latency: waiting for new frames is neither lag nor a stall") {
+    latency_controller_t c;
+    int64_t t = 0;
+    // Плеер догоняет: задержка выше цели, скорость повышена.
+    for (; t < 4'000'000; t += 100'000) {
+        c.update(t, 600, 20, 2);
+    }
+    CHECK(c.update(t, 600, 20, 2).m_speed > 1.0);
+    // Экран автора не меняется 10 с: плеер показал последний кадр и ждёт.
+    for (int64_t end = t + 10'000'000; t < end; t += 100'000) {
+        const auto d = c.hold();
+        CHECK(d.m_speed == 1.0);
+        CHECK_FALSE(d.m_resync);
+    }
+    // Картинка снова меняется: задержка от нового кадра — не остановка и не повод перезапускать.
+    const auto d = c.update(t, 250, 20, 2);
+    CHECK_FALSE(d.m_resync);
+    CHECK(c.floor_ms() == 0);
+}
+
+namespace {
+
+struct test_frame_t {
+    std::shared_ptr<std::vector<uint8_t>> m_pixels;
+    ph::capture::video_frame_t m_frame;
+};
+
+test_frame_t bgra_frame(int w, int h, int64_t capture_us, uint8_t seed) {
+    test_frame_t f;
+    f.m_pixels = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(w) * h * 4);
+    uint32_t x = 2463534242u + seed;
+    for (auto& b : *f.m_pixels) {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        b = static_cast<uint8_t>(x);
+    }
+    auto& fr = f.m_frame;
+    fr.m_capture_us = capture_us;
+    fr.m_width = w;
+    fr.m_height = h;
+    fr.m_format = ph::capture::pixel_format_t::bgra;
+    fr.m_storage = ph::capture::frame_storage_t::cpu;
+    fr.m_full_range = true;
+    fr.m_cpu.m_format = ph::capture::pixel_format_t::bgra;
+    fr.m_cpu.m_planes[0] = f.m_pixels->data();
+    fr.m_cpu.m_strides[0] = w * 4;
+    fr.m_hold = f.m_pixels;
+    return f;
+}
+
+} // namespace
+
+TEST_CASE("live sender: unchanged capture frames are recognised and skipped") {
+    sender_t sender(sender_config_t{}, sender_t::callbacks_t{});
+    // Секунда статичного экрана: новым считается только первый кадр.
+    const auto still = bgra_frame(64, 32, 0, 1);
+    for (int i = 0; i <= 60; ++i) {
+        auto f = still;
+        f.m_frame.m_capture_us = 1'000'000 + i * 16'667;
+        // Копия пикселей: совпадение должно определяться по содержимому, а не по адресу буфера.
+        f.m_pixels = std::make_shared<std::vector<uint8_t>>(*still.m_pixels);
+        f.m_frame.m_cpu.m_planes[0] = f.m_pixels->data();
+        f.m_frame.m_hold = f.m_pixels;
+        sender.push_video(f.m_frame);
+    }
+    auto st = sender.stats();
+    CHECK(st.m_capture_fps == doctest::Approx(61).epsilon(0.02));
+    CHECK(st.m_unchanged_fps == doctest::Approx(60).epsilon(0.02));
+    // Следующая секунда: в каждом кадре меняется один пиксель в последней строке.
+    for (int i = 61; i <= 121; ++i) {
+        auto f = still;
+        f.m_pixels = std::make_shared<std::vector<uint8_t>>(*still.m_pixels);
+        (*f.m_pixels)[f.m_pixels->size() - 4] = static_cast<uint8_t>(i);
+        f.m_frame.m_capture_us = 1'000'000 + i * 16'667;
+        f.m_frame.m_cpu.m_planes[0] = f.m_pixels->data();
+        f.m_frame.m_hold = f.m_pixels;
+        sender.push_video(f.m_frame);
+    }
+    st = sender.stats();
+    CHECK(st.m_unchanged_fps == 0);
+}
+
+TEST_CASE("live encoder: x264 with capped quality spends little on a still picture and keeps the cap") {
+    encoder_config_t config;
+    config.m_encoder.m_name = "libx264";
+    config.m_encoder.m_codec = video_codec_t::h264;
+    config.m_encoder.m_dynamic_bitrate = true;
+    config.m_fps = 30;
+    config.m_bitrate = 2'000'000;
+    const auto first = bgra_frame(320, 180, 0, 7);
+    auto opened = video_encoder_t::open(config, first.m_frame);
+    if (!opened) {
+        MESSAGE("libx264 is not available: " << opened.error().m_message);
+        return;
+    }
+    auto& encoder = **opened;
+    CHECK(encoder.capped_quality());
+    std::vector<encoded_frame_t> out;
+    const auto encode_bytes = [&](int from, int count, bool noise) {
+        size_t total = 0;
+        for (int i = from; i < from + count; ++i) {
+            auto f = noise ? bgra_frame(320, 180, i * 33'333, static_cast<uint8_t>(i)) : first;
+            f.m_frame.m_capture_us = i * 33'333;
+            out.clear();
+            REQUIRE(encoder.encode(f.m_frame, i == 0, out));
+            for (const auto& e : out) {
+                total += e.m_data->size();
+            }
+        }
+        return total;
+    };
+    // Опорный кадр, затем 2 с той же картинки: доли процента от потолка (постоянный битрейт тратил
+    // бы все 500 КБ; CRF ещё немного уточняет шумную текстуру).
+    encode_bytes(0, 1, false);
+    const size_t still = encode_bytes(1, 60, false);
+    CHECK(still < 50'000);
+    // Шум меняется целиком: качество недостижимо, расход упирается в потолок 2 Мбит/с
+    // (после буфера 0,5 с, накопленного на статичной картинке).
+    encode_bytes(61, 15, true);
+    const size_t noise = encode_bytes(76, 60, true);
+    CHECK(noise > 400'000);
+    CHECK(noise < 2'000'000 / 8 * 2 * 110 / 100);
+    // Потолок снижен на ходу (оценка канала зрителя упала): после буфера 0,5 с — не выше 300 кбит/с.
+    REQUIRE(encoder.set_bitrate(300'000));
+    encode_bytes(136, 15, true);
+    const size_t capped = encode_bytes(151, 60, true);
+    CHECK(capped < 300'000 / 8 * 2 * 115 / 100);
 }
 
 TEST_CASE("byte pipe: bounded, never blocks the writer, reader sees close and cancel") {

@@ -14,6 +14,7 @@
 
 #include <imgui_internal.h>
 
+#include <cstdlib>
 #include <string_view>
 
 #include <SDL3/SDL.h>
@@ -1305,7 +1306,9 @@ void application_t::selftest_live_step(int64_t now_ms) {
                 close_popups();
                 // Параметры — из настроек (кодек, кодировщик, звук, частота), источник — испытательный.
                 auto options = ui::live_options_from_settings(*m_app, m_main_state, nullptr);
-                options.m_source_id = "test";
+                // PSHONHUB_LIVE_TEST_SOURCE=test:idle — проверка задержки на неподвижном экране.
+                const char* source = std::getenv("PSHONHUB_LIVE_TEST_SOURCE");
+                options.m_source_id = source != nullptr && std::string_view(source).starts_with("test") ? source : "test";
                 options.m_name = "Испытательная трансляция";
                 live->start(options);
                 next("start requested");
@@ -1457,7 +1460,12 @@ void application_t::selftest_live_step(int64_t now_ms) {
             shot("31-watching.png");
             // Ожидаемая частота — объявленная автором (настройки потока могут быть ниже 60).
             const auto* info = m_app->room().stream(t.m_stream_id);
-            const double expected = info && info->m_fps > 0 ? info->m_fps : 60;
+            double expected = info && info->m_fps > 0 ? info->m_fps : 60;
+            // Источник с паузами: одинаковые кадры не отправляются, гарантирован лишь повтор раз в 100 мс.
+            const char* source = std::getenv("PSHONHUB_LIVE_TEST_SOURCE");
+            if (source != nullptr && std::string_view(source) == "test:idle") {
+                expected = 10;
+            }
             if (fps < expected * 0.8) {
                 fail(std::format("only {:.1f} frames per second received", fps));
             } else if (p50 > 400) {

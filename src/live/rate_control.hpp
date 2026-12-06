@@ -96,6 +96,9 @@ public:
 
     // latency_ms — оценка задержки от захвата до показа, rtt_ms и jitter_ms — сети.
     decision_t update(int64_t now_us, double latency_ms, double rtt_ms, double jitter_ms);
+    // Плеер показал всё, что пришло, а новых данных нет (картинка автора не меняется): это не
+    // отставание, ускорять и перезапускать нечего.
+    decision_t hold();
     void reset();
     // Найденная граница задержки устройства вывода (переносится в следующий поток того же плеера).
     double floor_ms() const { return m_floor_ms; }

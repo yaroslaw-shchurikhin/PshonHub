@@ -353,6 +353,7 @@ struct viewer_t {
     uint64_t m_generation = 0;
     latency_window_t m_latency;
     live::latency_controller_t m_controller;
+    uint64_t m_idle_samples = 0; // плеер ждал данных (статичный экран автора)
     double m_speed = 1.0;
     int64_t m_last_control_us = 0;
     uint64_t m_prev_frames = 0;
@@ -430,7 +431,7 @@ int main(int argc, char** argv) {
     }
 
     std::unique_ptr<capture::backend_t> backend =
-        options.m_source == "test" && !options.m_list ? capture::make_test_backend() : capture::make_backend();
+        options.m_source.starts_with("test") && !options.m_list ? capture::make_test_backend() : capture::make_backend();
     if (!backend) {
         std::puts("захват не поддерживается на этой системе");
         return 1;
@@ -498,7 +499,7 @@ int main(int argc, char** argv) {
     sender.set_clock_offset(0);
 
     capture::options_t capture_options;
-    capture_options.m_source_id = options.m_source == "test" ? "test" : options.m_source;
+    capture_options.m_source_id = options.m_source;
     capture_options.m_width = options.m_width;
     capture_options.m_height = options.m_height;
     capture_options.m_fps = options.m_fps;
@@ -656,7 +657,18 @@ int main(int argc, char** argv) {
                 (void)viewer->m_player->take_events();
                 const auto& status = viewer->m_player->status();
                 const auto origin = receiver.origin_server_us();
-                if (status.m_started && origin && !status.m_paused) {
+                if (status.m_started && origin && !status.m_paused &&
+                    receiver.waiting_for_data(status.position_now(now), now)) {
+                    if (now - viewer->m_last_control_us >= 100'000) {
+                        viewer->m_last_control_us = now;
+                        ++viewer->m_idle_samples; // по 100 мс
+                    }
+                    if (viewer->m_speed != 1.0) {
+                        viewer->m_speed = 1.0;
+                        viewer->m_player->set_speed(1.0);
+                    }
+                    viewer->m_controller.hold();
+                } else if (status.m_started && origin && !status.m_paused) {
                     const double pos = status.position_now(now);
                     const double latency = static_cast<double>(now - (*origin + static_cast<int64_t>(pos * 1e6))) / 1000.0;
                     receiver.report_latency(latency);
@@ -743,9 +755,11 @@ int main(int argc, char** argv) {
     for (auto& [id, viewer] : viewers) {
         const auto [p50, p95] = viewer->m_latency.total();
         uint64_t audio = viewer->m_decoder ? viewer->m_decoder->audio_frames() : 0;
-        std::printf("%s: видеокадров %llu, звуковых кадров %llu, задержка p50 %.0f мс p95 %.0f мс\n", id.c_str(),
-                    static_cast<unsigned long long>(viewer->m_total_frames), static_cast<unsigned long long>(audio), p50,
-                    p95);
+        std::printf("%s: видеокадров %llu, звуковых кадров %llu, задержка p50 %.0f мс p95 %.0f мс, плеер ждал "
+                    "данных %.1f с, перезапусков потока %d\n",
+                    id.c_str(), static_cast<unsigned long long>(viewer->m_total_frames),
+                    static_cast<unsigned long long>(audio), p50, p95, static_cast<double>(viewer->m_idle_samples) / 10.0,
+                    viewer->m_receiver ? viewer->m_receiver->stats().m_resyncs : 0);
         if (!options.m_audio_only && !options.m_mpv && viewer->m_total_frames == 0) {
             ok = false;
         }

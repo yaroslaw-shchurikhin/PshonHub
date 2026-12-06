@@ -122,14 +122,10 @@ std::vector<capture::source_t> usable_sources(const client::live_caps_t& caps) {
         }
     }
     if (test_source_enabled()) {
-        capture::source_t test;
-        test.m_id = "test";
-        test.m_kind = capture::source_kind_t::display;
-        test.m_title = "Испытательная картинка";
-        test.m_width = 1280;
-        test.m_height = 720;
-        test.m_refresh = 60;
-        out.push_back(test);
+        static const auto test_sources = capture::make_test_backend()->list_sources();
+        if (test_sources) {
+            out.insert(out.end(), test_sources->begin(), test_sources->end());
+        }
     }
     return out;
 }
@@ -174,17 +170,19 @@ client::live_start_options_t options_from_settings(app_t& app, const main_ui_sta
 
 void draw_sender_diagnostics(client::live_service_t& live) {
     const auto& st = live.sender_stats();
-    text_dim(std::format("Захват: {:.0f} к/с, {}×{} · исходящий поток {} (измерено) · звук {}", st.m_capture_fps,
-                         st.m_capture_width, st.m_capture_height, format_bps(st.m_outgoing_bps),
-                         format_bps(st.m_audio_bps)));
+    text_dim(std::format("Захват: {:.0f} к/с (без изменений {:.0f}), {}×{} · исходящий поток {} (измерено) · звук {}",
+                         st.m_capture_fps, st.m_unchanged_fps, st.m_capture_width, st.m_capture_height,
+                         format_bps(st.m_outgoing_bps), format_bps(st.m_audio_bps)));
     if (!st.m_active) {
         text_dim("Кодирование приостановлено: нет зрителей с видео");
     }
     for (const auto& g : st.m_groups) {
-        text_dim(std::format("{} · {} {}{} · {}×{} · {:.0f} к/с · кадр {:.1f} мс · цель {} / факт {} · {}",
+        // «Потолок» — качество с ограничением битрейта: цель здесь верхняя граница, а не ожидаемый поток.
+        text_dim(std::format("{} · {} {}{} · {}×{} · {:.0f} к/с · кадр {:.1f} мс · {} {} / факт {} · {}",
                              live::display_name(g.m_codec), g.m_encoder_label, g.m_hardware ? "(аппаратно)" : "(процессор)",
                              g.m_zero_copy ? ", без копирования" : "", g.m_width, g.m_height, g.m_encoded_fps,
-                             g.m_encode_ms, format_bps(g.m_target_bps), format_bps(g.m_actual_bps),
+                             g.m_encode_ms, g.m_capped ? "потолок" : "цель", format_bps(g.m_target_bps),
+                             format_bps(g.m_actual_bps),
                              viewers_text(static_cast<size_t>(g.m_viewers))));
         if (g.m_dropped_frames > 0) {
             text_dim(std::format("  кадров пропущено (кодировщик занят): {}", g.m_dropped_frames));
@@ -725,12 +723,14 @@ void draw_live_dialog(app_t& app, main_ui_state_t& state) {
         const int audio = options.m_audio == capture::audio_mode_t::none ? 0 : options.m_audio_bitrate;
         ImGui::Dummy(ImVec2(0, scaled(tok::space_sm)));
         ImGui::PushTextWrapPos(0);
-        ImGui::TextUnformatted(std::format("Исходящий поток (оценка): ≈{} на зрителя · 3 зрителя ≈{} · 8 зрителей ≈{}",
+        ImGui::TextUnformatted(std::format("Исходящий поток (оценка, не больше): до ≈{} на зрителя · 3 зрителя до ≈{} · "
+                                           "8 зрителей до ≈{}",
                                            format_bps(live::sender_t::estimate_outgoing(video, audio, 1)),
                                            format_bps(live::sender_t::estimate_outgoing(video, audio, 3)),
                                            format_bps(live::sender_t::estimate_outgoing(video, audio, 8)))
                                    .c_str());
-        text_dim("Каждому зрителю — своё соединение. Если канал зрителя у́же, поток для него снижается.");
+        text_dim("Каждому зрителю — своё соединение. Если канал зрителя у́же, поток для него снижается. "
+                 "Неподвижный экран почти не расходует канал.");
         ImGui::TextColored(p.m_warning, "%s", k_p2p_notice);
         ImGui::PopTextWrapPos();
     }

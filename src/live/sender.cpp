@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace ph::live {
 
@@ -15,7 +16,11 @@ constexpr std::string_view k_log = "live";
 constexpr int64_t k_min_bitrate = 200'000;
 constexpr int64_t k_waiting_keyframe_interval_us = 100'000;
 constexpr int64_t k_keyframe_interval_us = 500'000;   // не чаще: опорные кадры дороги
-constexpr int64_t k_repeat_after_us = 200'000;        // статичный экран: повторить последний кадр
+// Статичный экран: новых кадров нет (одинаковые пропущены, ScreenCaptureKit их не шлёт), но зрителю
+// раз в 100 мс уходит повтор последнего — крошечный P-кадр. Без него плеер после долгой паузы ждёт
+// столько же, сколько длилась пауза, и задержка вырастает на её длину. Реже нельзя: декодер с очередью
+// копирования (hwdec *-copy) держит несколько кадров, и задержка растёт на их число × интервал.
+constexpr int64_t k_keepalive_us = 100'000;
 constexpr int64_t k_reopen_interval_us = 3'000'000;   // перезапуск кодировщика ради битрейта
 constexpr int64_t k_restart_after_us = 6'000'000;     // соединение не восстановилось само
 constexpr int64_t k_feedback_timeout_us = 5'000'000;
@@ -51,6 +56,75 @@ struct rate_window_t {
     }
 };
 
+// Плоскости кадра памяти процесса как список строк: (начало, байт в строке, число строк, шаг).
+struct plane_rows_t {
+    const uint8_t* m_data = nullptr;
+    size_t m_row_bytes = 0;
+    size_t m_rows = 0;
+    size_t m_stride = 0;
+};
+
+int planes_of(const capture::video_frame_t& f, plane_rows_t (&out)[2]) {
+    const auto w = static_cast<size_t>(f.m_width);
+    const auto h = static_cast<size_t>(f.m_height);
+    switch (f.m_cpu.m_format) {
+    case capture::pixel_format_t::bgra:
+        out[0] = {f.m_cpu.m_planes[0], w * 4, h, static_cast<size_t>(f.m_cpu.m_strides[0])};
+        return 1;
+    case capture::pixel_format_t::nv12:
+    case capture::pixel_format_t::p010: {
+        const size_t bytes = f.m_cpu.m_format == capture::pixel_format_t::p010 ? 2 : 1;
+        out[0] = {f.m_cpu.m_planes[0], w * bytes, h, static_cast<size_t>(f.m_cpu.m_strides[0])};
+        out[1] = {f.m_cpu.m_planes[1], w * bytes, (h + 1) / 2, static_cast<size_t>(f.m_cpu.m_strides[1])};
+        return 2;
+    }
+    }
+    return 0;
+}
+
+// Совпадают ли пиксели двух кадров памяти процесса. Сравнение начинается со строки, где кадры
+// различались в прошлый раз: изменения обычно повторяются в том же месте (видео, часы, курсор),
+// поэтому изменившийся кадр распознаётся быстро, а полный проход нужен только неизменному.
+bool same_pixels(const capture::video_frame_t& a, const capture::video_frame_t& b, size_t& hint) {
+    if (a.m_storage != capture::frame_storage_t::cpu || b.m_storage != capture::frame_storage_t::cpu ||
+        a.m_width != b.m_width || a.m_height != b.m_height || a.m_cpu.m_format != b.m_cpu.m_format ||
+        a.m_color != b.m_color) {
+        return false;
+    }
+    plane_rows_t pa[2];
+    plane_rows_t pb[2];
+    const int n = planes_of(a, pa);
+    if (n == 0 || planes_of(b, pb) != n) {
+        return false;
+    }
+    size_t total = 0;
+    for (int i = 0; i < n; ++i) {
+        if (!pa[i].m_data || !pb[i].m_data) {
+            return false;
+        }
+        total += pa[i].m_rows;
+    }
+    if (total == 0) {
+        return false;
+    }
+    hint %= total;
+    for (size_t k = 0; k < total; ++k) {
+        size_t row = (hint + k) % total;
+        int plane = 0;
+        while (row >= pa[plane].m_rows) {
+            row -= pa[plane].m_rows;
+            ++plane;
+        }
+        const auto& x = pa[plane];
+        const auto& y = pb[plane];
+        if (std::memcmp(x.m_data + row * x.m_stride, y.m_data + row * y.m_stride, x.m_row_bytes) != 0) {
+            hint = (hint + k) % total;
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 struct sender_t::group_t {
@@ -61,6 +135,7 @@ struct sender_t::group_t {
     std::condition_variable m_cv;
     std::optional<capture::video_frame_t> m_pending;
     std::optional<capture::video_frame_t> m_last;
+    std::optional<capture::video_frame_t> m_deferred; // прорежен по частоте, ждёт своего времени
     bool m_stop = false;
     bool m_force_key = true;
     int64_t m_key_requested_us = 0;
@@ -69,6 +144,7 @@ struct sender_t::group_t {
     std::atomic<int64_t> m_target_bps{0};
     std::atomic<double> m_fps_scale{1.0};
     int64_t m_no_viewers_since_us = 0;
+    std::atomic<bool> m_watched{false}; // есть зрители этого кодека
 
     // Поток кодирования.
     std::unique_ptr<video_encoder_t> m_encoder;
@@ -84,6 +160,7 @@ struct sender_t::group_t {
     int m_width = 0;
     int m_height = 0;
     bool m_zero_copy = false;
+    bool m_capped = false;
     std::string m_error;
 };
 
@@ -167,6 +244,21 @@ int64_t sender_t::max_bitrate(const group_t& group) const {
 }
 
 void sender_t::push_video(const capture::video_frame_t& frame) {
+    // Опрашивающий захват (X11, PrintWindow, испытательный источник) отдаёт кадры с заданной частотой,
+    // даже если экран не менялся. Такой кадр не кодируется и не отправляется: на статичном экране
+    // частота падает почти до нуля. Новому зрителю опорный кадр даст повтор последнего (group_loop).
+    bool unchanged = false;
+    {
+        std::lock_guard lock(m_previous_mutex);
+        if (frame.m_storage == capture::frame_storage_t::cpu) {
+            unchanged = m_previous && same_pixels(frame, *m_previous, m_diff_row);
+            if (!unchanged) {
+                m_previous = frame;
+            }
+        } else {
+            m_previous.reset(); // кадры GPU не держим: их пул у ОС мал
+        }
+    }
     std::vector<group_t*> groups;
     {
         std::lock_guard lock(m_mutex);
@@ -175,11 +267,20 @@ void sender_t::push_video(const capture::video_frame_t& frame) {
             m_capture_window_start_us = now;
         }
         ++m_capture_frames;
+        if (unchanged) {
+            ++m_unchanged_frames;
+        }
         if (now - m_capture_window_start_us >= 1'000'000) {
-            m_capture_fps = m_capture_frames * 1e6 / static_cast<double>(now - m_capture_window_start_us);
-            m_capture_fps_now = m_capture_fps;
+            const double elapsed = static_cast<double>(now - m_capture_window_start_us);
+            m_capture_fps = m_capture_frames * 1e6 / elapsed;
+            m_unchanged_fps = m_unchanged_frames * 1e6 / elapsed;
+            m_capture_fps_now = m_capture_fps - m_unchanged_fps;
             m_capture_frames = 0;
+            m_unchanged_frames = 0;
             m_capture_window_start_us = now;
+        }
+        if (unchanged) {
+            return;
         }
         m_capture_width = frame.m_width;
         m_capture_height = frame.m_height;
@@ -266,30 +367,44 @@ void sender_t::group_loop(group_t& group) {
         bool force_key = false;
         {
             std::unique_lock lock(group.m_mutex);
-            const bool woke = group.m_cv.wait_for(lock, std::chrono::microseconds(k_repeat_after_us), [&] {
+            const double fps = m_config.m_fps * group.m_fps_scale.load();
+            const int64_t interval = fps > 0 ? static_cast<int64_t>(1e6 / fps) : 0;
+            int64_t wait_us = k_keepalive_us;
+            if (group.m_deferred) {
+                wait_us = std::clamp<int64_t>(group.m_next_due_us - interval / 4 - time::steady_us(), 0, wait_us);
+            }
+            const bool woke = group.m_cv.wait_for(lock, std::chrono::microseconds(wait_us), [&] {
                 return group.m_stop || group.m_pending.has_value();
             });
             if (group.m_stop) {
                 break;
             }
+            bool deferred = false;
             if (woke && group.m_pending) {
                 frame = std::move(*group.m_pending);
                 group.m_pending.reset();
-            } else if (group.m_force_key && group.m_last) {
-                // Экран не меняется, новых кадров нет, а опорный кадр нужен — повторяем последний.
+                group.m_deferred.reset(); // новее отложенного
+            } else if (group.m_deferred && time::steady_us() >= group.m_next_due_us - interval / 4) {
+                frame = std::move(*group.m_deferred);
+                group.m_deferred.reset();
+                deferred = true;
+            } else if (group.m_last && (group.m_force_key ||
+                                        (group.m_watched && time::steady_us() - group.m_last_encoded_us >= k_keepalive_us))) {
+                // Экран не меняется, новых кадров нет, а нужен опорный кадр или повтор — берём последний.
                 frame = *group.m_last;
                 frame.m_capture_us = time::steady_us();
             } else {
                 continue;
             }
             force_key = group.m_force_key;
-            const double fps = m_config.m_fps * group.m_fps_scale.load();
-            const int64_t interval = fps > 0 ? static_cast<int64_t>(1e6 / fps) : 0;
             // Прореживание только если захват заметно чаще нужного: иначе неровные метки захвата
             // приводили бы к потере кадров. Расписание накапливается, средняя частота сохраняется.
             const bool throttle = interval > 0 && fps < m_capture_fps_now.load() * 0.95;
-            if (throttle && !force_key && group.m_next_due_us > 0 &&
+            if (throttle && !force_key && !deferred && group.m_next_due_us > 0 &&
                 frame.m_capture_us < group.m_next_due_us - interval / 4) {
+                // Не выбрасываем: следом могут идти только одинаковые кадры (они не доходят сюда),
+                // и последнее изменение экрана иначе не дошло бы до зрителя.
+                group.m_deferred = std::move(frame);
                 continue;
             }
             if (interval > 0) {
@@ -363,6 +478,7 @@ void sender_t::group_loop(group_t& group) {
             group.m_height = group.m_encoder->height();
             group.m_zero_copy = frame.m_storage != capture::frame_storage_t::cpu &&
                                 group.m_desc.m_input == encoder_input_t::videotoolbox;
+            group.m_capped = group.m_encoder->capped_quality();
             force_key = true;
         }
         out.clear();
@@ -418,6 +534,7 @@ void sender_t::group_loop(group_t& group) {
     std::lock_guard lock(group.m_mutex);
     group.m_last.reset();
     group.m_pending.reset();
+    group.m_deferred.reset();
 }
 
 void sender_t::request_keyframe(video_codec_t codec, bool viewer_waiting) {
@@ -704,6 +821,7 @@ void sender_t::update_rates(int64_t now_us) {
                 viewer->m_peer->set_pacing(target);
             }
         }
+        group->m_watched = viewers > 0;
         if (viewers == 0) {
             if (group->m_no_viewers_since_us == 0) {
                 group->m_no_viewers_since_us = now_us;
@@ -813,6 +931,7 @@ sender_stats_t sender_t::stats() const {
     sender_stats_t stats;
     std::lock_guard lock(m_mutex);
     stats.m_capture_fps = m_capture_fps;
+    stats.m_unchanged_fps = m_unchanged_fps;
     stats.m_capture_width = m_capture_width;
     stats.m_capture_height = m_capture_height;
     stats.m_outgoing_bps = m_outgoing_bps;
@@ -837,6 +956,7 @@ sender_stats_t sender_t::stats() const {
             g.m_width = group->m_width;
             g.m_height = group->m_height;
             g.m_zero_copy = group->m_zero_copy;
+            g.m_capped = group->m_capped;
             g.m_dropped_frames = group->m_dropped;
             g.m_error = group->m_error;
         }

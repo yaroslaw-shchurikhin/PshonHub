@@ -62,6 +62,12 @@ struct live_service_t::feed_t final : media::live_feed_t {
             return m_speed;
         }
         const int64_t server_now = now_us + m_offset->load();
+        if (m_receiver->waiting_for_data(position, now_us)) {
+            // Экран автора не меняется: последний кадр показан, новых нет. Задержка не растёт.
+            m_controller.hold();
+            m_speed = 1.0;
+            return m_speed;
+        }
         m_latency_ms = static_cast<double>(server_now - (*origin + static_cast<int64_t>(position * 1e6))) / 1000.0;
         m_receiver->report_latency(m_latency_ms);
         if (now_us - m_last_control_us < 100'000) {
@@ -344,7 +350,7 @@ void live_service_t::start(const live_start_options_t& options) {
     if (m_state != live_state_t::idle || !m_room.in_room() || !m_room.can_stream()) {
         return;
     }
-    const bool test = options.m_source_id == k_test_source;
+    const bool test = options.m_source_id.starts_with(k_test_source);
     if (!test && !m_backend) {
         m_notify("Захват экрана недоступен", true);
         return;

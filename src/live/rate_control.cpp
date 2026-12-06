@@ -189,6 +189,14 @@ latency_controller_t::decision_t latency_controller_t::update(int64_t now_us, do
     return decision;
 }
 
+latency_controller_t::decision_t latency_controller_t::hold() {
+    m_speed = 1.0;
+    m_behind_since_us = 0;
+    // Следующее измерение — как первое после паузы: иначе возврат к живой картинке сочли бы остановкой.
+    m_last_us = 0;
+    return {};
+}
+
 void latency_controller_t::reset() {
     // Граница устройства вывода сохраняется: она не зависит от потока.
     m_speed = 1.0;

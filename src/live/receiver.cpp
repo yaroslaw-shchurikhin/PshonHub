@@ -136,6 +136,8 @@ void receiver_t::restart_pipe_locked() {
     }
     m_muxer.reset();
     m_origin_capture_us.reset();
+    m_newest_pts_us = -1;
+    m_last_write_us = 0;
     m_need_key = true;
     m_last_keyframe_request_us = 0;
 }
@@ -204,6 +206,9 @@ void receiver_t::on_video(std::vector<std::byte> data, uint32_t rtp, int64_t arr
                 ++m_resyncs;
                 restart_pipe_locked();
                 changed = true;
+            } else {
+                m_newest_pts_us = std::max(m_newest_pts_us, capture_us - *m_origin_capture_us);
+                m_last_write_us = time::steady_us();
             }
         }
         const int64_t now = time::steady_us();
@@ -255,6 +260,9 @@ void receiver_t::on_audio(std::vector<std::byte> data, uint32_t rtp, int64_t arr
             ++m_resyncs;
             restart_pipe_locked();
             changed = true;
+        } else if (pts >= 0) {
+            m_newest_pts_us = std::max(m_newest_pts_us, pts);
+            m_last_write_us = time::steady_us();
         }
     }
     if (changed && m_callbacks.m_on_changed) {
@@ -358,6 +366,12 @@ std::shared_ptr<media::byte_pipe_t> receiver_t::pipe() const {
 uint64_t receiver_t::pipe_generation() const {
     std::lock_guard lock(m_mutex);
     return m_generation;
+}
+
+bool receiver_t::waiting_for_data(double position_s, int64_t now_us) const {
+    std::lock_guard lock(m_mutex);
+    return m_newest_pts_us >= 0 && position_s * 1e6 >= static_cast<double>(m_newest_pts_us) - 1000.0 &&
+           now_us - m_last_write_us >= 100'000;
 }
 
 std::optional<int64_t> receiver_t::origin_server_us() const {
