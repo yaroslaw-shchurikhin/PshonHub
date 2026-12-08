@@ -34,6 +34,7 @@
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <utility>
 
 using namespace ph;
 
@@ -258,6 +259,7 @@ private:
         int64_t m_step_at_ms = 0;
         uint64_t m_generation = 0;
         int64_t m_revision = 0; // ревизия воспроизведения комнаты до переключения раздела
+        int64_t m_saved_video_off_delay_ms = 0; // укороченная задержка выключения видео на время полного экрана
         double m_position = 0;
         std::string m_hwdec; // декодер до сворачивания: после возврата видео должен быть тем же
         bool m_failed = false;
@@ -633,6 +635,7 @@ void application_t::process_event(const SDL_Event& e) {
             m_app->notify("Сначала войдите в комнату", ui::toast_level_t::warning);
         } else if (m_app->add_external_link(text)) {
             m_main_state.m_tab = ui::sidebar_tab_t::queue;
+            m_main_state.m_watch.m_queue_open = true; // в широком режиме очередь под плеером
         } else {
             m_app->notify("Ссылка не распознана ни одним источником", ui::toast_level_t::warning);
         }
@@ -941,6 +944,29 @@ void application_t::selftest_step(int64_t now_ms) {
         std::error_code ec;
         std::filesystem::create_directories(t.m_dir, ec);
         (pip ? m_screenshot_pip : m_screenshot_main) = path_to_utf8(t.m_dir / name);
+    };
+    // Окно ImGui главного окна, отрисованное в последнем кадре, по части имени (дочерние окна
+    // называются путём от родителя).
+    const auto active_window = [&](std::string_view part) -> const ImGuiWindow* {
+        ImGui::SetCurrentContext(m_main.m_imgui);
+        for (const ImGuiWindow* w : ImGui::GetCurrentContext()->Windows) {
+            if (w->Active && std::string_view(w->Name).find(part) != std::string_view::npos) {
+                return w;
+            }
+        }
+        return nullptr;
+    };
+    // Смена раскладки не трогает воспроизведение: ни команды комнате, ни перезагрузки потока.
+    const auto wide_unchanged = [&]() {
+        if (m_app->room().room().m_playback.m_revision != t.m_revision) {
+            fail("layout change sent a room playback command");
+            return false;
+        }
+        if (st.m_load_generation != t.m_generation || m_app->playback().override_item()) {
+            fail("layout change reloaded or replaced the stream");
+            return false;
+        }
+        return true;
     };
     switch (t.m_step) {
     case 0:
@@ -1253,22 +1279,198 @@ void application_t::selftest_step(int64_t now_ms) {
         }
         break;
     case 28:
-        // Свёрнутое окно: видео выключается, звук (позиция) идёт, поток не перезагружается.
+        // Широкий режим общего плеера: только раскладка окна. Ревизия воспроизведения комнаты,
+        // поток и позиция не меняются; дальше — очередь под плеером, PiP, полный экран, «Эфиры».
         m_main_state.m_section = ui::room_section_t::watch;
+        t.m_revision = m_app->room().room().m_playback.m_revision;
+        t.m_generation = st.m_load_generation;
+        t.m_position = st.position_now(time::steady_us());
+        m_main_state.m_watch = {.m_wide = true, .m_queue_open = false};
+        next("wide mode on");
+        break;
+    case 29:
+        if (elapsed > 1500) {
+            const double pos = st.position_now(time::steady_us());
+            if (!wide_unchanged()) {
+                break;
+            }
+            if (!active_window("##watch_wide") || active_window("##sidebar")) {
+                fail("wide layout is not drawn");
+                break;
+            }
+            if (pos < t.m_position + 1.0) {
+                fail(std::format("position did not advance in wide mode ({:.2f} -> {:.2f})", t.m_position, pos));
+                break;
+            }
+            shot(false, "13-wide-mode.png");
+            next(std::format("wide mode captured, same stream, position {:.2f} -> {:.2f}", t.m_position, pos));
+        }
+        break;
+    case 30:
+        if (elapsed > 300) {
+            m_main_state.m_watch.m_queue_open = true;
+            next();
+        }
+        break;
+    case 31:
+        if (elapsed > 900) {
+            const ImGuiWindow* list = active_window("##queue_list");
+            if (!list || std::string_view(list->Name).find("##wide_queue") == std::string_view::npos) {
+                fail("queue list is not shown below the player");
+                break;
+            }
+            if (!wide_unchanged()) {
+                break;
+            }
+            shot(false, "14-wide-queue.png");
+            next("queue panel open below the player");
+        }
+        break;
+    case 32:
+        if (m_screenshot_main.empty() && !m_pip_open) {
+            open_pip();
+            t.m_step_at_ms = now_ms;
+        }
+        if (m_pip_open && elapsed > 2000) {
+            if (!wide_unchanged()) {
+                break;
+            }
+            close_pip();
+            next("PiP from wide mode without reload");
+        }
+        break;
+    case 33:
+        if (elapsed > 1200) {
+            if (!wide_unchanged()) {
+                break;
+            }
+            if (!m_main_state.m_watch.m_wide) {
+                fail("wide mode was lost after PiP");
+                break;
+            }
+            // Анимация смены пространства macOS дольше укороченной задержки самотеста (500 мс), и окно
+            // ещё какое-то время после неё помечено перекрытым: видео выключалось бы и догоняло звук
+            // перемоткой. До шага сворачивания — обычная задержка, как у пользователя.
+            t.m_saved_video_off_delay_ms = std::exchange(m_video_off_delay_ms, int64_t{10'000});
+            SDL_SetWindowFullscreen(m_main.m_window, true);
+            next("back from PiP in wide mode, entering fullscreen");
+        }
+        break;
+    case 34:
+        // Снимок — когда кадр уже отрисован в текстуру размера полноэкранной области (до этого
+        // показывается растянутый кадр прежнего размера).
+        if (m_main_state.m_fullscreen && elapsed > 1500 && st.m_video_enabled && st.m_started && !st.m_seeking &&
+            m_video.width() == static_cast<int>(m_video_request.x) && m_video.height() == static_cast<int>(m_video_request.y)) {
+            if (!wide_unchanged()) {
+                break;
+            }
+            shot(false, "15-wide-fullscreen.png");
+            next("fullscreen from wide mode without reload");
+        } else if (elapsed > 15'000) {
+            // Без оконного менеджера окно может не перейти в полноэкранный режим — проверять нечего.
+            log::info("selftest", "window did not enter fullscreen, fullscreen check skipped");
+            SDL_SetWindowFullscreen(m_main.m_window, false);
+            next();
+        }
+        break;
+    case 35:
+        if (m_main_state.m_fullscreen && m_screenshot_main.empty()) {
+            SDL_SetWindowFullscreen(m_main.m_window, false);
+            t.m_step_at_ms = now_ms;
+        } else if (!m_main_state.m_fullscreen && elapsed > 1500) {
+            if (!wide_unchanged()) {
+                break;
+            }
+            if (!m_main_state.m_watch.m_wide || !active_window("##watch_wide")) {
+                fail("wide mode was lost after fullscreen");
+                break;
+            }
+            if (!st.m_video_enabled) {
+                fail("video was switched off by the fullscreen transition");
+                break;
+            }
+            shot(false, "16-wide-after-fullscreen.png");
+            next("left fullscreen, still in wide mode");
+        } else if (elapsed > 10'000) {
+            fail("window did not leave fullscreen");
+        }
+        break;
+    case 36:
+        if (m_screenshot_main.empty() && m_main_state.m_section != ui::room_section_t::streams) {
+            m_main_state.m_section = ui::room_section_t::streams;
+            t.m_step_at_ms = now_ms;
+        } else if (m_main_state.m_section == ui::room_section_t::streams && elapsed > 1000) {
+            // «Эфиры» не зависят от широкого режима: своя раскладка со списком эфиров.
+            if (!active_window("##streams_panel") || active_window("##watch_wide")) {
+                fail("streams section is affected by wide mode");
+                break;
+            }
+            if (!wide_unchanged()) {
+                break;
+            }
+            shot(false, "17-wide-streams.png");
+            next("streams section keeps its layout in wide mode");
+        }
+        break;
+    case 37:
+        // Раздел возвращается после снимка: снимок делается при отрисовке следующего кадра.
+        if (m_screenshot_main.empty() && m_main_state.m_section == ui::room_section_t::streams) {
+            m_main_state.m_section = ui::room_section_t::watch;
+            t.m_step_at_ms = now_ms;
+        } else if (m_main_state.m_section == ui::room_section_t::watch && elapsed > 800) {
+            if (!m_main_state.m_watch.m_wide || !active_window("##watch_wide")) {
+                fail("wide mode was lost after visiting the streams section");
+                break;
+            }
+            m_main_state.m_watch.m_wide = false;
+            next("wide mode off");
+        }
+        break;
+    case 38:
+        // Снимок — после кадра, отрисованного в текстуру нового размера области видео.
+        if (elapsed > 1200 && st.m_video_enabled && st.m_started && !st.m_seeking &&
+            m_video.width() == static_cast<int>(m_video_request.x) && m_video.height() == static_cast<int>(m_video_request.y)) {
+            const double pos = st.position_now(time::steady_us());
+            if (!wide_unchanged()) {
+                break;
+            }
+            if (!active_window("##sidebar") || active_window("##watch_wide")) {
+                fail("normal layout did not come back");
+                break;
+            }
+            if (pos < t.m_position + 5.0) {
+                fail(std::format("position did not advance through mode changes ({:.2f} -> {:.2f})", t.m_position, pos));
+                break;
+            }
+            shot(false, "18-normal-after-wide.png");
+            next(std::format("normal layout back, same stream, position {:.2f} -> {:.2f}", t.m_position, pos));
+        } else if (elapsed > 10'000) {
+            fail(std::format("no fresh frame after leaving wide mode (enabled={}, started={}, seeking={})",
+                             st.m_video_enabled, st.m_started, st.m_seeking));
+        }
+        break;
+    case 39:
+        // Свёрнутое окно: видео выключается, звук (позиция) идёт, поток не перезагружается.
+        if (t.m_saved_video_off_delay_ms > 0) {
+            m_video_off_delay_ms = t.m_saved_video_off_delay_ms;
+        }
         SDL_MinimizeWindow(m_main.m_window);
         t.m_generation = st.m_load_generation;
         t.m_hwdec = st.m_hwdec;
         t.m_position = st.position_now(time::steady_us());
         next("main window minimized");
         break;
-    case 29:
+    case 40:
         if (!st.m_video_enabled) {
             const double pos = st.position_now(time::steady_us());
             if (elapsed < 2500) {
                 break; // пусть позиция пройдёт заметно без видео
             }
             if (pos < t.m_position + 1.5) {
-                fail(std::format("position did not advance without video ({:.2f} -> {:.2f})", t.m_position, pos));
+                fail(std::format("position did not advance without video ({:.2f} -> {:.2f}; paused={} buffering={} "
+                                 "seeking={} started={} eof={}; room playing={})",
+                                 t.m_position, pos, st.m_paused, st.m_buffering, st.m_seeking, st.m_started, st.m_eof,
+                                 m_app->playback().room_playing()));
                 break;
             }
             SDL_RestoreWindow(m_main.m_window);
@@ -1284,7 +1486,7 @@ void application_t::selftest_step(int64_t now_ms) {
             }
         }
         break;
-    case 30:
+    case 41:
         if (st.m_video_enabled && m_main.visible() && st.m_width > 0 && st.m_started && !st.m_seeking &&
             elapsed > 1500) {
             const double pos = st.position_now(time::steady_us());
@@ -1301,7 +1503,7 @@ void application_t::selftest_step(int64_t now_ms) {
                              m_main.visible(), st.m_width, st.m_height));
         }
         break;
-    case 31:
+    case 42:
         // mpv сообщает декодер вернувшегося видео не сразу. Важно, что аппаратное декодирование не
         // сменилось программным: без GPU-интеропа (виртуальные машины CI) mpv может вернуться с
         // вариантом «-copy» того же декодера.

@@ -103,6 +103,7 @@ inline constexpr float sidebar_compact_min = 200.0f;
 inline constexpr float sidebar_compact_ratio = 0.36f;
 inline constexpr float tab_h = 44.0f;         // вкладка: иконка 20 и подпись 12
 inline constexpr float video_min_h = 120.0f;
+inline constexpr float wide_queue_min_h = 216.0f; // раскрытая очередь под плеером в широком режиме
 inline constexpr float statusbar_h = 28.0f;   // строка диагностики
 inline constexpr float placeholder_wrap = 520.0f;
 inline constexpr float media_row_h = 60.0f;

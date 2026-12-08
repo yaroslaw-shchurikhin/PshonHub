@@ -947,9 +947,9 @@ void draw_stream_popup(app_t& app) {
     }
 }
 
-// Перемотка и ряд управления: слева транспорт, звук и время; справа параметры видео, PiP и
-// полный экран. Возвращает высоту блока.
-void draw_controls(app_t& app, main_ui_state_t& state, window_requests_t& requests, bool overlay) {
+// Перемотка и ряд управления: слева транспорт, звук и время; справа параметры видео, широкий режим
+// (wide_toggle — только общий плеер раздела «Смотреть вместе»), PiP и полный экран.
+void draw_controls(app_t& app, main_ui_state_t& state, window_requests_t& requests, bool overlay, bool wide_toggle = false) {
     auto& pb = app.playback();
     auto& room = app.room();
     const auto& st = app.player().status();
@@ -979,7 +979,8 @@ void draw_controls(app_t& app, main_ui_state_t& state, window_requests_t& reques
     const float btn = scaled(tok::control_h);
     const float btn_y = row_y + std::floor((row_h - btn) * 0.5f);
     const float content_w = ImGui::GetContentRegionAvail().x;
-    const float right_w = btn * 3 + scaled(tok::space_xs) * 2;
+    const float right_n = wide_toggle ? 4.0f : 3.0f;
+    const float right_w = btn * right_n + scaled(tok::space_xs) * (right_n - 1);
     // Вторичные промежутки сжимаются, если ряд не помещается.
     float time_w = 0.0f;
     {
@@ -990,10 +991,12 @@ void draw_controls(app_t& app, main_ui_state_t& state, window_requests_t& reques
                             scaled(tok::space_md) + right_w;
     const bool tight = wide_need > content_w;
     // Совсем узко (крупный масштаб в маленьком окне): сначала убираются ±10 с (остаются ← и →),
-    // затем время. PiP и полноэкранный режим остаются всегда.
+    // затем время, затем «Следующее» (остаётся клавиша N и меню очереди). Широкий режим, PiP и
+    // полноэкранный режим остаются всегда.
     const float tight_need = row_h + scaled(tok::space_xs) * 2 + btn * 4 + time_w + scaled(tok::space_md) + right_w;
     const bool hide_seek = tight_need > content_w;
     const bool hide_time = hide_seek && tight_need - btn * 2 > content_w;
+    const bool hide_next = hide_time && tight_need - btn * 2 - time_w > content_w;
     const float step = tight ? 0.0f : scaled(tok::space_xs);
 
     const auto opts = [&](const char* tip, bool disabled, const char* reason = nullptr) {
@@ -1028,10 +1031,12 @@ void draw_controls(app_t& app, main_ui_state_t& state, window_requests_t& reques
         }
         next_button(step);
     }
-    if (icon_button("##next", icon_t::next, opts("Следующее (N)", !control || !has_item, !control ? no_control : "Нет видео"))) {
-        pb.next();
+    if (!hide_next) {
+        if (icon_button("##next", icon_t::next, opts("Следующее (N)", !control || !has_item, !control ? no_control : "Нет видео"))) {
+            pb.next();
+        }
+        next_button(step);
     }
-    next_button(step);
     // Громкость: ползунок выдвигается при наведении и сдвигает время вправо, не задевая правый блок.
     auto& settings = app.settings();
     const auto vol = volume_control("##volume", settings.m_volume,
@@ -1092,6 +1097,16 @@ void draw_controls(app_t& app, main_ui_state_t& state, window_requests_t& reques
     if (ImGui::BeginPopup("##stream_popup")) {
         draw_stream_popup(app);
         ImGui::EndPopup();
+    }
+    if (wide_toggle) {
+        // Только раскладка этого окна: плеер, поток и воспроизведение комнаты не меняются.
+        ImGui::SameLine(0, scaled(tok::space_xs));
+        ImGui::SetCursorPosY(btn_y);
+        icon_button_options_t wide = opts(state.m_watch.m_wide ? "Выйти из широкого режима (T)" : "Широкий режим (T)", false);
+        wide.m_active = state.m_watch.m_wide;
+        if (icon_button("##wide", icon_t::wide, wide)) {
+            state.m_watch.m_wide = !state.m_watch.m_wide;
+        }
     }
     ImGui::SameLine(0, scaled(tok::space_xs));
     ImGui::SetCursorPosY(btn_y);
@@ -2354,6 +2369,11 @@ void handle_shortcuts(app_t& app, main_ui_state_t& state, window_requests_t& req
     if (ImGui::IsKeyPressed(ImGuiKey_M, false)) {
         app.toggle_mute();
     }
+    // Широкий режим — только у общего плеера в окне (не в «Эфирах» и не во весь экран).
+    if (ImGui::IsKeyPressed(ImGuiKey_T, false) && app.room().in_room() && state.m_section == room_section_t::watch &&
+        !state.m_fullscreen) {
+        state.m_watch.m_wide = !state.m_watch.m_wide;
+    }
     if (ImGui::IsKeyPressed(ImGuiKey_N, false)) {
         pb.next();
     }
@@ -2366,6 +2386,7 @@ void handle_shortcuts(app_t& app, main_ui_state_t& state, window_requests_t& req
         if (clip && app.add_external_link(clip)) {
             state.m_section = room_section_t::watch;
             state.m_tab = sidebar_tab_t::queue;
+            state.m_watch.m_queue_open = true;
         }
     }
 }
@@ -2395,33 +2416,26 @@ void begin_controls_block(float width, float height) {
     ImGui::PopStyleVar();
 }
 
-// «Смотреть вместе»: общий плеер, его управление и боковая панель (очередь, поиск, история, участники).
-void draw_watch_section(app_t& app, main_ui_state_t& state, const video_frame_t& frame, window_requests_t& requests,
-                        ImVec2 body) {
-    const float gap = scaled(tok::space_lg);
-    const float sidebar_w = sidebar_width(body.x);
-    const float left_w = body.x - sidebar_w - gap;
-
-    // Под видео: перемотка и кнопки, затем название видео и автор. Пока у себя открыт эфир
-    // (одиночный просмотр), плеер показывает его, и подпись — его название.
-    const auto& over = app.playback().override_item();
-    const media_item_t* item = over ? &*over : app.room().current_item();
+// Высота подписи под управлением общего плеера: отступ, название видео и автор.
+float watch_meta_height() {
     push_role(text_role_t::section);
     const float title_h = ImGui::GetTextLineHeight();
     ImGui::PopFont();
     push_role(text_role_t::meta);
     const float meta_h = ImGui::GetTextLineHeight();
     ImGui::PopFont();
-    const float meta_block = scaled(tok::space_md) + title_h + scaled(tok::space_xs) + meta_h;
-    const float controls_block = scaled(tok::space_sm) + controls_height() + meta_block + controls_pad() * 2;
-    const float video_h = std::max(scaled(tok::video_min_h), body.y - controls_block);
+    return scaled(tok::space_md) + title_h + scaled(tok::space_xs) + meta_h;
+}
 
-    ImGui::BeginGroup();
-    draw_video_area(app, state, frame, requests, ImVec2(left_w, video_h));
-    ImGui::SetCursorPosY(ImGui::GetCursorPosY() - ImGui::GetStyle().ItemSpacing.y + scaled(tok::space_sm));
-    begin_controls_block(left_w, body.y - video_h - scaled(tok::space_sm));
-    draw_controls(app, state, requests, false);
-    if (item) {
+// Блок под видео раздела «Смотреть вместе»: перемотка и кнопки, затем название видео и автор.
+// Пока у себя открыт эфир (одиночный просмотр), плеер показывает его, и подпись — его название.
+void draw_watch_controls(app_t& app, main_ui_state_t& state, window_requests_t& requests, float width, float height,
+                         bool show_meta) {
+    const auto& over = app.playback().override_item();
+    const media_item_t* item = over ? &*over : app.room().current_item();
+    begin_controls_block(width, height);
+    draw_controls(app, state, requests, false, true);
+    if (item && show_meta) {
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() - ImGui::GetStyle().ItemSpacing.y + scaled(tok::space_md));
         const float w = ImGui::GetContentRegionAvail().x;
         push_role(text_role_t::section);
@@ -2437,6 +2451,111 @@ void draw_watch_section(app_t& app, main_ui_state_t& state, const video_frame_t&
         }
     }
     ImGui::EndChild();
+}
+
+// Очередь под плеером в широком режиме: заголовок «Очередь · N» сворачивает и раскрывает панель,
+// раскрытая панель — та же вкладка очереди, что и в боковой панели (те же действия и права).
+void draw_wide_queue(app_t& app, main_ui_state_t& state, ImVec2 size) {
+    const palette_t& p = palette();
+    auto& layout = state.m_watch;
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::BeginChild("##wide_queue", size, ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::PopStyleVar();
+    const ImVec2 min = ImGui::GetCursorScreenPos();
+    const float header_h = scaled(tok::control_h);
+    const float pad = scaled(tok::space_md);
+    const ImVec2 max(min.x + size.x, min.y + header_h);
+    if (ImGui::InvisibleButton("##queue_toggle", ImVec2(size.x, header_h))) {
+        layout.m_queue_open = !layout.m_queue_open;
+    }
+    const bool hovered = ImGui::IsItemHovered();
+    ImGui::SetItemTooltip(layout.m_queue_open ? "Свернуть очередь" : "Показать очередь");
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    if (hovered) {
+        dl->AddRectFilled(min, max, color(p.m_elevated), scaled(tok::radius_lg),
+                          layout.m_queue_open ? ImDrawFlags_RoundTop : ImDrawFlags_RoundAll);
+    }
+    const float icon = scaled(tok::icon_sm);
+    draw_icon(dl, layout.m_queue_open ? icon_t::chevron_down : icon_t::chevron_right,
+              ImVec2(min.x + pad, std::floor(min.y + (header_h - icon) * 0.5f)), icon, color(p.m_text));
+    push_role(text_role_t::body_strong);
+    const std::string label = std::format("Очередь · {}", app.room().room().m_queue.m_items.size());
+    dl->AddText(ImVec2(min.x + pad + icon + scaled(tok::space_sm), std::floor(min.y + (header_h - ImGui::GetTextLineHeight()) * 0.5f)),
+                color(p.m_text), label.c_str());
+    ImGui::PopFont();
+    focus_ring(min, max, scaled(tok::radius_lg));
+    if (layout.m_queue_open) {
+        dl->AddRectFilled(ImVec2(min.x, max.y), ImVec2(max.x, max.y + scaled(tok::line)), color(p.m_border));
+        ImGui::SetCursorScreenPos(ImVec2(min.x, max.y + scaled(tok::line)));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad, pad));
+        ImGui::BeginChild("##wide_queue_body", ImVec2(0, 0), ImGuiChildFlags_AlwaysUseWindowPadding,
+                          ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        ImGui::PopStyleVar();
+        draw_queue_tab(app, state);
+        ImGui::EndChild();
+    }
+    ImGui::EndChild();
+}
+
+// Широкий режим «Смотреть вместе»: плеер на всю ширину, под ним управление и сворачиваемая очередь.
+// Плеер, поток и воспроизведение комнаты те же, что и в обычной раскладке: меняется только размер
+// области видео (кадр вписывается в неё с сохранением пропорций).
+void draw_watch_wide(app_t& app, main_ui_state_t& state, const video_frame_t& frame, window_requests_t& requests,
+                     ImVec2 body) {
+    auto& layout = state.m_watch;
+    // Если в маленьком окне раскрытая очередь не помещается, область прокручивается: заголовок
+    // комнаты и ряд управления с переключателем режима остаются выше неё.
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::BeginChild("##watch_wide", body, ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
+    ImGui::PopStyleVar();
+    const float width = ImGui::GetContentRegionAvail().x;
+    const float gap = scaled(tok::space_sm);
+    const float header_h = scaled(tok::control_h);
+    const float video_min = scaled(tok::video_min_h);
+    const float controls_core = gap + controls_height() + controls_pad() * 2;
+    const float meta_h = watch_meta_height();
+    // В маленьком окне подпись под управлением уступает место заголовку очереди.
+    const bool show_meta = video_min + controls_core + meta_h + gap + header_h <= body.y;
+    const float controls_block = controls_core + (show_meta ? meta_h : 0.0f);
+    const float queue_min = layout.m_queue_open ? scaled(tok::wide_queue_min_h) : header_h;
+    // Высота области видео — по пропорциям кадра (пока кадра нет — 16:9), но не выше свободного места.
+    const float aspect = frame.m_video_width > 0 && frame.m_video_height > 0
+                             ? static_cast<float>(frame.m_video_height) / static_cast<float>(frame.m_video_width)
+                             : 9.0f / 16.0f;
+    const float video_room = body.y - controls_block - gap - queue_min;
+    const float video_h = std::floor(std::max(video_min, std::min(width * aspect, video_room)));
+    const float queue_h = layout.m_queue_open ? std::max(queue_min, body.y - video_h - controls_block - gap) : header_h;
+
+    draw_video_area(app, state, frame, requests, ImVec2(width, video_h));
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() - ImGui::GetStyle().ItemSpacing.y + gap);
+    draw_watch_controls(app, state, requests, width, controls_block - gap, show_meta);
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() - ImGui::GetStyle().ItemSpacing.y + gap);
+    const bool was_open = layout.m_queue_open;
+    draw_wide_queue(app, state, ImVec2(width, queue_h));
+    if (layout.m_queue_open && !was_open) {
+        ImGui::SetScrollHereY(1.0f); // раскрытая очередь — в поле зрения, даже если область прокручивается
+    }
+    ImGui::EndChild();
+}
+
+// «Смотреть вместе»: общий плеер, его управление и боковая панель (очередь, поиск, история, участники).
+// В широком режиме (state.m_watch) — плеер на всю ширину и очередь под ним, без боковой панели.
+void draw_watch_section(app_t& app, main_ui_state_t& state, const video_frame_t& frame, window_requests_t& requests,
+                        ImVec2 body) {
+    if (state.m_watch.m_wide) {
+        draw_watch_wide(app, state, frame, requests, body);
+        return;
+    }
+    const float gap = scaled(tok::space_lg);
+    const float sidebar_w = sidebar_width(body.x);
+    const float left_w = body.x - sidebar_w - gap;
+    const float controls_block = scaled(tok::space_sm) + controls_height() + watch_meta_height() + controls_pad() * 2;
+    const float video_h = std::max(scaled(tok::video_min_h), body.y - controls_block);
+
+    ImGui::BeginGroup();
+    draw_video_area(app, state, frame, requests, ImVec2(left_w, video_h));
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() - ImGui::GetStyle().ItemSpacing.y + scaled(tok::space_sm));
+    draw_watch_controls(app, state, requests, left_w, body.y - video_h - scaled(tok::space_sm), true);
     ImGui::EndGroup();
     ImGui::SameLine(0, gap);
     draw_sidebar(app, state, ImVec2(sidebar_w, body.y));

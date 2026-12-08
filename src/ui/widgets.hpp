@@ -16,7 +16,7 @@ namespace ph::ui {
 enum class icon_t {
     play, pause, next, back10, forward10, volume, mute, pip, fullscreen, exit_fullscreen, settings, queue, search,
     users, link, plus, close, trash, copy, refresh, live, lock, crown, chevron_down, expand_main, drag, play_next,
-    info, warning, repeat, repeat_one, shuffle, history, sliders, ellipsis, log_out, alert, chevron_right,
+    info, warning, repeat, repeat_one, shuffle, history, sliders, ellipsis, log_out, alert, chevron_right, wide,
     count_
 };
 

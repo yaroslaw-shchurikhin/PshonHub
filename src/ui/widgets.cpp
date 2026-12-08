@@ -99,6 +99,7 @@ icon_source_t icon_source(icon_t icon) {
     case icon_t::ellipsis: return {"O12 12 1 O19 12 1 O5 12 1"};
     case icon_t::log_out: return {"M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4 M16 17L21 12L16 7 M21 12L9 12"};
     case icon_t::alert: return {"O12 12 10 M12 8L12 12 M12 16L12.01 16"};
+    case icon_t::wide: return {"R2 6 20 12 2"}; // rectangle-horizontal
     case icon_t::count_: break;
     }
     return {};

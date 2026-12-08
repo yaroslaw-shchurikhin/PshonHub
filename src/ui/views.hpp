@@ -38,6 +38,13 @@ enum class sidebar_tab_t { queue, search, history, members };
 // Разделы комнаты в верхней панели. Переключение раздела — только навигация: эфир не открывается
 // и команды воспроизведения комнате не отправляются (действия эфиров — app_t::run_stream_action).
 enum class room_section_t { watch, streams };
+// Раскладка раздела «Смотреть вместе». Хранится только у этого клиента: не уходит на сервер и не
+// влияет на раздел «Эфиры», плеер и воспроизведение комнаты.
+struct watch_layout_t {
+    bool m_wide = false;       // широкий режим: плеер на всю ширину, очередь под ним
+    bool m_queue_open = false; // в широком режиме панель очереди раскрыта
+};
+
 enum class settings_tab_t { general, playback, network, sync, pip, dependencies, updates, diagnostics };
 
 struct main_ui_state_t {
@@ -57,6 +64,7 @@ struct main_ui_state_t {
     std::array<char, 2048> m_add_link{};
     std::array<char, 256> m_search{};
     room_section_t m_section = room_section_t::watch;
+    watch_layout_t m_watch;
     sidebar_tab_t m_tab = sidebar_tab_t::queue;
     seek_bar_state_t m_seek;
     int64_t m_controls_until_ms = 0;
