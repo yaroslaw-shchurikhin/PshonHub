@@ -52,13 +52,13 @@ void video_target_t::ensure(int width, int height) {
     m_has_frame = false;
 }
 
-void video_target_t::render(player::gl_video_output_t& output, int width, int height) {
+void video_target_t::render(player::gl_video_output_t& output, int width, int height, bool wait_for_display_time) {
     if (width <= 0 || height <= 0) {
         output.skip_frame();
         return;
     }
     ensure(width, height);
-    output.render(static_cast<int>(m_fbo), width, height);
+    output.render(static_cast<int>(m_fbo), width, height, wait_for_display_time);
     gl::fn().BindFramebuffer(GL_FRAMEBUFFER, 0);
     m_has_frame = true;
 }

@@ -17,7 +17,7 @@ public:
     video_target_t& operator=(const video_target_t&) = delete;
 
     // Требует текущий GL-контекст. Пересоздаёт текстуру при смене размера.
-    void render(player::gl_video_output_t& output, int width, int height);
+    void render(player::gl_video_output_t& output, int width, int height, bool wait_for_display_time);
     void release();
 
     uint64_t texture() const { return m_texture; }

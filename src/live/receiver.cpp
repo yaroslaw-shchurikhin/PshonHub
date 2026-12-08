@@ -228,7 +228,7 @@ void receiver_t::on_video(uint64_t peer_id, std::vector<std::byte> data, uint32_
         }
         const int64_t ext = unwrap(rtp, m_have_video_rtp, m_last_video_rtp, m_video_ext);
         const int64_t capture_us = ext * 1000 / 90;
-        if (!m_peer || m_audio_only) {
+        if (!m_peer || m_audio_only || m_paused) {
             return;
         }
         const auto codec = m_peer->video_codec();
@@ -296,7 +296,7 @@ void receiver_t::on_audio(uint64_t peer_id, std::vector<std::byte> data, uint32_
         }
         const int64_t ext = unwrap(rtp, m_have_audio_rtp, m_last_audio_rtp, m_audio_ext);
         const int64_t capture_us = ext * 1000 / 48;
-        if (!m_peer) {
+        if (!m_peer || m_paused) {
             return;
         }
         if (!m_muxer) {
@@ -473,6 +473,11 @@ void receiver_t::set_audio_only(bool audio_only) {
             peer->request_keyframe();
         }
     }
+}
+
+void receiver_t::set_paused(bool paused) {
+    std::lock_guard lock(m_mutex);
+    m_paused = paused;
 }
 
 void receiver_t::resync() {

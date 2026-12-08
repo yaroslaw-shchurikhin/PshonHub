@@ -182,6 +182,9 @@ mpv_player_t::mpv_player_t(mpv_config_t config, std::function<void()> wakeup) : 
     opt("audio-client-name", "PshonHub");
     opt("audio-display", "no");
     opt("msg-level", std::format("all={}", config.m_log_level));
+    if (config.m_render_without_wait) {
+        opt("video-timing-offset", "0");
+    }
 
     if (mpv_initialize(m_mpv) < 0) {
         log::error(k_log, "mpv_initialize failed");
@@ -654,15 +657,17 @@ bool mpv_player_t::frame_pending() {
     return m_render && (mpv_render_context_update(m_render) & MPV_RENDER_UPDATE_FRAME) != 0;
 }
 
-void mpv_player_t::render(int fbo, int width, int height) {
+void mpv_player_t::render(int fbo, int width, int height, bool wait_for_display_time) {
     if (!m_render) {
         return;
     }
     mpv_opengl_fbo target{fbo, width, height, 0};
     int flip = 0;
+    int block = wait_for_display_time ? 1 : 0;
     mpv_render_param params[] = {
         {MPV_RENDER_PARAM_OPENGL_FBO, &target},
         {MPV_RENDER_PARAM_FLIP_Y, &flip},
+        {MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &block},
         {MPV_RENDER_PARAM_INVALID, nullptr},
     };
     mpv_render_context_render(m_render, params);
@@ -673,8 +678,10 @@ void mpv_player_t::skip_frame() {
         return;
     }
     int skip = 1;
+    int block = 0; // кадр не показывается: ждать времени его показа незачем
     mpv_render_param params[] = {
         {MPV_RENDER_PARAM_SKIP_RENDERING, &skip},
+        {MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &block},
         {MPV_RENDER_PARAM_INVALID, nullptr},
     };
     mpv_render_context_render(m_render, params);

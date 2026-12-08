@@ -519,12 +519,15 @@ void playback_controller_t::apply_playback(int64_t now_us, int64_t server_ms) {
     }
 
     if (live && m_request && m_request->m_feed) {
-        // Прямая трансляция участника: пауза держит поток, после неё — заново с опорного кадра.
+        // Прямая трансляция участника: на паузе (и пока комната ждёт готовности участников) пришедшее не
+        // копится в потоке плеера, после неё — заново с опорного кадра.
         if (paused) {
             m_feed_paused = true;
+            m_request->m_feed->set_paused(true);
             m_player.set_paused(true);
         } else if (m_feed_paused) {
             m_feed_paused = false;
+            m_request->m_feed->set_paused(false);
             m_request->m_feed->resync();
         } else {
             m_player.set_paused(false);

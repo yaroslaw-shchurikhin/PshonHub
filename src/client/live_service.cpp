@@ -107,6 +107,17 @@ struct live_service_t::feed_t final : media::live_feed_t {
 
     void set_audio_only(bool audio_only) override { m_audio_only = audio_only; }
 
+    void set_paused(bool paused) override {
+        std::lock_guard lock(m_mutex);
+        if (m_paused == paused) {
+            return;
+        }
+        m_paused = paused;
+        if (m_receiver) {
+            m_receiver->set_paused(paused);
+        }
+    }
+
     std::string state_text() const override {
         std::lock_guard lock(m_mutex);
         return m_state;
@@ -121,6 +132,9 @@ struct live_service_t::feed_t final : media::live_feed_t {
     void attach(std::shared_ptr<live::receiver_t> receiver) {
         std::lock_guard lock(m_mutex);
         m_receiver = std::move(receiver);
+        if (m_receiver) {
+            m_receiver->set_paused(m_paused); // новое соединение во время паузы
+        }
         ++m_serial;
         m_controller.reset();
         m_speed = 1.0;
@@ -155,6 +169,7 @@ private:
     uint64_t m_serial = 0;
     std::string m_state = "Подключение…";
     bool m_failed = false;
+    bool m_paused = false;
     live::latency_controller_t m_controller;
     int64_t m_last_control_us = 0;
     int64_t m_last_log_us = 0;

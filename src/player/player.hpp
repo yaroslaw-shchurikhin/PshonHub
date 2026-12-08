@@ -109,8 +109,10 @@ public:
     virtual void shutdown() = 0;
     // true, если готов новый кадр (вызывать после пробуждения цикла).
     virtual bool frame_pending() = 0;
-    virtual void render(int fbo, int width, int height) = 0;
-    // Кадр поглощается без отрисовки (окно свёрнуто), чтобы плеер не ждал.
+    // wait_for_display_time: дождаться времени показа кадра — звук и видео совпадают точнее, но вызов
+    // блокируется до нескольких десятков мс. Без ожидания — когда в том же цикле рисуются другие плееры.
+    virtual void render(int fbo, int width, int height, bool wait_for_display_time) = 0;
+    // Кадр поглощается без отрисовки (окно свёрнуто), чтобы плеер не ждал; времени показа не ждёт.
     virtual void skip_frame() = 0;
     virtual void report_swap() = 0;
 };

@@ -1,4 +1,5 @@
 #include "client/media_service.hpp"
+#include "media/byte_pipe.hpp"
 #include "client/playback_controller.hpp"
 #include "client/room_client.hpp"
 #include "core/log.hpp"
@@ -125,6 +126,23 @@ private:
     int64_t m_seek_done_us = 0;
 };
 
+// Поток эфира без сети: запоминает паузу и перезапуски с опорного кадра.
+class pause_feed_t final : public media::live_feed_t {
+public:
+    std::shared_ptr<media::byte_pipe_t> pipe() const override { return m_pipe; }
+    uint64_t generation() const override { return 1; }
+    double on_position(int64_t, double) override { return 1.0; }
+    void resync() override { ++m_resyncs; }
+    void set_audio_only(bool) override {}
+    void set_paused(bool paused) override { m_paused = paused; }
+    std::string state_text() const override { return {}; }
+    bool failed() const override { return false; }
+
+    std::shared_ptr<media::byte_pipe_t> m_pipe = std::make_shared<media::byte_pipe_t>(4096);
+    std::atomic<bool> m_paused{false};
+    std::atomic<int> m_resyncs{0};
+};
+
 class fake_source_t final : public media::source_t {
 public:
     fake_source_t() {
@@ -152,10 +170,20 @@ public:
             m_resolved.push_back(item.m_locator);
         }
         media::playback_request_t request;
+        if (m_feed && protocol::parse_live_locator(item.m_locator)) {
+            // Эфир участника: плеер читает поток фида, а не URL.
+            request.m_feed = m_feed;
+            request.m_pipe_format = "mpegts";
+            request.m_is_live = true;
+            request.m_seekable = false;
+            return request;
+        }
         request.m_streams.push_back({"fake://" + item.m_locator, media::stream_kind_t::combined});
         request.m_duration = item.m_duration;
         return request;
     }
+
+    std::shared_ptr<pause_feed_t> m_feed; // задан — элементы с локатором эфира играют из него
 
     std::vector<std::string> resolved() {
         std::lock_guard lock(m_mutex);
@@ -697,6 +725,59 @@ TEST_CASE("a room broadcast that is open here as a tile is not played twice") {
     server_io.run_sync([&] { server->stop(); });
     pump_until(main, [] { return false; }, std::chrono::milliseconds(100));
     server_io.run_sync([&] { server.reset(); });
+}
+
+// Эфир в очереди комнаты, пока комната на паузе (или ждёт готовности участников): плеер стоит, и
+// пришедшее не должно копиться в его потоке — иначе поток переполняется, приёмник перезапускает его
+// каждые пару секунд, а автор каждый раз заново подключает зрителя. После паузы — с опорного кадра.
+TEST_CASE("a room broadcast on pause does not fill the player's stream and restarts from a keyframe") {
+    task_queue_t main;
+    worker_pool_t pool(1);
+    media::source_registry_t registry;
+    auto source = std::make_unique<fake_source_t>();
+    auto feed = std::make_shared<pause_feed_t>();
+    source->m_feed = feed;
+    registry.add(std::move(source));
+    participant_t solo(main, registry, pool);
+    solo.m_room.connect("local", [&](client::transport_t::callbacks_t cb) {
+        return client::make_local_transport(main, std::move(cb));
+    }, "Solo");
+    solo.m_room.create_room({});
+    const auto tick = [&] { solo.tick(); };
+    REQUIRE(pump_until(main, [&] { return solo.m_room.in_room() && solo.m_room.clock_synced(); },
+                       std::chrono::seconds(3), tick));
+
+    media_item_t stream;
+    stream.m_source = "fake";
+    stream.m_locator = protocol::live_locator("s1");
+    stream.m_title = "Эфир";
+    stream.m_is_live = true;
+    solo.m_room.queue_add({stream}, "end");
+    // Новый элемент: комната ждёт готовности участников (удержание «загрузка»), плеер стоит — фид на паузе.
+    REQUIRE(pump_until(main, [&] { return solo.m_player.status().m_has_media; }, std::chrono::seconds(5), tick));
+    CHECK(solo.m_room.room().m_playback.m_hold == protocol::hold_t::loading);
+    CHECK_FALSE(solo.m_player.playing());
+    CHECK(feed->m_paused);
+
+    // Удержание снято — пауза фида снята, поток заново с опорного кадра.
+    REQUIRE(pump_until(main, [&] { return solo.m_player.playing(); }, std::chrono::seconds(5), tick));
+    CHECK_FALSE(feed->m_paused);
+    CHECK(feed->m_resyncs == 1);
+
+    // Пауза комнаты.
+    solo.m_controller.toggle_pause();
+    REQUIRE(pump_until(main, [&] { return solo.m_room.room().m_playback.m_timeline.m_paused; },
+                       std::chrono::seconds(5), tick));
+    pump_until(main, [] { return false; }, std::chrono::milliseconds(300), tick);
+    CHECK_FALSE(solo.m_player.playing());
+    CHECK(feed->m_paused);
+
+    solo.m_controller.toggle_pause();
+    REQUIRE(pump_until(main, [&] { return solo.m_player.playing(); }, std::chrono::seconds(5), tick));
+    CHECK_FALSE(feed->m_paused);
+    CHECK(feed->m_resyncs == 2);
+    solo.m_room.disconnect();
+    main.drain();
 }
 
 TEST_CASE("placeholder item gets its metadata later through queue_update") {

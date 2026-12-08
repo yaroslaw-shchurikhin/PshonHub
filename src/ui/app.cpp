@@ -199,8 +199,10 @@ void app_t::build_services(bool null_audio) {
     hooks.m_on_notice = [this](const std::string& message) { notify(message, toast_level_t::info); };
     m_playback = std::make_unique<client::playback_controller_t>(*m_room, *m_player, *m_media, std::move(hooks));
     // У каждого эфира, открытого у себя, свой mpv: свой поток, звук и кадр. Создаётся в пуле.
+    player::mpv_config_t broadcast_config = m_mpv_config;
+    broadcast_config.m_render_without_wait = true; // кадры всех эфиров рисуются в одном цикле
     m_broadcasts = std::make_unique<client::broadcast_watches_t>(
-        *m_media, m_pool, m_queue, [config = m_mpv_config, wakeup = m_wakeup]() -> std::unique_ptr<player::player_t> {
+        *m_media, m_pool, m_queue, [config = broadcast_config, wakeup = m_wakeup]() -> std::unique_ptr<player::player_t> {
             auto player = std::make_unique<player::mpv_player_t>(config, wakeup);
             if (!player->ok()) {
                 return nullptr;

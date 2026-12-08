@@ -80,6 +80,8 @@ public:
     bool started() const;
 
     void set_audio_only(bool audio_only);
+    // Плеер на паузе: пришедшее не пишется в его поток (см. media::live_feed_t::set_paused).
+    void set_paused(bool paused);
     // Начать новый поток с ближайшего опорного кадра (плеер отстал или потерял поток).
     void resync();
     void report_latency(double latency_ms);
@@ -113,6 +115,7 @@ private:
     int64_t m_last_write_us = 0;   // когда это было (steady)
     bool m_need_key = true;
     bool m_audio_only = false;
+    bool m_paused = false;
     bool m_muxer_failed = false;
     int m_resyncs = 0;
 

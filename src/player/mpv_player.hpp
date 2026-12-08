@@ -22,6 +22,10 @@ struct mpv_config_t {
     std::string m_log_level = "warn";
     std::string m_vo = "libmpv"; // "null" — без вывода изображения (проверки без окна)
     std::string m_ao;            // пусто — по умолчанию; "null" — без звука
+    // Кадр отдаётся к отрисовке не раньше времени показа, и отрисовка его не ждёт (video-timing-offset=0).
+    // Нужно плеерам, которые рисуются в одном потоке с другими: ожидание одного (до 50 мс) задерживает
+    // кадры остальных, и эфир с частотой выше частоты цикла отстаёт.
+    bool m_render_without_wait = false;
 };
 
 // Бэкенд на libmpv. Видео выводится через Render API в FBO приложения.
@@ -62,7 +66,7 @@ public:
     bool init(void* (*get_proc_address)(void* ctx, const char* name), void* ctx) override;
     void shutdown() override;
     bool frame_pending() override;
-    void render(int fbo, int width, int height) override;
+    void render(int fbo, int width, int height, bool wait_for_display_time) override;
     void skip_frame() override;
     void report_swap() override;
 

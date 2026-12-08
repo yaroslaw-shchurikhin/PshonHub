@@ -441,6 +441,10 @@ private:
     std::optional<platform::hotkey_t> m_pending_hotkey;
     bool m_running = true;
     bool m_in_frame = false;
+    // Обмен буферов ждёт обновления экрана (вне самотеста или с PSHONHUB_SELFTEST_VSYNC).
+    bool m_vsync = true;
+    // В этом проходе цикла одно окно уже дождалось обновления экрана: остальные его не ждут.
+    bool m_vsync_waited = false;
     int m_last_video_w = 0;
     int m_last_video_h = 0;
     // Видео нигде не видно с этого момента (0 — видно). Выключается не сразу: переключение между
@@ -488,7 +492,10 @@ bool application_t::init() {
         return false;
     }
     SDL_GL_MakeCurrent(m_main.m_window, m_gl);
-    SDL_GL_SetSwapInterval(m_selftest ? 0 : 1);
+    // Самотест рисует без ожидания обновления экрана, чтобы шаги шли быстро; PSHONHUB_SELFTEST_VSYNC
+    // включает его, как в обычном запуске (цикл кадров не быстрее частоты экрана).
+    m_vsync = !m_selftest || std::getenv("PSHONHUB_SELFTEST_VSYNC") != nullptr;
+    SDL_GL_SetSwapInterval(m_vsync ? 1 : 0);
     if (!ui::gl::load()) {
         log::error(k_log, "required OpenGL functions are missing");
         return false;
@@ -921,7 +928,9 @@ void application_t::update_tiles(int64_t now_ms) {
         if (output && output->frame_pending()) {
             if (visible) {
                 SDL_GL_MakeCurrent(m_main.m_window, m_gl);
-                target.render(*output, static_cast<int>(request->m_size_px.x), static_cast<int>(request->m_size_px.y));
+                // Плеер эфира кадр раньше времени показа не отдаёт (m_render_without_wait), ждать нечего.
+                target.render(*output, static_cast<int>(request->m_size_px.x), static_cast<int>(request->m_size_px.y),
+                              false);
                 window->m_dirty = true;
             } else {
                 output->skip_frame();
@@ -1184,6 +1193,14 @@ void application_t::end_window_frame(window_t& w, ImVec4 bg, std::string& shot,
             shot.clear();
         }
     }
+    // Обновления экрана ждёт только первое видимое окно прохода цикла. Если ждут все (главное окно и
+    // окна эфиров), проход длится столько обновлений экрана, сколько окон, и эфир с частотой выше
+    // частоты цикла отстаёт. Перекрытое окно не ждёт: macOS придерживает его обмен буферов.
+    const bool occluded = (SDL_GetWindowFlags(w.m_window) & SDL_WINDOW_OCCLUDED) != 0;
+    const bool wait = m_vsync && !m_vsync_waited && !occluded;
+    m_vsync_waited = m_vsync_waited || wait;
+    // Интервал задаётся перед каждым обменом: у одних систем он принадлежит контексту, у других — окну.
+    SDL_GL_SetSwapInterval(wait ? 1 : 0);
     SDL_GL_SwapWindow(w.m_window);
     w.m_dirty = waiting; // снимок отложен — следующий кадр без ожидания событий
 }
@@ -1292,6 +1309,7 @@ void application_t::frame() {
         bool& m_flag;
         ~in_frame_reset_t() { m_flag = false; }
     } in_frame_reset{m_in_frame};
+    m_vsync_waited = false;
     const int64_t now_us = time::steady_us();
     const int64_t now_ms = now_us / 1000;
     if (m_app->queue().drain() > 0) {
@@ -1352,7 +1370,11 @@ void application_t::frame() {
     if (m_app->player().frame_pending()) {
         SDL_GL_MakeCurrent(video_window.m_window, m_gl);
         if (video_visible && m_video_request.x > 0) {
-            m_video.render(m_app->player(), static_cast<int>(m_video_request.x), static_cast<int>(m_video_request.y));
+            // Пока открыты эфиры, ожидание времени показа кадра комнаты (до 50 мс) задержало бы их кадры в
+            // этом же цикле: эфир с частотой выше частоты цикла отставал бы и перезапускался.
+            const bool wait = m_app->broadcasts().empty();
+            m_video.render(m_app->player(), static_cast<int>(m_video_request.x), static_cast<int>(m_video_request.y),
+                           wait);
             video_window.m_dirty = true;
         } else {
             // Окно скрыто или свёрнуто: кадр поглощается без отрисовки.
@@ -2907,6 +2929,9 @@ void application_t::selftest_live_step(int64_t now_ms) {
                 // PSHONHUB_LIVE_TEST_SOURCE=test:idle — проверка задержки на неподвижном экране.
                 const char* source = std::getenv("PSHONHUB_LIVE_TEST_SOURCE");
                 options.m_source_id = source != nullptr && std::string_view(source).starts_with("test") ? source : "test:idle";
+                if (const char* fps = std::getenv("PSHONHUB_SELFTEST_LIVE_FPS")) {
+                    options.m_fps = std::strtod(fps, nullptr);
+                }
                 if (std::getenv("PSHONHUB_LIVE_TEST_SOFTWARE")) {
                     options.m_fps = 24;
                     options.m_hardware = false;
@@ -3435,6 +3460,9 @@ void application_t::selftest_multi_step(int64_t now_ms) {
     const auto start_stream = [&](const char* name) {
         auto options = ui::live_options_from_settings(*m_app, m_main_state, nullptr);
         options.m_source_id = "test:idle";
+        if (const char* fps = std::getenv("PSHONHUB_SELFTEST_LIVE_FPS")) {
+            options.m_fps = std::strtod(fps, nullptr);
+        }
         options.m_name = name;
         live->start(options);
     };

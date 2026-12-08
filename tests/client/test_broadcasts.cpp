@@ -39,6 +39,7 @@ public:
     }
     void resync() override {}
     void set_audio_only(bool audio_only) override { m_audio_only = audio_only; }
+    void set_paused(bool paused) override { m_paused = paused; }
     std::string state_text() const override {
         std::lock_guard lock(m_mutex);
         return m_state;
@@ -62,6 +63,7 @@ public:
     }
 
     std::atomic<bool> m_audio_only{false};
+    std::atomic<bool> m_paused{false};
     std::atomic<int> m_positions{0};
 
 private:
