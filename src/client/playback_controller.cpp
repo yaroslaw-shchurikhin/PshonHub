@@ -522,9 +522,13 @@ void playback_controller_t::apply_playback(int64_t now_us, int64_t server_ms) {
         // Прямая трансляция участника: на паузе (и пока комната ждёт готовности участников) пришедшее не
         // копится в потоке плеера, после неё — заново с опорного кадра.
         if (paused) {
-            m_feed_paused = true;
-            m_request->m_feed->set_paused(true);
             m_player.set_paused(true);
+            // Поток останавливается только после первого кадра: без опорного кадра плеер не покажет
+            // ни одного, участник не станет готов, и комната, ждущая готовности, ждала бы его вечно.
+            if (st.m_started && !m_feed_paused) {
+                m_feed_paused = true;
+                m_request->m_feed->set_paused(true);
+            }
         } else if (m_feed_paused) {
             m_feed_paused = false;
             m_request->m_feed->set_paused(false);

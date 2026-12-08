@@ -817,7 +817,9 @@ void application_t::process_event(const SDL_Event& e) {
         }
         return;
     }
-    if (e.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN || e.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN) {
+    // У отдельного окна эфира свой полноэкранный режим: интерфейс главного окна он не меняет.
+    if ((e.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN || e.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN) &&
+        target == &m_main) {
         m_main_state.m_fullscreen = e.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN;
     }
     if (e.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED || e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED) {

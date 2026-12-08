@@ -78,10 +78,11 @@ public:
         const int64_t now = time::steady_us();
         if (m_ready_at_us && now >= m_ready_at_us && !m_status.m_has_media) {
             m_status.m_has_media = true;
-            m_status.m_started = true;
             m_base_us = now;
             m_events.push_back({player::player_event_kind_t::loaded, m_status.m_load_generation, {}, false});
-            m_events.push_back({player::player_event_kind_t::restarted, m_status.m_load_generation, {}, false});
+            if (!m_hold_first_frame) {
+                show_first_frame();
+            }
         }
         if (m_seek_done_us && now >= m_seek_done_us) {
             m_seek_done_us = 0;
@@ -108,8 +109,17 @@ public:
         m_events.push_back({player::player_event_kind_t::stream_failing, m_status.m_load_generation, "HTTP error 404", false});
     }
 
+    // Первый кадр после загрузки появляется, только когда это разрешат (show_first_frame): имитация
+    // плеера, у которого ещё нет данных опорного кадра.
+    void show_first_frame() {
+        m_status.m_started = true;
+        m_base_us = time::steady_us();
+        m_events.push_back({player::player_event_kind_t::restarted, m_status.m_load_generation, {}, false});
+    }
+
     int m_loads = 0;
     int m_seeks = 0;
+    bool m_hold_first_frame = false;
     int m_forbidden_loads = 0; // сколько следующих загрузок завершатся 403
 
 private:
@@ -776,6 +786,48 @@ TEST_CASE("a room broadcast on pause does not fill the player's stream and resta
     REQUIRE(pump_until(main, [&] { return solo.m_player.playing(); }, std::chrono::seconds(5), tick));
     CHECK_FALSE(feed->m_paused);
     CHECK(feed->m_resyncs == 2);
+    solo.m_room.disconnect();
+    main.drain();
+}
+
+TEST_CASE("a room broadcast is not paused before its first frame, so the member can become ready") {
+    task_queue_t main;
+    worker_pool_t pool(1);
+    media::source_registry_t registry;
+    auto source = std::make_unique<fake_source_t>();
+    auto feed = std::make_shared<pause_feed_t>();
+    source->m_feed = feed;
+    registry.add(std::move(source));
+    participant_t solo(main, registry, pool);
+    solo.m_player.m_hold_first_frame = true;
+    solo.m_room.connect("local", [&](client::transport_t::callbacks_t cb) {
+        return client::make_local_transport(main, std::move(cb));
+    }, "Solo");
+    solo.m_room.create_room({});
+    const auto tick = [&] { solo.tick(); };
+    REQUIRE(pump_until(main, [&] { return solo.m_room.in_room() && solo.m_room.clock_synced(); },
+                       std::chrono::seconds(3), tick));
+
+    media_item_t stream;
+    stream.m_source = "fake";
+    stream.m_locator = protocol::live_locator("s1");
+    stream.m_title = "Эфир";
+    stream.m_is_live = true;
+    solo.m_room.queue_add({stream}, "end");
+    // Поток открыт, но опорного кадра ещё нет: комната ждёт готовности, плеер стоит, а фид не на паузе —
+    // иначе кадр не придёт и участник не станет готов.
+    REQUIRE(pump_until(main, [&] { return solo.m_player.status().m_has_media; }, std::chrono::seconds(5), tick));
+    pump_until(main, [] { return false; }, std::chrono::milliseconds(300), tick);
+    CHECK(solo.m_room.room().m_playback.m_hold == protocol::hold_t::loading);
+    CHECK_FALSE(solo.m_player.playing());
+    CHECK_FALSE(feed->m_paused);
+    CHECK(feed->m_resyncs == 0);
+
+    // Первый кадр показан: фид встаёт на паузу до снятия удержания, затем — заново с опорного кадра.
+    solo.m_player.show_first_frame();
+    REQUIRE(pump_until(main, [&] { return solo.m_player.playing(); }, std::chrono::seconds(5), tick));
+    CHECK_FALSE(feed->m_paused);
+    CHECK(feed->m_resyncs == 1);
     solo.m_room.disconnect();
     main.drain();
 }
