@@ -28,12 +28,12 @@ fi
 repo=$(gh repo view --json nameWithOwner --jq .nameWithOwner)
 
 if ! id "$user" >/dev/null 2>&1; then
-    echo "Создаётся обычная учётная запись «$user» (не администратор). Задайте ей пароль."
+    echo "Создаётся обычная учётная запись «${user}» (не администратор). Задайте ей пароль."
     sudo sysadminctl -addUser "$user" -fullName "GitHub Actions runner" -password -
     sudo createhomedir -c -u "$user" >/dev/null
 fi
 if dseditgroup -o checkmember -m "$user" admin >/dev/null 2>&1; then
-    echo "«$user» — администратор: раннеру нужна обычная учётная запись" >&2
+    echo "«${user}» — администратор: раннеру нужна обычная учётная запись" >&2
     exit 1
 fi
 
@@ -65,10 +65,10 @@ sudo -u "$user" -H bash -c 'cd "$1" && ./svc.sh install' _ "$dir"
 
 cat <<EOF
 
-Раннер «$name» зарегистрирован в $repo с меткой «$label».
+Раннер «${name}» зарегистрирован в $repo с меткой «${label}».
 Осталось:
-  1. Войдите в учётную запись «$user» (меню быстрой смены пользователей) и вернитесь в свою —
-     раннер запустится при входе и будет работать, пока сеанс «$user» открыт.
-  2. После перезагрузки Mac войдите в «$user» снова. Mac не должен уходить в сон во время выпуска.
+  1. Войдите в учётную запись «${user}» (меню быстрой смены пользователей) и вернитесь в свою —
+     раннер запустится при входе и будет работать, пока сеанс «${user}» открыт.
+  2. После перезагрузки Mac войдите в «${user}» снова. Mac не должен уходить в сон во время выпуска.
 Проверка: gh api repos/$repo/actions/runners --jq '.runners[] | "\(.name) \(.status)"'
 EOF
