@@ -202,15 +202,32 @@ jobs:
   macos:
     name: macOS ARM64
     needs: release-draft
-    runs-on: macos-15
+    # Выпуск по тегу — на своём раннере владельца (scripts/setup-macos-runner.sh): раннеры GitHub с macOS
+    # arm64 бывают недоступны десятки минут. Pull request и main — по-прежнему на раннере GitHub, чтобы
+    # чужой код не выполнялся на Mac владельца.
+    runs-on: ${{ github.ref_type == 'tag' && fromJSON('["self-hosted", "macOS", "ARM64", "pshonhub-release"]') || 'macos-15' }}
     steps:
       - uses: actions/checkout@v4
       - name: Dependencies
+        if: runner.environment == 'github-hosted'
         run: brew install meson ninja cmake mpv ffmpeg sdl3 boost nlohmann-json openssl webp dylibbundler
+      - name: Dependencies (self-hosted)
+        # Homebrew владельца раннеру только для чтения: зависимости ставит владелец, здесь — проверка.
+        if: runner.environment == 'self-hosted'
+        run: |
+          missing=()
+          for formula in meson ninja cmake mpv ffmpeg sdl3 boost nlohmann-json openssl webp dylibbundler libarchive; do
+            [ -d "$(brew --prefix)/opt/$formula" ] || missing+=("$formula")
+          done
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "::error::not installed on the runner Mac: ${missing[*]} (brew install them as the Homebrew owner)"
+            exit 1
+          fi
       - name: Configure
         run: |
+          prefix=$(brew --prefix)
           meson setup build -Dbuildtype=release -Dlive=enabled \
-            "-Dpkg_config_path=$(brew --prefix libarchive)/lib/pkgconfig,$(brew --prefix curl)/lib/pkgconfig,$(brew --prefix zlib)/lib/pkgconfig"
+            "-Dpkg_config_path=$prefix/opt/libarchive/lib/pkgconfig,$prefix/opt/curl/lib/pkgconfig,$prefix/opt/zlib/lib/pkgconfig"
       - name: Build
         run: ninja -C build
       - name: Test
@@ -297,6 +314,10 @@ jobs:
       - name: Upload to the release draft
         if: github.ref_type == 'tag'
         run: gh release upload "$GITHUB_REF_NAME" dist/*.zip --clobber
+      - name: Remove the signing keychain
+        # Свой раннер не одноразовый: связка ключей с сертификатом подписи не остаётся после задачи.
+        if: always() && runner.environment == 'self-hosted' && env.PH_CODESIGN_KEYCHAIN != ''
+        run: security delete-keychain "$PH_CODESIGN_KEYCHAIN"
 
   windows:
     name: Windows x86_64 (MSYS2 UCRT64)
