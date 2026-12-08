@@ -12,6 +12,10 @@ env:
   # Пакеты одного прогона занимают ~460 МБ: артефакты — только для веток и ненадолго, пакеты тегов идут
   # сразу в черновик выпуска (пока репозиторий был закрытым, квота артефактов была 500 МБ).
   PACKAGE_RETENTION_DAYS: 7
+  # Десктопный клиент Linux: paused — сборка, проверка и выпуск пакета PshonHub-*-linux-*.tar.gz
+  # приостановлены; enabled — включены. Архив сервера Linux и Docker-образ собираются всегда.
+  # Как вернуть сборки — docs/releases.md, «Как возобновить».
+  LINUX_DESKTOP: paused
   GH_REPO: ${{ github.repository }}
   GH_TOKEN: ${{ github.token }}
 
@@ -25,6 +29,9 @@ jobs:
   release-draft:
     name: Release draft
     runs-on: ubuntu-latest
+    # Условие задачи не видит контекст env, поэтому переключатель передаётся через выход этой задачи.
+    outputs:
+      linux_desktop: ${{ env.LINUX_DESKTOP }}
     steps:
       - uses: actions/checkout@v4
         if: github.ref_type == 'tag'
@@ -46,6 +53,7 @@ jobs:
   linux:
     name: Linux x86_64 (Ubuntu 26.04)
     needs: release-draft
+    if: needs.release-draft.outputs.linux_desktop == 'enabled'
     runs-on: ubuntu-latest
     # Ubuntu 24.04 не содержит Boost >= 1.88 и SDL3, поэтому сборка идёт в контейнере 26.04.
     container: ubuntu:26.04
@@ -71,9 +79,6 @@ jobs:
         run: |
           scripts/fetch-tools.sh linux dist/tools
           scripts/package-linux.sh build dist
-          version=$(grep -m1 "version :" meson.build | sed -E "s/.*'([^']+)'.*/\1/")
-          tar -czf "dist/pshonhub-server-$version-linux-x86_64.tar.gz" \
-            -C build/src pshonhub-server
       - uses: actions/upload-artifact@v4
         if: github.ref_type != 'tag'
         continue-on-error: true
@@ -85,9 +90,50 @@ jobs:
         if: github.ref_type == 'tag'
         run: gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz --clobber
 
+  # Архив сервера собирается отдельно от клиента: приостановка клиента Linux не останавливает
+  # выпуск сервера, а контрольные суммы не зависят от пропущенных задач клиента.
+  linux-server:
+    name: Linux server x86_64 (Ubuntu 26.04)
+    needs: release-draft
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    steps:
+      - name: Dependencies
+        # Серверу нужны только заголовки Boost, но Meson не находит Boost 1.90 из Ubuntu 26.04 без
+        # хотя бы одной собранной библиотеки, поэтому ставится и libboost-filesystem-dev.
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            git ca-certificates g++ meson ninja-build pkg-config libboost-dev libboost-filesystem-dev \
+            libssl-dev nlohmann-json3-dev gh
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: meson setup build -Dbuildtype=release -Dclient=false
+      - name: Build
+        run: ninja -C build
+      - name: Test
+        run: meson test -C build --print-errorlogs
+      - name: Package
+        run: |
+          version=$(grep -m1 "version :" meson.build | sed -E "s/.*'([^']+)'.*/\1/")
+          mkdir -p dist
+          tar -czf "dist/pshonhub-server-$version-linux-x86_64.tar.gz" \
+            -C build/src pshonhub-server
+          build/src/pshonhub-server --help >/dev/null
+      - uses: actions/upload-artifact@v4
+        if: github.ref_type != 'tag'
+        continue-on-error: true
+        with:
+          name: pshonhub-server-linux-x86_64
+          path: dist/*.tar.gz
+          retention-days: ${{ env.PACKAGE_RETENTION_DAYS }}
+      - name: Upload to the release draft
+        if: github.ref_type == 'tag'
+        run: gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz --clobber
+
   linux-package-test:
     name: Linux package on a clean system
-    needs: linux
+    needs: [linux, linux-server]
     runs-on: ubuntu-latest
     container: ubuntu:26.04
     steps:
@@ -104,6 +150,10 @@ jobs:
         if: github.ref_type != 'tag'
         with:
           name: pshonhub-linux-x86_64
+      - uses: actions/download-artifact@v4
+        if: github.ref_type != 'tag'
+        with:
+          name: pshonhub-server-linux-x86_64
       - name: Download from the release draft
         if: github.ref_type == 'tag'
         run: |
@@ -324,8 +374,18 @@ jobs:
 
   release-checksums:
     name: Release checksums
-    needs: [linux-package-test, macos, windows, server-image]
-    if: github.ref_type == 'tag'
+    needs: [release-draft, linux-server, linux-package-test, macos, windows, server-image]
+    # Пропущенная (приостановленная) задача клиента Linux не должна пропускать контрольные суммы: без
+    # !cancelled() пропуск зависимости пропустил бы и эту задачу. Остальные задачи обязаны пройти; задачи
+    # клиента Linux — только когда клиент включён.
+    if: >-
+      !cancelled() && github.ref_type == 'tag'
+      && needs.release-draft.result == 'success'
+      && needs.linux-server.result == 'success'
+      && needs.macos.result == 'success'
+      && needs.windows.result == 'success'
+      && needs.server-image.result == 'success'
+      && (needs.release-draft.outputs.linux_desktop != 'enabled' || needs.linux-package-test.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - name: SHA256SUMS in the release draft
