@@ -1,5 +1,5 @@
 project('pshonhub', ['cpp'],
-  version : '1.0.0',
+  version : '1.1.0',
   license : 'see LICENSES.md',
   meson_version : '>=1.3.0',
   default_options : [

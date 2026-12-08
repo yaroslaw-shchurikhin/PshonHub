@@ -2495,7 +2495,7 @@ std::string application_t::selftest_free_layout(int64_t now_ms, const std::funct
         return layout.m_order.front();
     };
     const auto sizer = [&] { return layout.has_shared() ? client::tile_id_t::shared_video() : mover(); };
-    const auto near = [](float a, float b) { return std::abs(a - b) <= 2.0f; };
+    const auto close_px = [](float a, float b) { return std::abs(a - b) <= 2.0f; };
     const auto stored_px = [&](client::tile_id_t id) {
         const auto& r = layout.free_place(id)->m_rect;
         return ImVec4(r.m_x * stage.x, r.m_y * stage.y, r.m_w * stage.x, r.m_h * stage.y);
@@ -2579,8 +2579,8 @@ std::string application_t::selftest_free_layout(int64_t now_ms, const std::funct
     };
     const auto check_place = [&](client::tile_id_t id, const char* what) -> std::string {
         const ImVec4 r = stored_px(id);
-        if (!near(r.x, t.m_free_expect_pos.x) || !near(r.y, t.m_free_expect_pos.y) || !near(r.z, t.m_free_expect_size.x) ||
-            !near(r.w, t.m_free_expect_size.y)) {
+        if (!close_px(r.x, t.m_free_expect_pos.x) || !close_px(r.y, t.m_free_expect_pos.y) || !close_px(r.z, t.m_free_expect_size.x) ||
+            !close_px(r.w, t.m_free_expect_size.y)) {
             return std::format("{}: tile at {:.0f},{:.0f} {:.0f}x{:.0f}, expected {:.0f},{:.0f} {:.0f}x{:.0f}", what, r.x,
                                r.y, r.z, r.w, t.m_free_expect_pos.x, t.m_free_expect_pos.y, t.m_free_expect_size.x,
                                t.m_free_expect_size.y);
@@ -2718,7 +2718,7 @@ std::string application_t::selftest_free_layout(int64_t now_ms, const std::funct
             return "grid lost a tile";
         }
         for (size_t i = 0; i < grid.size(); ++i) {
-            if (grid[i].m_id != tiles[i].m_id || !near(grid[i].m_x, tiles[i].m_x) || !near(grid[i].m_w, tiles[i].m_w)) {
+            if (grid[i].m_id != tiles[i].m_id || !close_px(grid[i].m_x, tiles[i].m_x) || !close_px(grid[i].m_w, tiles[i].m_w)) {
                 return "grid layout is not drawn after free layout";
             }
         }
@@ -2748,7 +2748,7 @@ std::string application_t::selftest_free_layout(int64_t now_ms, const std::funct
         // Обратно в свободную раскладку: те же плитки (те же id) на тех же местах.
         for (const auto& [id, shown] : t.m_free_shown) {
             const auto* b = find(id);
-            if (!b || !near(b->m_x, shown.x) || !near(b->m_y, shown.y) || !near(b->m_w, shown.z) || !near(b->m_h, shown.w)) {
+            if (!b || !close_px(b->m_x, shown.x) || !close_px(b->m_y, shown.y) || !close_px(b->m_w, shown.z) || !close_px(b->m_h, shown.w)) {
                 return "free layout was not restored after grid";
             }
             if (layout.free_place(id)->m_rect != t.m_free_before[id]) {
@@ -2831,7 +2831,7 @@ std::string application_t::selftest_free_layout(int64_t now_ms, const std::funct
         // Окно снова большое: плитки там, куда их поставили (те же доли сцены).
         for (const auto& tile : tiles) {
             const ImVec4 r = stored_px(tile.m_id);
-            if (!near(tile.m_x, r.x) || !near(tile.m_y, r.y) || !near(tile.m_w, r.z) || !near(tile.m_h, r.w)) {
+            if (!close_px(tile.m_x, r.x) || !close_px(tile.m_y, r.y) || !close_px(tile.m_w, r.z) || !close_px(tile.m_h, r.w)) {
                 return "tile is not at its stored place after the window grew back";
             }
         }
@@ -4442,10 +4442,10 @@ void application_t::selftest_multi_step(int64_t now_ms) {
                 const auto tiles = selftest_stage_tiles(origin, stage);
                 const auto* place = layout.free_place(tile_a);
                 const auto shown = std::ranges::find(tiles, tile_a, &client::broadcast_tile_t::m_id);
-                const auto near = [](float a, float b) { return std::abs(a - b) <= 2.0f; };
+                const auto close_px = [](float a, float b) { return std::abs(a - b) <= 2.0f; };
                 if (!place || place->m_rect != t.m_detach_rect || shown == tiles.end() || tiles.back().m_id != tile_a ||
-                    !near(shown->m_x, t.m_detach_rect.m_x * stage.x) || !near(shown->m_y, t.m_detach_rect.m_y * stage.y) ||
-                    !near(shown->m_w, t.m_detach_rect.m_w * stage.x) || !near(shown->m_h, t.m_detach_rect.m_h * stage.y)) {
+                    !close_px(shown->m_x, t.m_detach_rect.m_x * stage.x) || !close_px(shown->m_y, t.m_detach_rect.m_y * stage.y) ||
+                    !close_px(shown->m_w, t.m_detach_rect.m_w * stage.x) || !close_px(shown->m_h, t.m_detach_rect.m_h * stage.y)) {
                     fail("A did not come back to its free place");
                     break;
                 }
