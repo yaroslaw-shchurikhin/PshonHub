@@ -86,6 +86,7 @@ struct live_service_t::feed_t final : media::live_feed_t {
         }
         if (decision.m_resync) {
             log::info(k_log, "stream {}: {:.0f} ms behind, restarting from a keyframe", m_stream, m_latency_ms);
+            ++m_latency_restarts;
             m_receiver->resync();
             m_controller.reset();
             m_speed = 1.0;
@@ -138,6 +139,11 @@ struct live_service_t::feed_t final : media::live_feed_t {
         return {m_latency_ms, m_speed};
     }
 
+    uint64_t latency_restarts() const {
+        std::lock_guard lock(m_mutex);
+        return m_latency_restarts;
+    }
+
     const std::string m_stream;
     std::atomic<bool> m_audio_only{false};
 
@@ -154,6 +160,7 @@ private:
     int64_t m_last_log_us = 0;
     double m_speed = 1.0;
     double m_latency_ms = -1;
+    uint64_t m_latency_restarts = 0;
 };
 
 // ---- доступ источника live (рабочие потоки) ----------------------------------------
@@ -877,6 +884,9 @@ void live_service_t::request_watch(watch_t& watch, int64_t now_us) {
     watch.m_bad_since_us = 0;
     ++watch.m_attempts;
     watch.m_watch_seq = m_room.stream_watch(watch.m_stream, decode_caps(), watch.m_audio_only);
+    ++m_watch_requests;
+    log::info(k_log, "stream {}: watch request (attempt {}, {} in total)", watch.m_stream, watch.m_attempts,
+              m_watch_requests);
     if (auto feed = watch.m_feed.lock()) {
         feed->attach(nullptr);
     }
@@ -1064,6 +1074,7 @@ std::vector<live_watch_diag_t> live_service_t::watch_diagnostics() const {
         if (auto feed = watch->m_feed.lock()) {
             diag.m_state = feed->state_text();
             std::tie(diag.m_latency_ms, diag.m_speed) = feed->latency();
+            diag.m_latency_restarts = feed->latency_restarts();
         }
         if (watch->m_receiver) {
             diag.m_stats = watch->m_receiver->stats();

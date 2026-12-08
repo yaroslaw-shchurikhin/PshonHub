@@ -3,6 +3,7 @@
 #include "client/room_client.hpp"
 #include "core/log.hpp"
 #include "core/worker_pool.hpp"
+#include "protocol/codec.hpp"
 #include "server/ws_server.hpp"
 #include "test_support.hpp"
 
@@ -517,9 +518,10 @@ TEST_CASE("reload for everyone: both clients fetch new links and continue togeth
     server_io.run_sync([&] { server.reset(); });
 }
 
-// Одиночный просмотр эфира (раздел «Эфиры», этап 1) — это подмена элемента у себя. Комната
-// продолжает без участника, его пауза и перемотка ей не уходят, а возврат догоняет общую позицию.
-TEST_CASE("watching something here leaves the room alone and returning catches up with it") {
+// Пока участник смотрит эфиры у себя без плитки общего видео, комната у него «в фоне»: плеер комнаты
+// держит тот же элемент на её шкале без видео, участник для комнаты «отошёл», его пауза и перемотка ей
+// не уходят. Возврат (плитка общего видео или закрытие эфиров) не перезагружает элемент.
+TEST_CASE("room playback in the background keeps its session and timeline, sends nothing to the room") {
     task_queue_t main;
     io_thread_t server_io;
     io_thread_t client_io;
@@ -538,7 +540,6 @@ TEST_CASE("watching something here leaves the room alone and returning catches u
     worker_pool_t pool(2);
     media::source_registry_t registry;
     auto source = std::make_unique<fake_source_t>();
-    auto* fake = source.get();
     registry.add(std::move(source));
     participant_t alice(main, registry, pool);
     participant_t bob(main, registry, pool);
@@ -566,39 +567,129 @@ TEST_CASE("watching something here leaves the room alone and returning catches u
                                           alice.m_player.position() > 0.5; },
                        std::chrono::seconds(8), tick_all));
 
-    media_item_t side;
-    side.m_id = "side";
-    side.m_source = "fake";
-    side.m_locator = "fake:side";
-    side.m_duration = 600;
-    bob.m_controller.set_override(side);
+    const int loads = bob.m_player.m_loads;
+    bob.m_controller.set_background(true, time::steady_us());
     REQUIRE(pump_until(main, [&] {
-        const auto r = fake->resolved();
         const auto* status = alice.m_room.status_of(bob.m_room.member_id());
-        return std::ranges::find(r, "fake:side") != r.end() && bob.m_player.playing() && status && status->m_away;
+        return status && status->m_away;
     }, std::chrono::seconds(8), tick_all));
+    CHECK(bob.m_controller.away());
+    CHECK(bob.m_player.playing());
+    CHECK_FALSE(bob.m_player.status().m_video_enabled);
     const int64_t revision = alice.m_room.room().m_playback.m_revision;
-    // Пауза и перемотка у себя относятся к подменённому элементу и в комнату не уходят.
+    // Пауза и перемотка (пробел, щелчок, горячие клавиши) в это время в комнату не уходят.
     bob.m_controller.toggle_pause();
     bob.m_controller.seek(300.0);
     pump_until(main, [] { return false; }, std::chrono::milliseconds(1500), tick_all);
     CHECK(alice.m_room.room().m_playback.m_revision == revision);
     CHECK(alice.m_player.playing());
     CHECK(bob.m_player.playing());
-    const double room_before = alice.m_player.position();
-    CHECK(room_before > 2.0);
+    CHECK(std::abs(alice.m_player.position() - bob.m_player.position()) < 0.15);
 
-    bob.m_controller.set_override(std::nullopt);
+    // Команды комнаты от других участников плеер в фоне выполняет: он остаётся на общей шкале.
+    alice.m_controller.seek(120.0);
     REQUIRE(pump_until(main, [&] {
-        const auto* status = alice.m_room.status_of(bob.m_room.member_id());
-        return bob.m_player.playing() && bob.m_controller.phase() == client::local_phase_t::ready && status &&
-               !status->m_away;
+        return alice.m_player.playing() && bob.m_player.playing() && alice.m_player.position() > 120.0 &&
+               bob.m_player.position() > 120.0;
     }, std::chrono::seconds(8), tick_all));
     pump_until(main, [] { return false; }, std::chrono::milliseconds(1500), tick_all);
-    // Боб вернулся к той же шкале, а не к началу или к позиции подменённого элемента.
-    CHECK(alice.m_player.position() > room_before);
     CHECK(std::abs(alice.m_player.position() - bob.m_player.position()) < 0.15);
-    CHECK(alice.m_room.room().m_playback.m_revision == revision);
+    const int64_t room_revision = alice.m_room.room().m_playback.m_revision;
+
+    bob.m_controller.set_background(false, time::steady_us());
+    REQUIRE(pump_until(main, [&] {
+        const auto* status = alice.m_room.status_of(bob.m_room.member_id());
+        return status && !status->m_away;
+    }, std::chrono::seconds(8), tick_all));
+    pump_until(main, [] { return false; }, std::chrono::milliseconds(500), tick_all);
+    // Сеанс тот же: ни одной новой загрузки, видео снова включено, расхождение с комнатой прежнее.
+    CHECK(bob.m_player.m_loads == loads);
+    CHECK(bob.m_player.status().m_video_enabled);
+    CHECK(bob.m_controller.phase() == client::local_phase_t::ready);
+    CHECK(std::abs(alice.m_player.position() - bob.m_player.position()) < 0.15);
+    CHECK(alice.m_room.room().m_playback.m_revision == room_revision);
+
+    alice.m_room.disconnect();
+    bob.m_room.disconnect();
+    main.drain();
+    server_io.run_sync([&] { server->stop(); });
+    pump_until(main, [] { return false; }, std::chrono::milliseconds(100));
+    server_io.run_sync([&] { server.reset(); });
+}
+
+// Комната показывает эфир, а участник открыл этот же эфир плиткой: плеер комнаты его не загружает
+// (один поток эфира не читают два плеера, у автора нет второй подписки) и сразу отпускает уже
+// загруженный. Когда плитку закрывают, плеер комнаты снова играет элемент комнаты.
+TEST_CASE("a room broadcast that is open here as a tile is not played twice") {
+    task_queue_t main;
+    io_thread_t server_io;
+    io_thread_t client_io;
+    server::server_config_t config;
+    config.m_listen_address = "127.0.0.1";
+    config.m_port = 0;
+    std::unique_ptr<server::ws_server_t> server;
+    uint16_t port = 0;
+    server_io.run_sync([&] {
+        server = std::make_unique<server::ws_server_t>(server_io.io(), config);
+        port = server->start();
+    });
+    REQUIRE(port != 0);
+    const std::string url = "ws://127.0.0.1:" + std::to_string(port) + "/ws";
+
+    worker_pool_t pool(2);
+    media::source_registry_t registry;
+    registry.add(std::make_unique<fake_source_t>());
+    participant_t alice(main, registry, pool);
+    participant_t bob(main, registry, pool);
+    const auto tick_all = [&] {
+        alice.tick();
+        bob.tick();
+    };
+    for (auto* p : {&alice, &bob}) {
+        p->m_room.connect(url, [&](client::transport_t::callbacks_t cb) {
+            return client::make_ws_transport(client_io.io(), main, url, std::nullopt, std::move(cb));
+        }, p == &alice ? "Alice" : "Bob");
+    }
+    alice.m_room.create_room({});
+    REQUIRE(pump_until(main, [&] { return alice.m_room.in_room(); }, std::chrono::seconds(5), tick_all));
+    bob.m_room.join_room(alice.m_room.room().m_room_id, {});
+    REQUIRE(pump_until(main, [&] { return bob.m_room.in_room() && bob.m_room.clock_synced(); },
+                       std::chrono::seconds(5), tick_all));
+
+    // Элемент с локатором эфира; источник — имитация, чтобы не поднимать транспорт трансляций.
+    media_item_t stream;
+    stream.m_source = "fake";
+    stream.m_locator = protocol::live_locator("s1");
+    stream.m_duration = 600;
+    alice.m_room.queue_add({stream}, "end");
+    REQUIRE(pump_until(main, [&] { return alice.m_player.playing() && bob.m_player.playing(); },
+                       std::chrono::seconds(8), tick_all));
+    const int loads = bob.m_player.m_loads;
+
+    // Другой эфир плиткой — элемент комнаты не трогается.
+    bob.m_controller.set_local_streams({"s2"});
+    CHECK_FALSE(bob.m_controller.yielded());
+    CHECK(bob.m_player.status().m_has_media);
+
+    // Тот же эфир плиткой: плеер комнаты отпускает его сразу, в том же вызове.
+    bob.m_controller.set_local_streams({"s2", "s1"});
+    CHECK(bob.m_controller.yielded());
+    CHECK(bob.m_controller.away());
+    CHECK_FALSE(bob.m_player.status().m_has_media);
+    REQUIRE(pump_until(main, [&] {
+        const auto* status = alice.m_room.status_of(bob.m_room.member_id());
+        return status && status->m_away;
+    }, std::chrono::seconds(8), tick_all));
+    CHECK_FALSE(bob.m_player.status().m_has_media);
+    CHECK(bob.m_player.m_loads == loads);
+    CHECK(alice.m_player.playing());
+
+    bob.m_controller.set_local_streams({});
+    REQUIRE(pump_until(main, [&] {
+        const auto* status = alice.m_room.status_of(bob.m_room.member_id());
+        return bob.m_player.playing() && status && !status->m_away;
+    }, std::chrono::seconds(8), tick_all));
+    CHECK(bob.m_player.m_loads == loads + 1);
 
     alice.m_room.disconnect();
     bob.m_room.disconnect();

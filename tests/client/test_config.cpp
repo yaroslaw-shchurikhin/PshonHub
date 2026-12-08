@@ -22,6 +22,27 @@ TEST_CASE("settings round trip and tolerance") {
     REQUIRE(restored.m_recent_rooms.size() == 1);
     CHECK(restored.m_recent_rooms[0].m_token == "tok");
     CHECK(restored.m_pip_window.m_width == 480);
+    CHECK(restored.m_broadcast_layout == "grid");
+    CHECK(restored.m_broadcast_places.empty());
+
+    // Свободная раскладка «Эфиров»: режим и места плиток по слотам.
+    s.m_broadcast_layout = "free";
+    s.m_broadcast_places = {{"shared", 0.25f, 0.5f, 0.5f, 0.5f, 7}, {"broadcast-1", 0, 0, 0.4f, 0.3f, 3}};
+    const auto with_places = config::deserialize(config::serialize(s));
+    CHECK(with_places.m_broadcast_layout == "free");
+    REQUIRE(with_places.m_broadcast_places.size() == 2);
+    CHECK(with_places.m_broadcast_places[0].m_slot == "shared");
+    CHECK(with_places.m_broadcast_places[0].m_x == doctest::Approx(0.25f));
+    CHECK(with_places.m_broadcast_places[0].m_z == 7);
+    CHECK(with_places.m_broadcast_places[1].m_h == doctest::Approx(0.3f));
+    const auto bad_places = config::deserialize(
+        R"({"broadcast_layout":"spiral","broadcast_places":[{"slot":"shared","x":0.9,"y":-1,"w":0.5,"h":2},)"
+        R"({"slot":"","w":0.5,"h":0.5},{"slot":"broadcast-1","w":0,"h":0.5},"junk"]})");
+    CHECK(bad_places.m_broadcast_layout == "grid");
+    REQUIRE(bad_places.m_broadcast_places.size() == 1);
+    CHECK(bad_places.m_broadcast_places[0].m_x + bad_places.m_broadcast_places[0].m_w <= 1.0f);
+    CHECK(bad_places.m_broadcast_places[0].m_y == doctest::Approx(0.0f));
+    CHECK(bad_places.m_broadcast_places[0].m_h == doctest::Approx(1.0f));
 
     const auto broken = config::deserialize(R"({"volume":"loud","pip_opacity":5,"theme":"light","ui_scale":-3})");
     CHECK(broken.m_volume == doctest::Approx(80));

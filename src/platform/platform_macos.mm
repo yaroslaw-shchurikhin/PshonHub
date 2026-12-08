@@ -34,6 +34,25 @@ void configure_pip_window(SDL_Window* window, bool always_on_top) {
     [ns_window setHidesOnDeactivate:NO];
 }
 
+bool set_window_on_top(SDL_Window* window, bool on_top) {
+    SDL_SetWindowAlwaysOnTop(window, on_top);
+    const SDL_PropertiesID props = SDL_GetWindowProperties(window);
+    NSWindow* ns_window = (__bridge NSWindow*)SDL_GetPointerProperty(props, SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);
+    if (!ns_window) {
+        return false;
+    }
+    // Только уровень окна: у окна эфира с рамкой есть полноэкранный режим (FullScreenPrimary), и
+    // FullScreenAuxiliary, как у PiP, с ним несовместим.
+    [ns_window setLevel:on_top ? NSFloatingWindowLevel : NSNormalWindowLevel];
+    return true;
+}
+
+bool window_on_top(SDL_Window* window) {
+    const SDL_PropertiesID props = SDL_GetWindowProperties(window);
+    NSWindow* ns_window = (__bridge NSWindow*)SDL_GetPointerProperty(props, SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);
+    return ns_window && [ns_window level] >= NSFloatingWindowLevel;
+}
+
 namespace {
 
 // Carbon RegisterEventHotKey не требует разрешений «Универсального доступа».

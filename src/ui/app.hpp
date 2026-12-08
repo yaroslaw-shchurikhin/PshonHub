@@ -1,6 +1,8 @@
 #pragma once
 
 #include "client/asset_service.hpp"
+#include "client/broadcast_layout.hpp"
+#include "client/broadcast_watches.hpp"
 #if PH_HAVE_LIVE
 #include "client/live_service.hpp"
 #endif
@@ -103,13 +105,40 @@ public:
     // false — действие сейчас недоступно, ничего не отправлено.
     bool run_stream_action(client::stream_action_t action, const std::string& stream_id);
     client::stream_action_state_t stream_action_state(client::stream_action_t action, const std::string& stream_id) const;
-    // Одиночный просмотр (этап 1): эфир заменяет у себя воспроизведение комнаты через
-    // playback_controller_t::set_override; stop_watching_here снимает замену, и плеер
-    // возвращается к элементу и позиции комнаты.
-    void watch_stream_here(const std::string& stream_id);
-    void stop_watching_here();
-    // Поставить трансляцию в очередь комнаты и включить её (для всех).
-    void play_stream_for_all(const std::string& stream_id);
+    // Эфиры, открытые у себя (до двух, у каждого свой плеер).
+    client::broadcast_watches_t& broadcasts() { return *m_broadcasts; }
+    const client::broadcast_watches_t& broadcasts() const { return *m_broadcasts; }
+    bool watching_broadcasts() const { return !m_broadcasts->empty(); }
+    // Раскладка раздела «Эфиры» у себя: плитки эфиров и общего видео по их id (tile_id_t), режим,
+    // главная плитка. Меняет только место плиток и звук общего видео у себя; сеанс воспроизведения
+    // комнаты, её шкала и раскладки других участников от неё не зависят.
+    client::broadcast_layout_t& broadcast_layout() { return m_layout; }
+    const client::broadcast_layout_t& broadcast_layout() const { return m_layout; }
+    // Режим раскладки «Эфиров» у себя (сетка, главный кадр, свободно); сохраняется в настройках.
+    void set_broadcast_layout_mode(client::broadcast_layout_mode_t mode);
+    // Записать режим и свободные места плиток (по слотам) в настройки: после перетаскивания,
+    // изменения размера, подъёма плитки и смены режима. Просмотры и комната не затрагиваются.
+    void save_broadcast_layout();
+    // Плитка общего видео: тот же плеер комнаты (playback_controller_t), а не второй. Добавление и
+    // удаление — только у себя: элемент не перезагружается, команды комнате не уходят.
+    void add_shared_tile();
+    void remove_shared_tile();
+    void set_shared_tile_muted(bool muted);
+    // Комната «в фоне»: в раскладке «Эфиров» есть плитка эфира, а плитки общего видео нет (эфиры только
+    // в отдельных окнах комнату в фон не уводят). Плеер комнаты держит элемент
+    // на её шкале без видео и звука, участник для комнаты «отошёл» (playback_controller_t::set_background).
+    bool room_in_background() const { return m_playback->background(); }
+    // Звук плеера комнаты выключен у себя: общий звук или звук плитки общего видео.
+    bool room_muted() const { return m_settings.m_muted || m_layout.shared_muted(); }
+    // Закрыть все эфиры у себя и вернуться к воспроизведению комнаты (её текущему элементу и позиции).
+    void return_to_room();
+    // Отдельные окна эфиров. Меняется только место показа: тот же просмотр, плеер и поток (подписка на
+    // эфир не повторяется). Окна создаёт и закрывает оконный слой по broadcast_layout().m_detached.
+    // detach — вынести плитку эфира в отдельное окно; return_broadcast — вернуть её в раскладку
+    // комнаты на прежнее место; close_detached — окно закрыли: эфир у себя закрывается («Не смотреть»).
+    bool detach_broadcast(uint64_t watch);
+    bool return_broadcast(uint64_t watch);
+    void close_detached(uint64_t watch);
     thumbnail_cache_t& thumbnails() { return *m_thumbnails; }
     const paths_t& paths() const { return m_paths; }
 
@@ -181,6 +210,14 @@ public:
     bool exit_requested() const { return m_exit_requested; }
 
 private:
+    void watch_stream_here(const std::string& stream_id);
+    void play_stream_for_all(const std::string& stream_id);
+    void update_broadcasts(int64_t now_us);
+    // Плеер комнаты следует за раскладкой и просмотрами: в фоне ли он, какие эфиры уступает плиткам,
+    // выключен ли его звук. Вызывается после каждого изменения и на каждом шаге.
+    void update_room_presence(int64_t now_us);
+    void restore_broadcast_layout();
+    void apply_room_audio();
     void add_instantly(const std::string& input, media_item_t placeholder, std::string_view mode);
     void build_services(bool null_audio);
     void update_asset_endpoint();
@@ -207,9 +244,13 @@ private:
     std::shared_ptr<tools::ytdlp_t> m_ytdlp;
     media::source_registry_t m_registry;
     std::unique_ptr<player::mpv_player_t> m_player;
+    player::mpv_config_t m_mpv_config;
     std::unique_ptr<client::media_service_t> m_media;
     std::unique_ptr<client::room_client_t> m_room;
     std::unique_ptr<client::playback_controller_t> m_playback;
+    std::unique_ptr<client::broadcast_watches_t> m_broadcasts;
+    client::broadcast_layout_t m_layout;
+    std::optional<bool> m_room_muted_applied; // последнее значение, отправленное плееру комнаты
 #if PH_HAVE_LIVE
     std::unique_ptr<client::live_service_t> m_live;
 #endif

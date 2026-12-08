@@ -52,6 +52,10 @@ void geometry_from_json(const json& j, window_geometry_t& g) {
 } // namespace
 
 std::string serialize(const settings_t& s) {
+    json places = json::array();
+    for (const auto& p : s.m_broadcast_places) {
+        places.push_back({{"slot", p.m_slot}, {"x", p.m_x}, {"y", p.m_y}, {"w", p.m_w}, {"h", p.m_h}, {"z", p.m_z}});
+    }
     json recent = json::array();
     for (const auto& r : s.m_recent_rooms) {
         recent.push_back({{"server", r.m_server},
@@ -106,6 +110,8 @@ std::string serialize(const settings_t& s) {
         {"live_audio_kbps", s.m_live_audio_kbps},
         {"live_cursor", s.m_live_cursor},
         {"live_relay_only", s.m_live_relay_only},
+        {"broadcast_layout", s.m_broadcast_layout},
+        {"broadcast_places", places},
         {"update_check_automatically", s.m_update_check_automatically},
         {"update_download_automatically", s.m_update_download_automatically},
     };
@@ -185,6 +191,35 @@ settings_t deserialize(std::string_view text) {
     s.m_live_height = std::clamp(s.m_live_height, 0, 4320);
     s.m_live_bitrate_kbps = std::clamp(s.m_live_bitrate_kbps, 0, 500'000);
     s.m_live_audio_kbps = std::clamp(s.m_live_audio_kbps, 32, 510);
+    read(j, "broadcast_layout", s.m_broadcast_layout);
+    if (s.m_broadcast_layout != "grid" && s.m_broadcast_layout != "focus" && s.m_broadcast_layout != "free") {
+        s.m_broadcast_layout = "grid";
+    }
+    if (const auto it = j.find("broadcast_places"); it != j.end() && it->is_array()) {
+        // Слотов немного (общее видео и эфиры); лишнее и неверное отбрасывается.
+        constexpr size_t k_max_places = 16;
+        constexpr size_t k_max_slot = 32;
+        for (const auto& item : *it) {
+            if (!item.is_object() || s.m_broadcast_places.size() >= k_max_places) {
+                continue;
+            }
+            tile_place_t place;
+            read(item, "slot", place.m_slot);
+            read(item, "x", place.m_x);
+            read(item, "y", place.m_y);
+            read(item, "w", place.m_w);
+            read(item, "h", place.m_h);
+            read(item, "z", place.m_z);
+            if (place.m_slot.empty() || place.m_slot.size() > k_max_slot || place.m_w <= 0 || place.m_h <= 0) {
+                continue;
+            }
+            place.m_w = std::min(place.m_w, 1.0f);
+            place.m_h = std::min(place.m_h, 1.0f);
+            place.m_x = std::clamp(place.m_x, 0.0f, 1.0f - place.m_w);
+            place.m_y = std::clamp(place.m_y, 0.0f, 1.0f - place.m_h);
+            s.m_broadcast_places.push_back(std::move(place));
+        }
+    }
     if (const auto it = j.find("main_window"); it != j.end()) {
         geometry_from_json(*it, s.m_main_window);
     }

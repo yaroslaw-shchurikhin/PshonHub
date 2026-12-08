@@ -16,7 +16,7 @@ stream_action_context_t viewer() {
 } // namespace
 
 TEST_CASE("stream actions: nothing without live support or for an unknown stream") {
-    for (const auto action : {stream_action_t::watch_here, stream_action_t::return_to_room, stream_action_t::show_to_all,
+    for (const auto action : {stream_action_t::watch_here, stream_action_t::stop_watching, stream_action_t::show_to_all,
                               stream_action_t::stop}) {
         auto c = viewer();
         c.m_can_edit_queue = true;
@@ -29,13 +29,13 @@ TEST_CASE("stream actions: nothing without live support or for an unknown stream
     }
 }
 
-TEST_CASE("stream actions: watch here and return to room swap places") {
+TEST_CASE("stream actions: watch here and stop watching swap places") {
     auto c = viewer();
     CHECK(stream_action_state(stream_action_t::watch_here, c).m_enabled);
-    CHECK_FALSE(stream_action_state(stream_action_t::return_to_room, c).m_visible);
+    CHECK_FALSE(stream_action_state(stream_action_t::stop_watching, c).m_visible);
     c.m_watching_here = true;
     CHECK_FALSE(stream_action_state(stream_action_t::watch_here, c).m_visible);
-    CHECK(stream_action_state(stream_action_t::return_to_room, c).m_enabled);
+    CHECK(stream_action_state(stream_action_t::stop_watching, c).m_enabled);
     // Свой эфир у себя не открывается.
     auto own = viewer();
     own.m_own = true;
@@ -61,4 +61,16 @@ TEST_CASE("stream actions: only the room owner stops someone else's stream") {
     CHECK(stream_action_state(stream_action_t::stop, c).m_enabled);
     c.m_own = true; // свой — кнопкой своего эфира
     CHECK_FALSE(stream_action_state(stream_action_t::stop, c).m_visible);
+}
+
+TEST_CASE("stream actions: a third stream cannot be opened while two are open here") {
+    auto c = viewer();
+    c.m_watch_slot_free = false;
+    const auto full = stream_action_state(stream_action_t::watch_here, c);
+    CHECK(full.m_visible);
+    CHECK_FALSE(full.m_enabled);
+    CHECK(full.m_reason != nullptr);
+    // Уже открытый эфир закрывается и при заполненных местах.
+    c.m_watching_here = true;
+    CHECK(stream_action_state(stream_action_t::stop_watching, c).m_enabled);
 }

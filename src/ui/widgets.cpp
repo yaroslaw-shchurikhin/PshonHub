@@ -100,6 +100,22 @@ icon_source_t icon_source(icon_t icon) {
     case icon_t::log_out: return {"M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4 M16 17L21 12L16 7 M21 12L9 12"};
     case icon_t::alert: return {"O12 12 10 M12 8L12 12 M12 16L12.01 16"};
     case icon_t::wide: return {"R2 6 20 12 2"}; // rectangle-horizontal
+    case icon_t::layout_grid: return {"R3 3 7 7 1 R14 3 7 7 1 R14 14 7 7 1 R3 14 7 7 1"}; // layout-grid
+    case icon_t::layout_focus: return {"R3 3 18 18 2 M3 9h18 M9 21V9"};                  // panels-top-left
+    case icon_t::make_main:                                                               // focus
+        return {"O12 12 3 M3 7V5a2 2 0 0 1 2-2h2 M17 3h2a2 2 0 0 1 2 2v2 M21 17v2a2 2 0 0 1-2 2h-2 M7 21H5a2 2 0 0 1-2-2v-2"};
+    case icon_t::film: // film
+        return {"R3 3 18 18 2 M7 3v18 M3 7.5h4 M3 12h18 M3 16.5h4 M17 3v18 M17 7.5h4 M17 16.5h4"};
+    case icon_t::move: // move
+        return {"M12 2L12 22 M2 12L22 12 M9 5L12 2L15 5 M9 19L12 22L15 19 M5 9L2 12L5 15 M19 9L22 12L19 15"};
+    case icon_t::resize: return {"M11 19H5v-6 M13 5h6v6 M19 5L5 19"}; // move-diagonal
+    case icon_t::detach: // external-link
+        return {"M15 3h6v6 M10 14L21 3 M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"};
+    case icon_t::pin: // pin
+        return {"M12 17v5 M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 "
+                "1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 "
+                "1 1 0 0 1 1 1z"};
+    case icon_t::return_to_room: return {"M20 4v7a4 4 0 0 1-4 4H4 M9 10l-5 5 5 5"}; // corner-down-left
     case icon_t::count_: break;
     }
     return {};

@@ -829,9 +829,16 @@ void draw_placeholder(app_t& app, main_ui_state_t& state, ImVec2 min, ImVec2 max
     const ImVec2 center((min.x + max.x) * 0.5f, (min.y + max.y) * 0.5f);
     auto& pb = app.playback();
     std::string text;
-    const bool has_item = app.room().current_item() || pb.override_item();
+    const bool has_item = app.room().current_item() != nullptr;
     const std::string live_text = live_placeholder_text(app);
-    if (state.m_in_pip) {
+    // Комната в фоне (эфиры у себя без плитки общего видео) или её эфир уже открыт плиткой.
+    const bool away = pb.away();
+    if (pb.background()) {
+        // Плеер комнаты остаётся на её шкале без видео и звука: возврат — сразу к текущей позиции.
+        text = "Вы смотрите эфиры у себя. Комната продолжает без вас";
+    } else if (away) {
+        text = "Комната показывает эфир, который открыт у вас плиткой в «Эфирах»";
+    } else if (state.m_in_pip) {
         text = "Видео воспроизводится в окне «картинка в картинке»";
     } else if (!live_text.empty() && pb.phase() != client::local_phase_t::error) {
         text = live_text;
@@ -844,7 +851,7 @@ void draw_placeholder(app_t& app, main_ui_state_t& state, ImVec2 min, ImVec2 max
     } else {
         text = "Загрузка…";
     }
-    const bool loading = !state.m_in_pip && has_item &&
+    const bool loading = !state.m_in_pip && !away && has_item &&
                          (pb.phase() == client::local_phase_t::resolving || pb.phase() == client::local_phase_t::loading);
     if (loading) {
         const float r = scaled(tok::spinner_lg);
@@ -861,7 +868,20 @@ void draw_placeholder(app_t& app, main_ui_state_t& state, ImVec2 min, ImVec2 max
     ImGui::TextWrapped("%s", text.c_str());
     ImGui::PopStyleColor();
     ImGui::PopTextWrapPos();
-    if (pb.phase() == client::local_phase_t::error && !state.m_in_pip) {
+    if (away && !state.m_fullscreen) {
+        // Две кнопки рядом: вернуться к комнате (эфиры у себя закрываются) или перейти к ним.
+        const float w = scaled(tok::button_w_lg);
+        const float gap = scaled(tok::space_sm);
+        ImGui::SetCursorScreenPos(ImVec2(center.x - w - gap * 0.5f, center.y + ts.y * 0.5f + scaled(tok::space_md)));
+        if (ImGui::Button("Вернуться к комнате", ImVec2(w, 0))) {
+            app.return_to_room();
+        }
+        ImGui::SetItemTooltip("Закрыть эфиры у себя и продолжить с комнатой с её текущего места");
+        ImGui::SameLine(0, gap);
+        if (ImGui::Button("Открыть эфиры", ImVec2(w, 0))) {
+            state.m_section = room_section_t::streams;
+        }
+    } else if (pb.phase() == client::local_phase_t::error && !state.m_in_pip) {
         ImGui::SetCursorScreenPos(ImVec2(center.x - scaled(tok::button_w) * 0.5f, center.y + ts.y + scaled(tok::space_md)));
         if (ImGui::Button("Повторить", ImVec2(scaled(tok::button_w), 0))) {
             pb.retry();
@@ -955,7 +975,7 @@ void draw_controls(app_t& app, main_ui_state_t& state, window_requests_t& reques
     const auto& st = app.player().status();
     const palette_t& p = palette();
     const bool control = room.can_control();
-    const bool away = pb.override_item().has_value(); // смотрим трансляцию у себя, не комнату
+    const bool away = app.playback().away(); // комната в фоне или её эфир открыт плиткой: команды не уходят
     const bool has_item = room.current_item() != nullptr && !away;
     const int64_t now_us = time::steady_us();
     const double position = pb.display_position(now_us);
@@ -1040,7 +1060,7 @@ void draw_controls(app_t& app, main_ui_state_t& state, window_requests_t& reques
     // Громкость: ползунок выдвигается при наведении и сдвигает время вправо, не задевая правый блок.
     auto& settings = app.settings();
     const auto vol = volume_control("##volume", settings.m_volume,
-                                    {.m_max = 130.0, .m_muted = settings.m_muted, .m_on_overlay = overlay,
+                                    {.m_max = 130.0, .m_muted = app.room_muted(), .m_on_overlay = overlay,
                                      .m_tooltip = "Звук (M), колесо — громкость"});
     if (vol.m_toggle_mute) {
         app.toggle_mute();
@@ -1054,7 +1074,7 @@ void draw_controls(app_t& app, main_ui_state_t& state, window_requests_t& reques
     if (live) {
         ImGui::SetCursorPosY(row_y);
         const ImVec2 pos = ImGui::GetCursorScreenPos();
-        const char* label = away ? "В эфире · только у вас" : "В эфире";
+        const char* label = "В эфире";
         const float r = scaled(tok::dot_r);
         ImGui::Dummy(ImVec2(r * 2 + scaled(tok::space_sm) + text_w(label), row_h));
         ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -1068,13 +1088,6 @@ void draw_controls(app_t& app, main_ui_state_t& state, window_requests_t& reques
             pb.return_to_live();
         }
         ImGui::SetItemTooltip("Догнать прямой эфир");
-        if (away) {
-            ImGui::SameLine(0, scaled(tok::space_sm));
-            ImGui::SetCursorPosY(btn_y);
-            if (ImGui::Button("Вернуться к комнате")) {
-                app.stop_watching_here();
-            }
-        }
     } else if (!hide_time) {
         ImGui::SetCursorPosY(row_y);
         time_readout(position, duration, color(text_col), row_h);
@@ -1087,7 +1100,7 @@ void draw_controls(app_t& app, main_ui_state_t& state, window_requests_t& reques
     const float after = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x + scaled(tok::space_md);
     ImGui::SameLine(std::max(after, ImGui::GetCursorStartPos().x + content_w - right_w));
     ImGui::SetCursorPosY(btn_y);
-    const bool stream_disabled = !has_item && !away;
+    const bool stream_disabled = !has_item;
     if (icon_button("##stream_menu", icon_t::sliders,
                     opts("Параметры видео: качество, скорость, субтитры", stream_disabled, "Нет видео"))) {
         ImGui::OpenPopup("##stream_popup");
@@ -1173,8 +1186,9 @@ void draw_video_area(app_t& app, main_ui_state_t& state, const video_frame_t& fr
     const float fb_scale = ImGui::GetIO().DisplayFramebufferScale.x;
     requests.m_video_size_px = ImVec2(std::round(size.x * fb_scale), std::round(size.y * fb_scale));
 
+    // В фоне видео комнаты не декодируется: последний кадр в текстуре был бы стоп-кадром.
     const bool showing_video = frame.m_valid && !state.m_in_pip && app.player().status().m_has_media &&
-                               app.playback().phase() == client::local_phase_t::ready;
+                               app.playback().phase() == client::local_phase_t::ready && !app.playback().away();
     if (showing_video) {
         // mpv рендерит в FBO с FLIP_Y=0, что уже совпадает с порядком строк ImGui.
         ImGui::GetWindowDrawList()->AddImageRounded(ImTextureRef(frame.m_texture), min, max, ImVec2(0, 0), ImVec2(1, 1),
@@ -1182,7 +1196,7 @@ void draw_video_area(app_t& app, main_ui_state_t& state, const video_frame_t& fr
     } else {
         draw_placeholder(app, state, min, max);
     }
-    if (app.settings().m_show_diagnostics && (app.room().current_item() || app.playback().override_item())) {
+    if (app.settings().m_show_diagnostics && app.room().current_item() && !app.playback().away()) {
         draw_diagnostics(app, min);
     }
 
@@ -1828,7 +1842,7 @@ void draw_members_tab(app_t& app, main_ui_state_t& state) {
 
         std::string meta = member.m_companion ? "расширение браузера"
                            : !member.m_connected      ? "нет связи"
-                           : status && status->m_away ? "смотрит трансляцию"
+                           : status && status->m_away ? "смотрит эфиры у себя"
                                                       : state_label(ms);
         if (status && member.m_connected && status->m_rtt_ms > 0) {
             meta += std::format(" · {} мс", status->m_rtt_ms);
@@ -2428,11 +2442,9 @@ float watch_meta_height() {
 }
 
 // Блок под видео раздела «Смотреть вместе»: перемотка и кнопки, затем название видео и автор.
-// Пока у себя открыт эфир (одиночный просмотр), плеер показывает его, и подпись — его название.
 void draw_watch_controls(app_t& app, main_ui_state_t& state, window_requests_t& requests, float width, float height,
                          bool show_meta) {
-    const auto& over = app.playback().override_item();
-    const media_item_t* item = over ? &*over : app.room().current_item();
+    const media_item_t* item = app.room().current_item();
     begin_controls_block(width, height);
     draw_controls(app, state, requests, false, true);
     if (item && show_meta) {
@@ -2561,12 +2573,11 @@ void draw_watch_section(app_t& app, main_ui_state_t& state, const video_frame_t&
     draw_sidebar(app, state, ImVec2(sidebar_w, body.y));
 }
 
-// «Эфиры»: ряд своего эфира, сцена и панель со списком эфиров. Этап 1 — одиночный просмотр:
-// сцена показывает эфир, открытый у себя (тот же плеер и те же элементы управления), иначе —
-// подсказку. Раздел ничего не запускает сам: эфир открывается только действием в списке.
+// «Эфиры»: ряд своего эфира и раскладки, сцена и панель со списком эфиров. Сцена показывает эфиры,
+// открытые у себя (плитки по раскладке), иначе — подсказку. Раздел ничего не запускает сам: эфир
+// открывается только действием в списке.
 void draw_streams_section(app_t& app, main_ui_state_t& state, const video_frame_t& frame, window_requests_t& requests,
                           ImVec2 body) {
-    const palette_t& p = palette();
     const float gap = scaled(tok::space_lg);
     const float sidebar_w = sidebar_width(body.x);
     const float left_w = body.x - sidebar_w - gap;
@@ -2585,51 +2596,21 @@ void draw_streams_section(app_t& app, main_ui_state_t& state, const video_frame_
     const float rest_h = std::max(1.0f, body.y - toolbar_h);
     ImGui::SetCursorPos(ImVec2(origin.x, origin.y + toolbar_h));
 
-    ImGui::BeginGroup();
-    const auto watched = client::watched_here_stream(app.playback());
-    const auto* info = watched ? app.room().stream(*watched) : nullptr;
-    if (watched) {
-        // Заголовок плитки: точка эфира, название и чей он.
-        const float header_h = scaled(tok::control_h);
-        const ImVec2 hp = ImGui::GetCursorPos();
-        push_role(text_role_t::body_strong);
-        ImGui::SetCursorPosY(hp.y + std::floor((header_h - ImGui::GetTextLineHeight()) * 0.5f));
-        status_dot(color(p.m_danger));
-        ImGui::SameLine(0, scaled(tok::space_sm));
-        const std::string owner = info ? (app.room().member(info->m_owner) ? app.room().member(info->m_owner)->m_name : std::string())
-                                       : std::string();
-        const std::string meta = owner.empty() ? std::string("только у вас") : owner + " · только у вас";
-        push_role(text_role_t::meta);
-        const float meta_w = text_w(meta);
-        ImGui::PopFont();
-        const std::string& title = info ? info->m_name : app.playback().override_item()->m_title;
-        const float title_room = std::max(0.0f, left_w - (ImGui::GetCursorPosX() - hp.x) - meta_w - scaled(tok::space_md));
-        text_ellipsis(title, std::min(text_w(title), title_room));
-        ImGui::PopFont();
-        ImGui::SameLine(0, scaled(tok::space_md));
-        push_role(text_role_t::meta);
-        ImGui::SetCursorPosY(hp.y + std::floor((header_h - ImGui::GetTextLineHeight()) * 0.5f));
-        text_ellipsis(meta, std::max(0.0f, left_w - (ImGui::GetCursorPosX() - hp.x)));
-        ImGui::PopFont();
-        ImGui::SetCursorPos(ImVec2(hp.x, hp.y + header_h));
-
-        const float controls_block = scaled(tok::space_sm) + controls_height() + controls_pad() * 2;
-        const float video_h = std::max(scaled(tok::video_min_h), rest_h - header_h - controls_block);
-        draw_video_area(app, state, frame, requests, ImVec2(left_w, video_h));
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() - ImGui::GetStyle().ItemSpacing.y + scaled(tok::space_sm));
-        begin_controls_block(left_w, rest_h - header_h - video_h - scaled(tok::space_sm));
-        draw_controls(app, state, requests, false);
-        ImGui::EndChild();
-    } else {
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-        ImGui::BeginChild("##streams_stage", ImVec2(left_w, rest_h), ImGuiChildFlags_None,
+    // Плитки — эфиры у себя и общее видео, если его добавили; без них — подсказка.
+    const bool has_tiles = !app.broadcast_layout().m_order.empty();
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    // У плиток своя подложка; подсказка без эфиров — на подложке сцены, как раньше.
+    ImGui::BeginChild("##streams_stage", ImVec2(left_w, rest_h), ImGuiChildFlags_None,
+                      (has_tiles ? ImGuiWindowFlags_NoBackground : ImGuiWindowFlags_None) |
                           ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-        ImGui::PopStyleVar();
+    ImGui::PopStyleVar();
+    if (has_tiles) {
+        draw_broadcast_stage(app, state, frame, ImVec2(left_w, rest_h), requests);
+    } else {
         const ImVec2 min = ImGui::GetWindowPos();
         draw_streams_stage_empty(app, state, min, ImVec2(min.x + left_w, min.y + rest_h));
-        ImGui::EndChild();
     }
-    ImGui::EndGroup();
+    ImGui::EndChild();
     ImGui::SameLine(0, gap);
     const float pad = scaled(tok::space_md);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad, pad));
@@ -2661,9 +2642,15 @@ void draw_room(app_t& app, main_ui_state_t& state, const video_frame_t& frame, w
 
 bool main_needs_animation(app_t& app, const main_ui_state_t& state) {
     const auto phase = app.playback().phase();
-    const bool loading = (app.room().current_item() || app.playback().override_item()) &&
+    const bool loading = app.room().current_item() &&
                          (phase == client::local_phase_t::resolving || phase == client::local_phase_t::loading);
-    return loading || live_needs_animation(app) || app.adding() || app.search().m_busy || app.deps().m_installing || app.deps().m_checking ||
+    // Индикатор загрузки на плитке эфира, который ещё не показывает кадр.
+    const bool tile_loading = state.m_section == room_section_t::streams &&
+                              std::ranges::any_of(app.broadcasts().watches(), [](const auto& w) {
+                                  return w->phase() == client::broadcast_phase_t::starting ||
+                                         w->phase() == client::broadcast_phase_t::connecting;
+                              });
+    return loading || tile_loading || live_needs_animation(app) || app.adding() || app.search().m_busy || app.deps().m_installing || app.deps().m_checking ||
            app.background_upload().m_busy || app.backdrop().animating(ImGui::GetTime()) ||
            (state.m_fullscreen && time::steady_ms() < state.m_controls_until_ms + 50) || state.m_click_pause_at_ms != 0 ||
            app.room().state() == client::connection_state_t::reconnecting;

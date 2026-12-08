@@ -154,7 +154,7 @@ void draw_pip_window(app_t& app, pip_ui_state_t& state, const video_frame_t& fra
         auto& settings = app.settings();
         // В узком окне — только кнопка динамика, ползунок не выдвигается.
         const auto vol = volume_control("##pip_volume", settings.m_volume,
-                                        {.m_max = 130.0, .m_muted = settings.m_muted, .m_on_overlay = true,
+                                        {.m_max = 130.0, .m_muted = app.room_muted(), .m_on_overlay = true,
                                          .m_button_size = tok::pip_button,
                                          .m_slider_width = size.x > scaled(tok::pip_volume_min_w) ? tok::pip_volume_w : 0.0f,
                                          .m_tooltip = "Звук (M)"});

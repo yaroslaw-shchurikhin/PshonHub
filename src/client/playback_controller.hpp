@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace ph::client {
 
@@ -73,12 +74,19 @@ public:
     void set_audio_only(bool audio_only, int64_t now_us);
     bool audio_only() const { return m_audio_only; }
     void set_sync_config(const sync::drift_config_t& config) { m_drift.set_config(config); }
-    // Смотреть свой элемент вместо текущего элемента комнаты (прямая трансляция участника):
-    // комната о нём не знает, участник сообщает «отошёл» и не задерживает остальных. Пауза и
-    // перемотка в это время комнате не отправляются. nullopt — вернуться к комнате: следующий
-    // update() загружает текущий элемент комнаты и догоняет общую позицию.
-    void set_override(std::optional<media_item_t> item);
-    const std::optional<media_item_t>& override_item() const { return m_override; }
+    // Комната «в фоне»: участник смотрит эфиры у себя без плитки общего видео. Элемент комнаты
+    // остаётся загруженным и идёт по её шкале (сеанс не перезапускается), но видео не декодируется,
+    // участник сообщает «отошёл» и не задерживает остальных, пауза и перемотка комнате не отправляются.
+    // Звук в это время выключает app_t. false — плитка общего видео снова показывает тот же плеер.
+    void set_background(bool background, int64_t now_us);
+    bool background() const { return m_background; }
+    // Эфиры, открытые у себя плитками (id эфиров). Если элемент комнаты — один из них, плеер комнаты
+    // его не загружает (и отпускает уже загруженный сразу): один поток эфира не читают два плеера, и
+    // у автора нет второй подписки этого зрителя. Участник для комнаты в это время «отошёл».
+    void set_local_streams(std::vector<std::string> streams);
+    // Элемент комнаты — эфир, открытый у себя плиткой: плеер комнаты его не играет.
+    bool yielded() const;
+    bool away() const { return m_background || yielded(); }
 
     local_phase_t phase() const { return m_phase; }
     const std::string& error() const { return m_error; }
@@ -109,6 +117,9 @@ private:
     void schedule_retry(int64_t now_us, const std::string& reason);
     void prefetch_next();
     void update_feed();
+    void drop_item();
+    void apply_video(int64_t now_us);
+    bool yields(const media_item_t& item) const;
     void update_skip_segments(int64_t server_ms);
     bool is_skip_leader() const;
 
@@ -139,7 +150,8 @@ private:
     std::string m_audio_override;
     std::string m_subtitle_id;
     bool m_restart_pending = false; // ждём первого кадра после загрузки
-    std::optional<media_item_t> m_override;
+    bool m_background = false;
+    std::vector<std::string> m_local_streams;
     uint64_t m_feed_generation = 0; // загруженный поток прямой трансляции
     bool m_feed_paused = false;
     bool m_audio_only = false;

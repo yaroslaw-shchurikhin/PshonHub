@@ -53,6 +53,8 @@ window_caps_t window_caps() {
                        "положение и перехватывать глобальные клавиши. Используйте правило композитора "
                        "(например, «pin»/«keep above» для окна PshonHub PiP) или запустите с "
                        "SDL_VIDEO_DRIVER=x11 (XWayland).";
+        caps.m_always_on_top_note = "Wayland не позволяет приложению держать окно поверх остальных. Закрепите окно "
+                                    "правилом композитора («keep above») или запустите с SDL_VIDEO_DRIVER=x11";
     }
     return caps;
 }

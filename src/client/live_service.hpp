@@ -59,6 +59,9 @@ struct live_watch_diag_t {
     live::receiver_stats_t m_stats;
     double m_latency_ms = -1;
     double m_speed = 1;
+    // Перезапуски с опорного кадра из-за отставания (регулятор задержки): плеер просмотра загружает
+    // поток заново, подписка на эфир та же.
+    uint64_t m_latency_restarts = 0;
 };
 
 // Прямые трансляции в клиенте: захват и отправка своей трансляции, соединения со
@@ -98,6 +101,9 @@ public:
     void set_bitrate(int64_t bitrate);
     const live::sender_stats_t& sender_stats() const { return m_sender_stats; }
     std::vector<live_watch_diag_t> watch_diagnostics() const;
+    // Сколько запросов просмотра (stream_watch) отправлено серверу с запуска: новая подписка на эфир
+    // или переподключение. Перенос плитки между окнами его не меняет (проверяет самотест).
+    uint64_t watch_requests() const { return m_watch_requests; }
 
     // Расчёт до начала: битрейт видео по параметрам (0 в options — автоматический), бит/с.
     int64_t planned_video_bitrate(const live_start_options_t& options, int source_width, int source_height) const;
@@ -128,6 +134,7 @@ private:
     notify_t m_notify;
     backend_factory_t m_backend_factory;
     std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
+    uint64_t m_watch_requests = 0;
     std::shared_ptr<std::atomic<int64_t>> m_clock_offset = std::make_shared<std::atomic<int64_t>>(0);
     std::shared_ptr<hub_state_t> m_hub;
     live_caps_t m_caps;

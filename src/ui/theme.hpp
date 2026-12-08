@@ -104,6 +104,17 @@ inline constexpr float sidebar_compact_ratio = 0.36f;
 inline constexpr float tab_h = 44.0f;         // вкладка: иконка 20 и подпись 12
 inline constexpr float video_min_h = 120.0f;
 inline constexpr float wide_queue_min_h = 216.0f; // раскрытая очередь под плеером в широком режиме
+inline constexpr float tile_header_h = 44.0f;  // заголовок плитки эфира: точка, имя, кнопки-иконки 36
+inline constexpr float tile_free_min_w = 224.0f; // свободная раскладка: название и кнопки заголовка помещаются
+inline constexpr float tile_free_min_video_h = 72.0f; // свободная раскладка: кадр под заголовком и ручка размера
+inline constexpr float tile_grab_min = 48.0f;  // видимая часть заголовка, за которую плитку можно взять
+inline constexpr float tile_resize_handle = 28.0f; // ручка размера в углу кадра плитки (иконка 16)
+// Отдельное окно эфира (точки окна ОС): ширина по умолчанию, минимум (название и три кнопки заголовка,
+// кадр под ним) и отступ от края рабочей области экрана при первом открытии.
+inline constexpr float detached_w = 640.0f;
+inline constexpr float detached_min_w = 320.0f;
+inline constexpr float detached_min_h = 224.0f;
+inline constexpr float detached_margin = 24.0f;
 inline constexpr float statusbar_h = 28.0f;   // строка диагностики
 inline constexpr float placeholder_wrap = 520.0f;
 inline constexpr float media_row_h = 60.0f;

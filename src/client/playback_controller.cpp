@@ -1,6 +1,7 @@
 #include "client/playback_controller.hpp"
 
 #include "core/log.hpp"
+#include "protocol/codec.hpp"
 #include "core/strings.hpp"
 #include "core/time.hpp"
 
@@ -88,9 +89,6 @@ double playback_controller_t::expected_position(int64_t server_ms) const {
 }
 
 bool playback_controller_t::desired_paused(int64_t server_ms) const {
-    if (m_override) {
-        return false;
-    }
     if (m_optimistic && m_optimistic->m_paused) {
         return *m_optimistic->m_paused;
     }
@@ -348,27 +346,19 @@ void playback_controller_t::update(int64_t now_us) {
     m_player.process_events();
 
     if (!m_room.in_room()) {
-        m_override.reset();
         if (!m_item_id.empty()) {
-            m_item_id.clear();
-            m_item.reset();
-            m_request.reset();
-            m_player.stop();
-            m_phase = local_phase_t::idle;
+            drop_item();
         }
         return;
     }
-    const media_item_t* item = m_override ? &*m_override : m_room.current_item();
+    // Эфир, открытый у себя плиткой, плеер комнаты не загружает: его поток уже читает плеер плитки.
+    const media_item_t* item = m_room.current_item();
+    if (item && yields(*item)) {
+        item = nullptr;
+    }
     if (!item) {
         if (!m_item_id.empty()) {
-            m_item_id.clear();
-            m_item.reset();
-            m_request.reset();
-            if (m_resolve_cancel) {
-                m_resolve_cancel->cancel();
-            }
-            m_player.stop();
-            m_phase = local_phase_t::idle;
+            drop_item();
         }
         report_status(now_us, false);
         return;
@@ -664,7 +654,7 @@ void playback_controller_t::report_status(int64_t now_us, bool force) {
     const auto& pb = m_room.room().m_playback;
     m_diag.m_reported = state;
     const bool changed = state != m_last_reported || pb.m_revision != m_last_report_revision ||
-                         pb.m_timeline.m_item_id != m_last_report_item || m_override.has_value() != m_last_report_away;
+                         pb.m_timeline.m_item_id != m_last_report_item || away() != m_last_report_away;
     if (!force && !changed && now_us - m_last_report_us < k_report_interval_us) {
         return;
     }
@@ -678,20 +668,21 @@ void playback_controller_t::report_status(int64_t now_us, bool force) {
     if (state == member_state_t::error) {
         status.m_error = str::truncate_utf8(m_error, protocol::limits::k_max_status_error);
     }
-    status.m_away = m_override.has_value();
+    status.m_away = away();
     m_room.send_status(status);
     m_last_reported = state;
     m_last_report_revision = pb.m_revision;
     m_last_report_item = pb.m_timeline.m_item_id;
-    m_last_report_away = m_override.has_value();
+    m_last_report_away = away();
     m_last_report_us = now_us;
 }
 
 // ---- действия пользователя --------------------------------------------------------
 
 void playback_controller_t::toggle_pause() {
-    // Пока у себя открыт эфир, плеер играет не элемент комнаты: пауза ушла бы в комнату с чужой позицией.
-    if (!m_room.in_room() || !m_room.can_control() || m_item_id.empty() || m_override) {
+    // Комната в фоне или её эфир открыт плиткой: участник её сейчас не смотрит, и пауза (пробел,
+    // горячая клавиша) не должна уходить всей комнате. Команды комнате — только из «Смотреть вместе».
+    if (!m_room.in_room() || !m_room.can_control() || m_item_id.empty() || away()) {
         return;
     }
     const int64_t now = time::steady_us();
@@ -710,7 +701,7 @@ void playback_controller_t::toggle_pause() {
 }
 
 void playback_controller_t::seek(double position) {
-    if (!m_room.in_room() || !m_room.can_control() || !can_seek() || m_override) {
+    if (!m_room.in_room() || !m_room.can_control() || !can_seek() || away()) {
         return;
     }
     const double dur = duration();
@@ -782,12 +773,16 @@ void playback_controller_t::select_audio(const std::string& audio_id) {
 
 void playback_controller_t::set_audio_only(bool audio_only, int64_t now_us) {
     m_audio_only = audio_only;
-    set_video_enabled(m_window_video, now_us);
+    apply_video(now_us);
 }
 
 void playback_controller_t::set_video_enabled(bool window_video, int64_t now_us) {
     m_window_video = window_video;
-    const bool enabled = window_video && !m_audio_only;
+    apply_video(now_us);
+}
+
+void playback_controller_t::apply_video(int64_t now_us) {
+    const bool enabled = m_window_video && !m_audio_only && !m_background;
     if (m_player.status().m_video_enabled == enabled) {
         return;
     }
@@ -843,14 +838,44 @@ void playback_controller_t::update_feed() {
     }
 }
 
-void playback_controller_t::set_override(std::optional<media_item_t> item) {
-    if (item.has_value() == m_override.has_value() && (!item || item->m_id == m_override->m_id)) {
+void playback_controller_t::set_background(bool background, int64_t now_us) {
+    if (background == m_background) {
         return;
     }
-    m_override = std::move(item);
-    m_item_id.clear(); // следующий update загрузит нужный элемент
+    // Элемент не перезагружается: плеер остаётся на шкале комнаты, меняется только вывод видео
+    // и то, что сообщается комнате.
+    m_background = background;
+    apply_video(now_us);
+}
+
+void playback_controller_t::set_local_streams(std::vector<std::string> streams) {
+    m_local_streams = std::move(streams);
+    // Поток отпускается сразу, а не на следующем шаге: плитка может запросить его в этом же кадре.
+    if (m_item && yields(*m_item)) {
+        drop_item();
+    }
+}
+
+bool playback_controller_t::yields(const media_item_t& item) const {
+    if (m_local_streams.empty()) {
+        return false;
+    }
+    const auto stream = protocol::parse_live_locator(item.m_locator);
+    return stream && std::ranges::find(m_local_streams, *stream) != m_local_streams.end();
+}
+
+bool playback_controller_t::yielded() const {
+    const auto* item = m_room.in_room() ? m_room.current_item() : nullptr;
+    return item && yields(*item);
+}
+
+void playback_controller_t::drop_item() {
+    m_item_id.clear();
     m_item.reset();
     m_request.reset();
+    if (m_resolve_cancel) {
+        m_resolve_cancel->cancel();
+    }
     m_player.stop();
     m_phase = local_phase_t::idle;
 }

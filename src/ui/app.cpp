@@ -85,6 +85,7 @@ app_t::app_t(paths_t paths, std::function<void()> wakeup, bool null_audio) : m_p
     if (m_settings.m_display_name.empty()) {
         m_settings.m_display_name = std::format("Зритель {}", std::random_device{}() % 1000);
     }
+    restore_broadcast_layout();
     if (std::ifstream in(m_paths.m_data / "history.json", std::ios::binary); in) {
         const std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
         m_history = client::watch_history_t::from_json(protocol::json_t::parse(text, nullptr, false));
@@ -108,6 +109,7 @@ app_t::~app_t() {
     save_settings();
     m_room->disconnect();
     m_playback.reset();
+    m_broadcasts.reset(); // отпускает потоки эфиров до остановки live_service_t
 #if PH_HAVE_LIVE
     if (m_live) {
         m_live->shutdown();
@@ -136,14 +138,14 @@ void app_t::build_services(bool null_audio) {
         local->set_library_folders(std::move(folders));
     }
 
-    player::mpv_config_t mpv_config;
-    mpv_config.m_hwdec = m_settings.m_hwdec;
+    m_mpv_config.m_hwdec = m_settings.m_hwdec;
     if (null_audio) {
-        mpv_config.m_ao = "null";
+        m_mpv_config.m_ao = "null";
     }
-    m_player = std::make_unique<player::mpv_player_t>(mpv_config, m_wakeup);
+    m_player = std::make_unique<player::mpv_player_t>(m_mpv_config, m_wakeup);
     m_player->set_volume(m_settings.m_volume);
     m_player->set_muted(m_settings.m_muted);
+    m_room_muted_applied = m_settings.m_muted;
 
     m_media = std::make_unique<client::media_service_t>(
         m_registry, m_pool, m_queue, [this](const media::source_t& source) { return source_context(source); });
@@ -196,6 +198,16 @@ void app_t::build_services(bool null_audio) {
     hooks.m_on_error = [this](const std::string& message) { notify(message, toast_level_t::error); };
     hooks.m_on_notice = [this](const std::string& message) { notify(message, toast_level_t::info); };
     m_playback = std::make_unique<client::playback_controller_t>(*m_room, *m_player, *m_media, std::move(hooks));
+    // У каждого эфира, открытого у себя, свой mpv: свой поток, звук и кадр. Создаётся в пуле.
+    m_broadcasts = std::make_unique<client::broadcast_watches_t>(
+        *m_media, m_pool, m_queue, [config = m_mpv_config, wakeup = m_wakeup]() -> std::unique_ptr<player::player_t> {
+            auto player = std::make_unique<player::mpv_player_t>(config, wakeup);
+            if (!player->ok()) {
+                return nullptr;
+            }
+            return player;
+        });
+    m_broadcasts->set_volume(m_settings.m_volume, m_settings.m_muted);
     sync::drift_config_t drift;
     drift.m_dead_zone = m_settings.m_sync_dead_zone;
     drift.m_seek_threshold = m_settings.m_sync_seek_threshold;
@@ -226,16 +238,8 @@ void app_t::tick(int64_t now_us) {
     m_room->tick(now_us);
 #if PH_HAVE_LIVE
     m_live->tick(now_us);
-    // Смотрим трансляцию у себя, а её больше нет — возвращаемся к комнате.
-    if (const auto& over = m_playback->override_item(); over && m_room->in_room() &&
-        m_room->state() == client::connection_state_t::connected) {
-        const auto id = protocol::parse_live_locator(over->m_locator);
-        if (!id || !m_room->stream(*id)) {
-            m_playback->set_override(std::nullopt);
-            notify("Трансляция завершена", toast_level_t::info);
-        }
-    }
 #endif
+    update_broadcasts(now_us);
     // Смена роли (ключ владельца, передача прав) — сообщаем один раз.
     const bool owner = m_room->in_room() && m_room->is_owner();
     if (owner && !m_was_owner && m_room->in_room() && m_room_seen) {
@@ -257,7 +261,7 @@ void app_t::tick(int64_t now_us) {
 }
 
 int64_t app_t::next_wakeup_ms(int64_t now_us) const {
-    int64_t wake = m_playback->next_wakeup_ms(now_us);
+    int64_t wake = std::min(m_playback->next_wakeup_ms(now_us), m_broadcasts->next_wakeup_ms());
 #if PH_HAVE_LIVE
     wake = std::min(wake, m_live->next_wakeup_ms());
 #endif
@@ -580,13 +584,31 @@ void app_t::set_volume(double volume) {
     m_player->set_volume(m_settings.m_volume);
     if (m_settings.m_muted && volume > 0) {
         m_settings.m_muted = false;
-        m_player->set_muted(false);
     }
+    apply_room_audio();
+    m_broadcasts->set_volume(m_settings.m_volume, m_settings.m_muted);
 }
 
 void app_t::toggle_mute() {
-    m_settings.m_muted = !m_settings.m_muted;
-    m_player->set_muted(m_settings.m_muted);
+    // Кнопка звука плеера комнаты: если звук выключен плиткой общего видео, она его включает, а не
+    // выключает общий звук ещё и у плиток эфиров.
+    if (room_muted()) {
+        m_settings.m_muted = false;
+        m_layout.m_shared_muted = false;
+    } else {
+        m_settings.m_muted = true;
+    }
+    apply_room_audio();
+    m_broadcasts->set_volume(m_settings.m_volume, m_settings.m_muted);
+}
+
+void app_t::apply_room_audio() {
+    // Комната в фоне не звучит: участник смотрит эфиры, а не общее видео.
+    const bool muted = room_muted() || m_playback->background();
+    if (m_room_muted_applied != muted) {
+        m_room_muted_applied = muted;
+        m_player->set_muted(muted);
+    }
 }
 
 media::playback_preferences_t app_t::preferences() const {
@@ -919,7 +941,7 @@ void app_t::install_update_on_exit() {
 }
 
 client::stream_action_state_t app_t::stream_action_state(client::stream_action_t action, const std::string& stream_id) const {
-    return client::stream_action_state(action, client::stream_action_context(*m_room, *m_playback, stream_id, k_live_built));
+    return client::stream_action_state(action, client::stream_action_context(*m_room, *m_broadcasts, stream_id, k_live_built));
 }
 
 bool app_t::run_stream_action(client::stream_action_t action, const std::string& stream_id) {
@@ -928,10 +950,16 @@ bool app_t::run_stream_action(client::stream_action_t action, const std::string&
     }
     switch (action) {
     case client::stream_action_t::watch_here: watch_stream_here(stream_id); break;
-    case client::stream_action_t::return_to_room: stop_watching_here(); break;
+    case client::stream_action_t::stop_watching:
+        if (const auto* watch = m_broadcasts->find_stream(stream_id)) {
+            m_broadcasts->close(watch->id());
+        }
+        break;
     case client::stream_action_t::show_to_all: play_stream_for_all(stream_id); break;
     case client::stream_action_t::stop: m_room->stream_stop(stream_id); break;
     }
+    // Плеер комнаты уходит в фон и возвращается в том же кадре, а не на следующем шаге.
+    update_room_presence(time::steady_us());
     return true;
 }
 
@@ -940,17 +968,110 @@ void app_t::watch_stream_here(const std::string& stream_id) {
     if (!info) {
         return;
     }
-    media_item_t item;
-    item.m_id = "live:" + stream_id;
-    item.m_source = std::string(protocol::k_live_source);
-    item.m_locator = protocol::live_locator(stream_id);
-    item.m_title = info->m_name;
-    item.m_is_live = true;
-    m_playback->set_override(std::move(item));
+    // Плеер комнаты уступает эфир раньше, чем откроется поток плитки: если комната показывает этот
+    // же эфир, его поток освобождается и не читается двумя плеерами, а у автора нет второй подписки.
+    std::vector<std::string> streams{stream_id};
+    for (const auto& w : m_broadcasts->watches()) {
+        streams.push_back(w->stream_id());
+    }
+    m_playback->set_local_streams(std::move(streams));
+    m_broadcasts->open(stream_id, info->m_name);
 }
 
-void app_t::stop_watching_here() {
-    m_playback->set_override(std::nullopt);
+void app_t::return_to_room() {
+    m_broadcasts->close_all();
+    update_room_presence(time::steady_us());
+}
+
+bool app_t::detach_broadcast(uint64_t watch) {
+    if (!m_broadcasts->find(watch) || !m_layout.detach(client::tile_id_t::broadcast(watch))) {
+        return false;
+    }
+    log::info(k_log, "watch {} moved to a separate window", watch);
+    update_room_presence(time::steady_us());
+    return true;
+}
+
+bool app_t::return_broadcast(uint64_t watch) {
+    if (!m_layout.attach(client::tile_id_t::broadcast(watch))) {
+        return false;
+    }
+    log::info(k_log, "watch {} returned to the room layout", watch);
+    update_room_presence(time::steady_us());
+    return true;
+}
+
+void app_t::close_detached(uint64_t watch) {
+    if (const auto* w = m_broadcasts->find(watch)) {
+        log::info(k_log, "watch {}: separate window closed, stop watching", watch);
+        m_broadcasts->close(w->id());
+        update_room_presence(time::steady_us());
+    }
+}
+
+void app_t::add_shared_tile() {
+    m_layout.add_shared();
+    update_room_presence(time::steady_us());
+}
+
+void app_t::remove_shared_tile() {
+    m_layout.remove_shared();
+    update_room_presence(time::steady_us());
+}
+
+void app_t::set_broadcast_layout_mode(client::broadcast_layout_mode_t mode) {
+    if (m_layout.m_mode != mode) {
+        m_layout.m_mode = mode;
+        save_broadcast_layout();
+    }
+}
+
+void app_t::restore_broadcast_layout() {
+    const std::string& mode = m_settings.m_broadcast_layout;
+    m_layout.m_mode = mode == "free"    ? client::broadcast_layout_mode_t::free
+                      : mode == "focus" ? client::broadcast_layout_mode_t::focus
+                                        : client::broadcast_layout_mode_t::grid;
+    std::vector<client::free_place_t> saved;
+    for (const auto& p : m_settings.m_broadcast_places) {
+        saved.push_back({{p.m_x, p.m_y, p.m_w, p.m_h}, p.m_z, p.m_slot});
+    }
+    m_layout.restore_saved(std::move(saved));
+}
+
+void app_t::save_broadcast_layout() {
+    using mode_t = client::broadcast_layout_mode_t;
+    m_settings.m_broadcast_layout = m_layout.m_mode == mode_t::free    ? "free"
+                                    : m_layout.m_mode == mode_t::focus ? "focus"
+                                                                       : "grid";
+    m_settings.m_broadcast_places.clear();
+    for (const auto& [slot, p] : m_layout.m_saved) {
+        m_settings.m_broadcast_places.push_back({slot, p.m_rect.m_x, p.m_rect.m_y, p.m_rect.m_w, p.m_rect.m_h, p.m_z});
+    }
+    save_settings();
+}
+
+void app_t::set_shared_tile_muted(bool muted) {
+    m_layout.m_shared_muted = muted;
+    apply_room_audio();
+}
+
+void app_t::update_room_presence(int64_t now_us) {
+    const bool in_room = m_room->in_room();
+    if (!in_room) {
+        // В новой комнате плитки общего видео нет, пока её не добавят.
+        m_layout.remove_shared();
+    }
+    m_layout.sync(m_broadcasts->ids());
+    std::vector<std::string> streams;
+    for (const auto& w : m_broadcasts->watches()) {
+        streams.push_back(w->stream_id());
+    }
+    m_playback->set_local_streams(std::move(streams));
+    // Видимость плитки не управляет сеансом комнаты: без плитки при открытых эфирах плеер комнаты
+    // только уходит в фон и остаётся на её шкале, поэтому возврат плитки не перезагружает элемент.
+    // Эфиры в отдельных окнах смотрят рядом с комнатой: «Смотреть вместе» показывает её видео как обычно.
+    m_playback->set_background(in_room && m_layout.has_broadcast_tiles() && !m_layout.has_shared(), now_us);
+    apply_room_audio();
 }
 
 void app_t::play_stream_for_all(const std::string& stream_id) {
@@ -963,8 +1084,29 @@ void app_t::play_stream_for_all(const std::string& stream_id) {
     item.m_locator = protocol::live_locator(stream_id);
     item.m_title = info->m_name;
     item.m_is_live = true;
-    m_playback->set_override(std::nullopt);
+    // Эфир будет играть в общем плеере: участник возвращается к комнате (эфиры у себя закрываются).
+    return_to_room();
     add_items({item}, m_room->can_control() ? "play" : "next");
+}
+
+void app_t::update_broadcasts(int64_t now_us) {
+    if (!m_room->in_room()) {
+        m_broadcasts->close_all(); // выход из комнаты отпускает все просмотры
+    } else if (m_room->state() == client::connection_state_t::connected) {
+        // Эфира больше нет в списке комнаты — его плитка закрывается, остальные не трогаются.
+        std::vector<std::pair<uint64_t, std::string>> ended;
+        for (const auto& w : m_broadcasts->watches()) {
+            if (!m_room->stream(w->stream_id())) {
+                ended.emplace_back(w->id(), w->title());
+            }
+        }
+        for (const auto& [id, title] : ended) {
+            m_broadcasts->close(id);
+            notify(std::format("Эфир «{}» завершён", title), toast_level_t::info);
+        }
+    }
+    m_broadcasts->update(now_us);
+    update_room_presence(now_us);
 }
 
 } // namespace ph::ui

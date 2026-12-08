@@ -16,6 +16,14 @@ void configure_pip_window(SDL_Window* window, bool always_on_top) {
     SDL_SetWindowAlwaysOnTop(window, always_on_top);
 }
 
+bool set_window_on_top(SDL_Window* window, bool on_top) {
+    return SDL_SetWindowAlwaysOnTop(window, on_top);
+}
+
+bool window_on_top(SDL_Window* window) {
+    return (SDL_GetWindowFlags(window) & SDL_WINDOW_ALWAYS_ON_TOP) != 0;
+}
+
 namespace {
 
 constexpr int k_base_id = 0x5048; // 'PH'

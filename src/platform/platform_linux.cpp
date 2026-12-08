@@ -24,6 +24,17 @@ void configure_pip_window(SDL_Window* window, bool always_on_top) {
     SDL_SetWindowAlwaysOnTop(window, always_on_top);
 }
 
+bool set_window_on_top(SDL_Window* window, bool on_top) {
+    if (!window_caps().m_always_on_top) {
+        return false;
+    }
+    return SDL_SetWindowAlwaysOnTop(window, on_top);
+}
+
+bool window_on_top(SDL_Window* window) {
+    return (SDL_GetWindowFlags(window) & SDL_WINDOW_ALWAYS_ON_TOP) != 0;
+}
+
 namespace {
 
 #if defined(PH_HAVE_X11)

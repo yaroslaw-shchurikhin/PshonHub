@@ -20,6 +20,8 @@ struct window_caps_t {
     bool m_opacity = true;
     bool m_global_hotkeys = true;
     std::string m_notes;         // пояснение ограничений для настроек
+    // Коротко, почему окно нельзя держать поверх остальных (подсказка недоступной кнопки); пусто — можно.
+    std::string m_always_on_top_note;
 };
 
 // Возможности текущей оконной системы (Wayland ограничивает позиционирование и «поверх всех»).
@@ -29,6 +31,12 @@ std::string platform_name();
 // Дополнительная настройка окна PiP сверх SDL: на macOS — показ поверх
 // полноэкранных приложений и на всех рабочих столах.
 void configure_pip_window(SDL_Window* window, bool always_on_top);
+
+// Отдельное окно эфира поверх остальных окон — только это окно (у каждого окна эфира своя настройка).
+// false — система не позволила (Wayland) или вызов не удался; окно остаётся как было.
+bool set_window_on_top(SDL_Window* window, bool on_top);
+// Окно сейчас поверх остальных (по данным оконной системы, а не по запрошенному).
+bool window_on_top(SDL_Window* window);
 
 enum class hotkey_t { play_pause, toggle_pip, seek_back, seek_forward, next };
 

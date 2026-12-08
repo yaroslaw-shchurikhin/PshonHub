@@ -263,8 +263,31 @@ void draw_streams_toolbar(app_t& app, main_ui_state_t& state, float width) {
     auto* live = app.live();
     const auto live_state = live ? live->state() : client::live_state_t::idle;
     const bool running = live_state != client::live_state_t::idle;
-    // Слева — состояние своего эфира; справа — его параметры и «начать или завершить».
-    const float right_w = running ? btn * 2 + gap : btn;
+    // Слева — раскладка плиток и состояние своего эфира; справа — его параметры и «начать или завершить».
+    // Раскладка меняет только место плиток: просмотры, подписки и комната не затрагиваются.
+    auto& layout = app.broadcast_layout();
+    const auto layout_button = [&](const char* id, icon_t icon, client::broadcast_layout_mode_t mode, const char* tip) {
+        icon_button_options_t o{.m_tooltip = tip};
+        o.m_active = layout.m_mode == mode;
+        if (icon_button(id, icon, o)) {
+            app.set_broadcast_layout_mode(mode);
+        }
+    };
+    ImGui::SetCursorPos(ImVec2(x0, y));
+    layout_button("Сетка###layout_grid", icon_t::layout_grid, client::broadcast_layout_mode_t::grid,
+                  "Сетка: эфиры рядом, одинакового размера");
+    ImGui::SameLine(0, gap);
+    layout_button("Главный кадр###layout_focus", icon_t::layout_focus, client::broadcast_layout_mode_t::focus,
+                  "Раскладка с одним главным кадром");
+    ImGui::SameLine(0, gap);
+    layout_button("Свободно###layout_free", icon_t::move, client::broadcast_layout_mode_t::free,
+                  "Свободно: двигайте плитки за заголовок, размер — за уголок кадра");
+    const float layout_w = btn * 3 + gap * 2 + scaled(tok::space_md);
+    width -= layout_w;
+    ImGui::SameLine(0, scaled(tok::space_md));
+    const float text_x = ImGui::GetCursorPosX();
+    // Справа: общее видео в своей раскладке, параметры своего эфира (пока он идёт), начать или завершить.
+    const float right_w = (running ? btn * 3 + gap * 2 : btn * 2 + gap);
     if (running) {
         push_role(text_role_t::body_strong);
         center_text();
@@ -278,7 +301,7 @@ void draw_streams_toolbar(app_t& app, main_ui_state_t& state, float width) {
             text = std::format("Вы в эфире · {} · {}", viewers_text(own ? own->m_viewers.size() : 0),
                                str::format_duration(static_cast<double>(elapsed_s)));
         }
-        text_ellipsis(text, std::max(0.0f, width - right_w - scaled(tok::space_md) - (ImGui::GetCursorPosX() - x0)));
+        text_ellipsis(text, std::max(0.0f, width - right_w - scaled(tok::space_md) - (ImGui::GetCursorPosX() - text_x)));
         ImGui::PopFont();
     } else {
         push_role(text_role_t::meta);
@@ -287,7 +310,17 @@ void draw_streams_toolbar(app_t& app, main_ui_state_t& state, float width) {
                       std::max(0.0f, width - right_w - scaled(tok::space_md)));
         ImGui::PopFont();
     }
-    ImGui::SetCursorPos(ImVec2(x0 + width - right_w, y));
+    ImGui::SetCursorPos(ImVec2(text_x + width - right_w, y));
+    // Плитка общего видео — только у себя: тот же плеер комнаты, команды комнате отсюда не уходят.
+    const bool shared = layout.has_shared();
+    icon_button_options_t shared_opts{.m_tooltip = shared ? "Убрать общее видео из своей раскладки"
+                                                          : "Добавить общее видео в свою раскладку"};
+    shared_opts.m_active = shared;
+    if (icon_button(shared ? "Убрать общее видео###shared_tile" : "Добавить общее видео###shared_tile", icon_t::film,
+                    shared_opts)) {
+        shared ? app.remove_shared_tile() : app.add_shared_tile();
+    }
+    ImGui::SameLine(0, gap);
     if (running) {
         if (icon_button("##own_stream_params", icon_t::sliders, {.m_tooltip = "Параметры своего эфира"})) {
             state.m_live_open = true;
@@ -321,7 +354,10 @@ void draw_streams_stage_empty(app_t& app, main_ui_state_t& state, ImVec2 min, Im
     const auto* current = room.current_item();
     const auto room_stream = current ? protocol::parse_live_locator(current->m_locator) : std::nullopt;
     const bool any_foreign = std::ranges::any_of(room.streams(), [&](const auto& s) { return s.m_owner != room.member_id(); });
-    if (room_stream && room.stream(*room_stream)) {
+    if (!app.broadcast_layout().m_detached.empty()) {
+        // Эфиры у себя есть, но все — в отдельных окнах; комната в «Смотреть вместе» идёт как обычно.
+        text = "Ваши эфиры открыты в отдельных окнах. Вернуть эфир сюда — кнопкой в заголовке его окна";
+    } else if (room_stream && room.stream(*room_stream)) {
         text = std::format("Комната смотрит эфир «{}»", current->m_title);
         button = "Смотреть вместе";
         go_to = room_section_t::watch;
@@ -359,6 +395,487 @@ void draw_streams_stage_empty(app_t& app, main_ui_state_t& state, ImVec2 min, Im
             state.m_live_open = open_live;
         }
     }
+}
+
+namespace {
+
+enum class tile_action_t { none, toggle_sound, toggle_main, remove, detach, toggle_on_top, return_to_room };
+
+struct tile_header_t {
+    std::string m_title;
+    std::string m_tooltip;       // при наведении на название; пусто — нет
+    const char* m_subject = "";  // «этого эфира», «общего видео» — для подсказок кнопок
+    bool m_dot = false;          // точка эфира перед названием
+    bool m_muted = false;        // звук плитки выключен у себя
+    bool m_main = false;         // главная плитка в режиме focus
+    bool m_main_button = true;   // «сделать главным» (в свободной раскладке его нет)
+    bool m_removable = false;    // плитку можно убрать из своей раскладки (общее видео)
+    bool m_detachable = false;   // плитку эфира можно открыть в отдельном окне
+    bool m_movable = false;      // свободная раскладка: плитку тащат за заголовок
+    // Заголовок отдельного окна эфира: вместо «главного» и «в отдельное окно» — «поверх остальных» и
+    // «вернуть в комнату».
+    bool m_window = false;
+    bool m_on_top = false;
+    const char* m_on_top_unsupported = nullptr; // почему «поверх остальных» недоступно; nullptr — доступно
+};
+
+struct tile_header_result_t {
+    tile_action_t m_action = tile_action_t::none;
+    bool m_grabbed = false; // нажали на заголовок вне кнопок — начать перетаскивание
+};
+
+// Заголовок плитки: точка эфира и название; справа — звук у себя, «сделать главным» и «открыть в
+// отдельном окне» (эфир) или «убрать» (общее видео). В отдельном окне — звук, «поверх остальных» и
+// «вернуть в комнату». Возвращает нажатое действие: выполняет его вызывающий, по id плитки.
+tile_header_result_t draw_tile_header(const tile_header_t& header, float width) {
+    const palette_t& p = palette();
+    const float h = scaled(tok::tile_header_h);
+    const float btn = scaled(tok::control_h);
+    const float pad = scaled(tok::space_sm);
+    const float gap = scaled(tok::space_xs);
+    const ImVec2 origin = ImGui::GetCursorPos();
+    const int buttons = header.m_window ? 3
+                                        : 1 + (header.m_main_button ? 1 : 0) + (header.m_removable ? 1 : 0) +
+                                              (header.m_detachable ? 1 : 0);
+    const float buttons_w = btn * static_cast<float>(buttons) + gap * static_cast<float>(buttons - 1);
+    tile_header_result_t result;
+
+    // Свободная раскладка: заголовок вне кнопок — ручка перетаскивания. Подсказка названия — по ней же:
+    // текст под невидимой кнопкой наведения не получает.
+    bool title_hovered = false;
+    if (header.m_movable) {
+        ImGui::SetCursorPos(origin);
+        ImGui::InvisibleButton("Переместить плитку###tile_move", ImVec2(std::max(1.0f, width - buttons_w - pad), h));
+        result.m_grabbed = ImGui::IsItemActivated();
+        title_hovered = ImGui::IsItemHovered() && !ImGui::IsItemActive();
+        if (ImGui::IsItemHovered() || ImGui::IsItemActive()) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+        }
+    }
+
+    push_role(text_role_t::body_strong);
+    const float text_y = origin.y + std::floor((h - ImGui::GetTextLineHeight()) * 0.5f);
+    ImGui::SetCursorPos(ImVec2(origin.x + pad, text_y));
+    if (header.m_dot) {
+        status_dot(color(p.m_danger));
+        ImGui::SameLine(0, scaled(tok::space_sm));
+        ImGui::SetCursorPosY(text_y);
+    }
+    const float room_w = std::max(0.0f, width - (ImGui::GetCursorPosX() - origin.x) - buttons_w - pad * 2);
+    text_ellipsis(header.m_title, room_w);
+    ImGui::PopFont();
+    if (!header.m_movable) {
+        title_hovered = ImGui::IsItemHovered();
+    }
+    if (title_hovered) {
+        if (header.m_movable) {
+            const std::string tip = header.m_tooltip.empty() ? std::string("Перетащите, чтобы переместить плитку")
+                                                             : header.m_tooltip + "\nПеретащите, чтобы переместить плитку";
+            ImGui::SetTooltip("%s", tip.c_str());
+        } else if (!header.m_tooltip.empty()) {
+            ImGui::SetTooltip("%s", header.m_tooltip.c_str());
+        }
+    }
+
+    ImGui::SetCursorPos(ImVec2(origin.x + width - pad - buttons_w, origin.y + std::floor((h - btn) * 0.5f)));
+    // Подпись перед ### — имя кнопки для навигации и вспомогательных средств, она не рисуется.
+    const std::string sound_tip =
+        std::format("{} звук {} у себя", header.m_muted ? "Включить" : "Выключить", header.m_subject);
+    icon_button_options_t sound{.m_tooltip = sound_tip.c_str()};
+    sound.m_active = header.m_muted;
+    if (icon_button(header.m_muted ? "Включить звук у себя###tile_sound" : "Выключить звук у себя###tile_sound",
+                    header.m_muted ? icon_t::mute : icon_t::volume, sound)) {
+        result.m_action = tile_action_t::toggle_sound;
+    }
+    if (header.m_window) {
+        ImGui::SameLine(0, gap);
+        icon_button_options_t pin{.m_tooltip = header.m_on_top ? "Окно поверх остальных. Нажмите, чтобы снять"
+                                                               : "Показать это окно поверх остальных",
+                                  .m_disabled_tooltip = header.m_on_top_unsupported};
+        pin.m_active = header.m_on_top;
+        pin.m_disabled = header.m_on_top_unsupported != nullptr;
+        if (icon_button(header.m_on_top ? "Не держать поверх остальных###tile_on_top" : "Поверх остальных###tile_on_top",
+                        icon_t::pin, pin)) {
+            result.m_action = tile_action_t::toggle_on_top;
+        }
+        ImGui::SameLine(0, gap);
+        if (icon_button("Вернуть в комнату###tile_return", icon_t::return_to_room,
+                        {.m_tooltip = "Вернуть эфир в раскладку комнаты, на прежнее место"})) {
+            result.m_action = tile_action_t::return_to_room;
+        }
+    }
+    if (header.m_main_button && !header.m_window) {
+        ImGui::SameLine(0, gap);
+        icon_button_options_t focus{.m_tooltip = header.m_main ? "Главный кадр. Нажмите, чтобы показать плитки рядом"
+                                                               : "Сделать этот кадр главным"};
+        focus.m_active = header.m_main;
+        if (icon_button(header.m_main ? "Показать плитки рядом###tile_main" : "Сделать главным###tile_main",
+                        icon_t::make_main, focus)) {
+            result.m_action = tile_action_t::toggle_main;
+        }
+    }
+    if (header.m_detachable && !header.m_window) {
+        ImGui::SameLine(0, gap);
+        if (icon_button("Открыть в отдельном окне###tile_detach", icon_t::detach,
+                        {.m_tooltip = "Открыть эфир в отдельном окне. Просмотр продолжается без переподключения"})) {
+            result.m_action = tile_action_t::detach;
+        }
+    }
+    if (header.m_removable && !header.m_window) {
+        ImGui::SameLine(0, gap);
+        if (icon_button("Убрать из своей раскладки###tile_remove", icon_t::close,
+                        {.m_tooltip = "Убрать общее видео из своей раскладки. Комната продолжает"})) {
+            result.m_action = tile_action_t::remove;
+        }
+    }
+    ImGui::SetCursorPos(ImVec2(origin.x, origin.y + h));
+    return result;
+}
+
+// Заголовок плитки эфира: имя автора (или название эфира), подсказка «эфир · автор», звук у себя.
+tile_header_t broadcast_header(app_t& app, const client::broadcast_watch_t& watch) {
+    tile_header_t h;
+    const auto* info = app.room().stream(watch.stream_id());
+    const auto* owner = info ? app.room().member(info->m_owner) : nullptr;
+    h.m_title = owner ? owner->m_name : watch.title();
+    if (info && owner) {
+        h.m_tooltip = std::format("{} · {}", info->m_name, owner->m_name);
+    }
+    h.m_subject = "этого эфира";
+    h.m_dot = true;
+    h.m_muted = watch.muted();
+    return h;
+}
+
+// Место плитки: смена главной меняет только порядок и режим раскладки, не просмотры и не комнату.
+void toggle_main(app_t& app, client::tile_id_t id, bool is_main) {
+    if (is_main) {
+        app.set_broadcast_layout_mode(client::broadcast_layout_mode_t::grid);
+    } else {
+        app.broadcast_layout().make_main(id);
+        app.save_broadcast_layout();
+    }
+}
+
+// Ручка размера в правом нижнем углу кадра плитки (свободная раскладка). true — её нажали.
+bool draw_resize_handle(ImVec2 tile_size, bool active) {
+    const float size = scaled(tok::tile_resize_handle);
+    const float inset = scaled(tok::space_sm);
+    const ImVec2 local(tile_size.x - inset - size, tile_size.y - inset - size);
+    ImGui::SetCursorPos(local);
+    const ImVec2 min = ImGui::GetCursorScreenPos();
+    // Подложка видна всегда: ручку нужно найти, не наводя курсор.
+    ImGui::GetWindowDrawList()->AddRectFilled(min, ImVec2(min.x + size, min.y + size), color(palette().m_overlay),
+                                              scaled(tok::radius_sm));
+    icon_button_options_t o{.m_size = tok::tile_resize_handle, .m_icon = tok::icon_sm,
+                            .m_tooltip = "Изменить размер плитки"};
+    o.m_active = active;
+    o.m_on_overlay = true;
+    icon_button("Изменить размер плитки###tile_resize", icon_t::resize, o);
+    const bool grabbed = ImGui::IsItemActivated();
+    if (ImGui::IsItemHovered() || ImGui::IsItemActive()) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNWSE);
+    }
+    return grabbed;
+}
+
+// Подпись в кадре плитки, когда кадра нет: индикатор загрузки, текст и, при сбое, «Повторить».
+bool draw_tile_message(ImVec2 min, ImVec2 max, const std::string& text, bool loading, bool failed) {
+    const palette_t& p = palette();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 size(max.x - min.x, max.y - min.y);
+    const ImVec2 center((min.x + max.x) * 0.5f, (min.y + max.y) * 0.5f);
+    if (loading) {
+        const float r = scaled(tok::spinner);
+        const float t = static_cast<float>(ImGui::GetTime()) * 6.0f;
+        dl->PathArcTo(ImVec2(center.x, center.y - scaled(tok::space_lg)), r, t, t + 4.4f, 24);
+        dl->PathStroke(color(p.m_accent), scaled(tok::stroke_bold));
+    }
+    push_role(text_role_t::meta);
+    const float wrap = std::max(1.0f, size.x - scaled(tok::space_xl));
+    const ImVec2 ts = ImGui::CalcTextSize(text.c_str(), nullptr, false, wrap);
+    ImGui::SetCursorScreenPos(ImVec2(center.x - ts.x * 0.5f, failed ? center.y - ts.y : center.y - (loading ? 0 : ts.y * 0.5f)));
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrap);
+    ImGui::PushStyleColor(ImGuiCol_Text, failed ? p.m_danger : ImVec4(p.m_on_video.x, p.m_on_video.y, p.m_on_video.z, 0.78f));
+    ImGui::TextWrapped("%s", text.c_str());
+    ImGui::PopStyleColor();
+    ImGui::PopTextWrapPos();
+    ImGui::PopFont();
+    bool retry = false;
+    if (failed && size.y > ts.y + ImGui::GetFrameHeight() * 2) {
+        const float w = scaled(tok::button_w);
+        ImGui::SetCursorScreenPos(ImVec2(center.x - w * 0.5f, center.y + scaled(tok::space_sm)));
+        retry = ImGui::Button("Повторить", ImVec2(w, 0));
+    }
+    return retry;
+}
+
+// Кадр плитки или отдельного окна (frame — кадр просмотра, nullptr — его ещё нет) или причина, почему
+// кадра нет. Щелчок по кадру ничего не делает: плитка не управляет комнатой.
+void draw_tile_video(app_t& app, const video_frame_t* frame, const client::broadcast_watch_t& watch, ImVec2 size,
+                     float rounding, window_requests_t& requests) {
+    const palette_t& p = palette();
+    const ImVec2 min = ImGui::GetCursorScreenPos();
+    const ImVec2 max(min.x + size.x, min.y + size.y);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(min, max, color(p.m_video_bg), rounding, ImDrawFlags_RoundBottom);
+    const float fb_scale = ImGui::GetIO().DisplayFramebufferScale.x;
+    const ImVec2 origin = ImGui::GetMainViewport()->Pos;
+    requests.m_tiles[watch.id()] = {ImVec2(std::round((min.x - origin.x) * fb_scale), std::round((min.y - origin.y) * fb_scale)),
+                                    ImVec2(std::round(size.x * fb_scale), std::round(size.y * fb_scale))};
+
+    const bool playing = watch.phase() == client::broadcast_phase_t::playing;
+    if (playing && frame && frame->m_valid) {
+        dl->AddImageRounded(ImTextureRef(frame->m_texture), min, max, ImVec2(0, 0), ImVec2(1, 1),
+                            color(p.m_on_video), rounding, ImDrawFlags_RoundBottom);
+    } else {
+        const bool failed = watch.phase() == client::broadcast_phase_t::failed;
+        const std::string text = watch.state_text().empty() ? std::string("Подключение…") : watch.state_text();
+        if (draw_tile_message(min, max, text, !failed, failed)) {
+            app.broadcasts().retry(watch.id());
+        }
+    }
+    ImGui::SetCursorScreenPos(min);
+    ImGui::Dummy(size);
+}
+
+} // namespace
+
+namespace {
+
+// Кадр плитки общего видео — кадр того же плеера комнаты, что и в «Смотреть вместе» (тот же вывод и
+// та же текстура, размер задаёт плитка). Щелчок по кадру ничего не делает: пауза, перемотка и очередь
+// комнаты — только в «Смотреть вместе».
+void draw_shared_tile_video(app_t& app, const main_ui_state_t& state, const video_frame_t& frame, ImVec2 size,
+                            window_requests_t& requests) {
+    const palette_t& p = palette();
+    auto& pb = app.playback();
+    const ImVec2 min = ImGui::GetCursorScreenPos();
+    const ImVec2 max(min.x + size.x, min.y + size.y);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float rounding = scaled(tok::radius_md);
+    dl->AddRectFilled(min, max, color(p.m_video_bg), rounding, ImDrawFlags_RoundBottom);
+    const float fb_scale = ImGui::GetIO().DisplayFramebufferScale.x;
+    requests.m_video_size_px = ImVec2(std::round(size.x * fb_scale), std::round(size.y * fb_scale));
+
+    const bool has_item = app.room().current_item() != nullptr;
+    const bool showing = frame.m_valid && !state.m_in_pip && has_item && !pb.away() &&
+                         app.player().status().m_has_media && pb.phase() == client::local_phase_t::ready;
+    if (showing) {
+        dl->AddImageRounded(ImTextureRef(frame.m_texture), min, max, ImVec2(0, 0), ImVec2(1, 1), color(p.m_on_video),
+                            rounding, ImDrawFlags_RoundBottom);
+    } else {
+        std::string text = "Загрузка…";
+        bool loading = false;
+        bool failed = false;
+        if (!has_item) {
+            text = "В комнате сейчас нет видео. Его добавляют в «Смотреть вместе»";
+        } else if (pb.yielded()) {
+            text = "Комната показывает эфир, который уже открыт у вас плиткой";
+        } else if (state.m_in_pip) {
+            text = "Общее видео — в окне «картинка в картинке»";
+        } else if (pb.phase() == client::local_phase_t::error) {
+            text = pb.error();
+            failed = true;
+        } else {
+            loading = true;
+        }
+        if (draw_tile_message(min, max, text, loading, failed)) {
+            pb.retry();
+        }
+    }
+    ImGui::SetCursorScreenPos(min);
+    ImGui::Dummy(size);
+}
+
+} // namespace
+
+client::tile_metrics_t broadcast_tile_metrics() {
+    const float header = scaled(tok::tile_header_h);
+    return {.m_gap = scaled(tok::space_md),
+            .m_header = header,
+            .m_min_w = scaled(tok::tile_free_min_w),
+            .m_min_h = header + scaled(tok::tile_free_min_video_h),
+            .m_grab = scaled(tok::tile_grab_min)};
+}
+
+void draw_broadcast_stage(app_t& app, main_ui_state_t& state, const video_frame_t& frame, ImVec2 size,
+                          window_requests_t& requests) {
+    auto& layout = app.broadcast_layout();
+    const float header = scaled(tok::tile_header_h);
+    const client::tile_metrics_t metrics = broadcast_tile_metrics();
+    const bool free = layout.m_mode == client::broadcast_layout_mode_t::free;
+    auto& drag = state.m_tile_drag;
+    if (drag && (!free || !layout.contains(drag->m_tile))) {
+        drag.reset();
+    }
+    if (free) {
+        // Плитки без места встают на место своего слота или в клетку сетки (переход из сетки ничего не сдвигает).
+        layout.ensure_free_places(size.x, size.y, metrics);
+    }
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    // В свободной раскладке плитки — в порядке наложения: последняя рисуется сверху и первой получает мышь.
+    const auto tiles = client::broadcast_tiles(layout, size.x, size.y, metrics,
+                                               drag ? std::optional(drag->m_tile) : std::nullopt);
+    std::optional<client::tile_id_t> raise;
+    for (const auto& tile : tiles) {
+        const auto* watch = tile.m_id.is_shared() ? nullptr : app.broadcasts().find(tile.m_id.m_watch);
+        if (!tile.m_id.is_shared() && !watch) {
+            continue;
+        }
+        // Id окна — id плитки: место плитки меняется, а её состояние ImGui и кадр следуют за ней.
+        if (tile.m_id.is_shared()) {
+            ImGui::PushID("shared_video");
+        } else {
+            ImGui::PushID(static_cast<int>(watch->id()));
+        }
+        ImGui::SetCursorScreenPos(ImVec2(origin.x + tile.m_x, origin.y + tile.m_y));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+        ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, scaled(tok::radius_md));
+        ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, scaled(tok::line));
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, panel_color());
+        ImGui::BeginChild("##tile", ImVec2(tile.m_w, tile.m_h), ImGuiChildFlags_Borders,
+                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        ImGui::PopStyleColor();
+        ImGui::PopStyleVar(3);
+        // Щелчок в любом месте плитки поднимает её: так достаётся и плитка, почти закрытая другими.
+        if (free && ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
+            ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)) {
+            raise = tile.m_id;
+        }
+        const bool is_main = tile.m_main && layout.m_mode == client::broadcast_layout_mode_t::focus;
+        tile_header_t h;
+        if (watch) {
+            h = broadcast_header(app, *watch);
+            h.m_detachable = true;
+        } else {
+            const auto* item = app.room().current_item();
+            h.m_title = "Общее видео";
+            h.m_tooltip = item ? std::format("{} · управление — в «Смотреть вместе»", item->m_title)
+                               : std::string("Видео комнаты. Управление — в «Смотреть вместе»");
+            h.m_subject = "общего видео";
+            h.m_muted = layout.m_shared_muted;
+            h.m_removable = true;
+        }
+        h.m_main = is_main;
+        h.m_main_button = !free;
+        h.m_movable = free;
+        const auto header_result = draw_tile_header(h, tile.m_w);
+        switch (header_result.m_action) {
+        case tile_action_t::toggle_sound:
+            watch ? app.broadcasts().set_muted(watch->id(), !watch->muted()) : app.set_shared_tile_muted(!h.m_muted);
+            break;
+        case tile_action_t::toggle_main: toggle_main(app, tile.m_id, is_main); break;
+        case tile_action_t::remove: app.remove_shared_tile(); break;
+        case tile_action_t::detach:
+            if (watch) {
+                app.detach_broadcast(watch->id());
+            }
+            break;
+        case tile_action_t::toggle_on_top:
+        case tile_action_t::return_to_room:
+        case tile_action_t::none: break;
+        }
+        const ImVec2 video_size(tile.m_w, std::max(1.0f, tile.m_h - header));
+        if (watch) {
+            const auto it = state.m_tile_frames.find(watch->id());
+            draw_tile_video(app, it == state.m_tile_frames.end() ? nullptr : &it->second, *watch, video_size,
+                            scaled(tok::radius_md), requests);
+        } else {
+            draw_shared_tile_video(app, state, frame, video_size, requests);
+        }
+        bool resize_grabbed = false;
+        if (free) {
+            resize_grabbed = draw_resize_handle(ImVec2(tile.m_w, tile.m_h), drag && drag->m_tile == tile.m_id && drag->m_resize);
+        }
+        if (header_result.m_grabbed || resize_grabbed) {
+            drag = main_ui_state_t::tile_drag_t{.m_tile = tile.m_id,
+                                                .m_resize = resize_grabbed,
+                                                .m_mouse = ImGui::GetMousePos(),
+                                                .m_pos = ImVec2(tile.m_x, tile.m_y),
+                                                .m_size = ImVec2(tile.m_w, tile.m_h)};
+            raise = tile.m_id;
+        }
+        ImGui::EndChild();
+        ImGui::PopID();
+    }
+
+    // Жест свободной раскладки: меняется только место плитки (доли сцены) — просмотр, его поток, звук и
+    // плеер комнаты те же. Сохраняется, когда кнопку мыши отпустили.
+    if (drag) {
+        const ImVec2 mouse = ImGui::GetMousePos();
+        const ImVec2 delta(mouse.x - drag->m_mouse.x, mouse.y - drag->m_mouse.y);
+        drag->m_moved = drag->m_moved || delta.x != 0 || delta.y != 0;
+        if (drag->m_moved && size.x > 0 && size.y > 0) {
+            ImVec2 pos = drag->m_pos;
+            ImVec2 sz = drag->m_size;
+            const float min_w = std::min(metrics.m_min_w, size.x);
+            const float min_h = std::min(metrics.m_min_h, size.y);
+            if (drag->m_resize) {
+                sz.x = std::clamp(drag->m_size.x + delta.x, min_w, std::max(min_w, size.x - pos.x));
+                sz.y = std::clamp(drag->m_size.y + delta.y, min_h, std::max(min_h, size.y - pos.y));
+            } else {
+                pos.x = std::clamp(drag->m_pos.x + delta.x, 0.0f, std::max(0.0f, size.x - sz.x));
+                pos.y = std::clamp(drag->m_pos.y + delta.y, 0.0f, std::max(0.0f, size.y - sz.y));
+            }
+            layout.place(drag->m_tile, {pos.x / size.x, pos.y / size.y, sz.x / size.x, sz.y / size.y});
+        }
+        ImGui::SetMouseCursor(drag->m_resize ? ImGuiMouseCursor_ResizeNWSE : ImGuiMouseCursor_ResizeAll);
+        if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            if (drag->m_moved) {
+                app.save_broadcast_layout();
+            }
+            drag.reset();
+        }
+    }
+    if (raise && layout.raise(*raise)) {
+        app.save_broadcast_layout();
+    }
+    ImGui::SetCursorScreenPos(origin);
+    ImGui::Dummy(size);
+}
+
+void draw_detached_window(app_t& app, detached_ui_state_t& state, window_requests_t& requests) {
+    set_backdrop_active(false); // признак общий для окон: главное окно выставляет его заново в своём кадре
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(viewport->Pos);
+    ImGui::SetNextWindowSize(viewport->Size);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    // Фон комнаты в отдельное окно не попадает: подложка непрозрачная, без panel_color() главного окна.
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, palette().m_panel);
+    ImGui::Begin("##detached", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                     ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar(3);
+    // Просмотр закрыт (эфир завершён, выход из комнаты) — окно закроется до следующего кадра.
+    if (const auto* watch = app.broadcasts().find(state.m_watch)) {
+        tile_header_t h = broadcast_header(app, *watch);
+        h.m_window = true;
+        h.m_on_top = state.m_on_top;
+        h.m_on_top_unsupported = state.m_on_top_unsupported.empty() ? nullptr : state.m_on_top_unsupported.c_str();
+        ImGui::PushID(static_cast<int>(watch->id()));
+        const auto header = draw_tile_header(h, viewport->Size.x);
+        const ImVec2 video(viewport->Size.x, std::max(1.0f, viewport->Size.y - scaled(tok::tile_header_h)));
+        draw_tile_video(app, &state.m_frame, *watch, video, 0.0f, requests);
+        ImGui::PopID();
+        // Действия — после кадра: возврат меняет только раскладку, окно закрывает оконный слой.
+        switch (header.m_action) {
+        case tile_action_t::toggle_sound: app.broadcasts().set_muted(watch->id(), !watch->muted()); break;
+        case tile_action_t::toggle_on_top: requests.m_set_on_top = !state.m_on_top; break;
+        case tile_action_t::return_to_room: app.return_broadcast(state.m_watch); break;
+        default: break;
+        }
+    }
+    ImGui::End();
+}
+
+bool detached_needs_animation(app_t& app, const detached_ui_state_t& state) {
+    const auto* watch = app.broadcasts().find(state.m_watch);
+    return watch && (watch->phase() == client::broadcast_phase_t::starting ||
+                     watch->phase() == client::broadcast_phase_t::connecting);
 }
 
 void draw_streams_panel(app_t& app, main_ui_state_t& state) {
@@ -415,8 +932,11 @@ void draw_streams_panel(app_t& app, main_ui_state_t& state) {
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() - ImGui::GetStyle().ItemSpacing.y + scaled(tok::space_hair));
         std::string status = std::format("В эфире · {} · {}", own ? std::string("вы") : member_name(app, s.m_owner),
                                          viewers_text(s.m_viewers.size()));
-        if (app.stream_action_state(stream_action_t::return_to_room, s.m_id).m_visible) {
-            status += " · у вас";
+        if (app.stream_action_state(stream_action_t::stop_watching, s.m_id).m_visible) {
+            const auto* watch = app.broadcasts().find_stream(s.m_id);
+            status += watch && app.broadcast_layout().detached(client::tile_id_t::broadcast(watch->id()))
+                          ? " · у вас в отдельном окне"
+                          : " · у вас";
         }
         if (room_stream == s.m_id) {
             status += " · показывается всем";
@@ -447,8 +967,9 @@ void draw_streams_panel(app_t& app, main_ui_state_t& state) {
             ImGui::EndDisabled();
             ImGui::SetItemTooltip("%s", st.m_reason ? st.m_reason : tooltip);
         };
-        action_button(stream_action_t::watch_here, "Смотреть у себя", "Только у вас: комната продолжает своё, вы её не задерживаете");
-        action_button(stream_action_t::return_to_room, "Вернуться к комнате", "Закрыть эфир у себя и продолжить с комнатой");
+        action_button(stream_action_t::watch_here, "Смотреть у себя",
+                      "Открыть плиткой в этом разделе (до двух эфиров). Комната продолжает без вас");
+        action_button(stream_action_t::stop_watching, "Не смотреть", "Закрыть этот эфир у себя");
         action_button(stream_action_t::show_to_all, "Показать всем", "Добавить в очередь комнаты и включить у всех");
         action_button(stream_action_t::stop, "Остановить", "Остановить чужую трансляцию (владелец комнаты)");
         ImGui::Dummy(ImVec2(0, scaled(tok::space_xs)));
@@ -955,8 +1476,7 @@ void draw_live_dialog(app_t& app, main_ui_state_t& state) {
 std::string live_placeholder_text(app_t& app) {
     const auto* request = app.playback().request();
     if (!request) {
-        const auto& over = app.playback().override_item();
-        return over ? std::string("Подключение к трансляции…") : std::string();
+        return {};
     }
     if (!request->m_placeholder.empty()) {
         return request->m_placeholder;
@@ -971,8 +1491,7 @@ std::string live_placeholder_text(app_t& app) {
 std::string live_diagnostics_text(app_t& app) {
 #if PH_HAVE_LIVE
     const auto* request = app.playback().request();
-    const auto& over = app.playback().override_item();
-    const media_item_t* item = over ? &*over : app.room().current_item();
+    const media_item_t* item = app.room().current_item();
     if (!request || !request->m_feed || !item || !app.live()) {
         return {};
     }

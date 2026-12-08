@@ -2,6 +2,7 @@
 
 #include "core/result.hpp"
 
+#include <cstdint>
 #include <filesystem>
 #include <map>
 #include <string>
@@ -25,6 +26,17 @@ struct recent_room_t {
     std::string m_name;
     std::string m_member_id; // для восстановления членства после перезапуска
     std::string m_token;
+};
+
+// Место плитки свободной раскладки раздела «Эфиры»: доли сцены по слоту плитки (см.
+// client::broadcast_layout_t::m_saved). Только у этого клиента.
+struct tile_place_t {
+    std::string m_slot; // «shared», «broadcast-1», …
+    float m_x = 0;
+    float m_y = 0;
+    float m_w = 0;
+    float m_h = 0;
+    uint32_t m_z = 0;
 };
 
 struct settings_t {
@@ -86,6 +98,10 @@ struct settings_t {
     int m_live_audio_kbps = 128;
     bool m_live_cursor = true;
     bool m_live_relay_only = false;
+
+    // Раздел «Эфиры»: раскладка плиток у себя («grid», «focus», «free») и свободные места плиток.
+    std::string m_broadcast_layout = "grid";
+    std::vector<tile_place_t> m_broadcast_places;
 
     bool m_update_check_automatically = true;
     bool m_update_download_automatically = false;

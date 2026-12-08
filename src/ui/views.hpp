@@ -1,5 +1,6 @@
 #pragma once
 
+#include "client/broadcast_layout.hpp"
 #include "ui/app.hpp"
 #include "ui/widgets.hpp"
 
@@ -8,6 +9,7 @@
 
 #include <array>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 
@@ -32,6 +34,15 @@ struct window_requests_t {
     bool m_apply_pip_window = false; // прозрачность/«поверх всех» изменены
     bool m_open_background_file = false; // системный диалог выбора изображения фона
     ImVec2 m_video_size_px{0, 0};    // нужный размер текстуры видео
+    // Плитки эфиров, открытых у себя, по id просмотра: место кадра в окне и нужный размер текстуры
+    // (пиксели кадрового буфера). Пусто — плиток не видно.
+    struct tile_t {
+        ImVec2 m_pos_px{0, 0};
+        ImVec2 m_size_px{0, 0};
+    };
+    std::map<uint64_t, tile_t> m_tiles;
+    // Отдельное окно эфира: поставить поверх остальных или снять (только это окно).
+    std::optional<bool> m_set_on_top;
 };
 
 enum class sidebar_tab_t { queue, search, history, members };
@@ -65,6 +76,19 @@ struct main_ui_state_t {
     std::array<char, 256> m_search{};
     room_section_t m_section = room_section_t::watch;
     watch_layout_t m_watch;
+    // Кадры плиток эфиров по id просмотра (заполняет цикл отрисовки перед кадром окна).
+    std::map<uint64_t, video_frame_t> m_tile_frames;
+    // Плитку «Эфиров» тащат в свободной раскладке: за заголовок (сдвиг) или за ручку (размер).
+    // Только жест интерфейса: место плитки хранит client::broadcast_layout_t.
+    struct tile_drag_t {
+        client::tile_id_t m_tile;
+        bool m_resize = false;
+        bool m_moved = false;
+        ImVec2 m_mouse{0, 0};    // курсор в начале жеста
+        ImVec2 m_pos{0, 0};      // плитка в начале жеста, пиксели сцены
+        ImVec2 m_size{0, 0};
+    };
+    std::optional<tile_drag_t> m_tile_drag;
     sidebar_tab_t m_tab = sidebar_tab_t::queue;
     seek_bar_state_t m_seek;
     int64_t m_controls_until_ms = 0;
@@ -120,6 +144,19 @@ struct pip_ui_state_t {
 
 void draw_main_window(app_t& app, main_ui_state_t& state, const video_frame_t& frame, window_requests_t& requests);
 
+// Отдельное окно ОС с одним эфиром (просмотр m_watch из app.broadcasts()). Состояние окна — у оконного
+// слоя: кадр, «поверх остальных» и почему это недоступно.
+struct detached_ui_state_t {
+    uint64_t m_watch = 0;
+    video_frame_t m_frame;
+    bool m_on_top = false;
+    std::string m_on_top_unsupported; // пусто — «поверх остальных» доступно
+};
+// Окно эфира: заголовок (точка эфира, имя автора; звук у себя, поверх остальных, вернуть в комнату) и
+// кадр. Действия меняют только место показа и звук этого эфира у себя: тот же просмотр и поток.
+void draw_detached_window(app_t& app, detached_ui_state_t& state, window_requests_t& requests);
+bool detached_needs_animation(app_t& app, const detached_ui_state_t& state);
+
 // Раздел «Эфиры» (live_view.cpp). Есть, только если сервер комнаты поддерживает трансляции.
 bool streams_section_available(app_t& app);
 // Панель раздела: свой эфир (запуск, остановка), список эфиров и их действия.
@@ -128,6 +165,15 @@ void draw_streams_panel(app_t& app, main_ui_state_t& state);
 void draw_streams_toolbar(app_t& app, main_ui_state_t& state, float width);
 // Сцена без открытого у себя эфира: что сейчас происходит и что можно сделать.
 void draw_streams_stage_empty(app_t& app, main_ui_state_t& state, ImVec2 min, ImVec2 max);
+// Сцена с плитками по раскладке app.broadcast_layout(): эфиры, открытые у себя, и общее видео (кадр
+// плеера комнаты — frame). Плитка не управляет комнатой: у неё звук у себя, «сделать главным» (кроме
+// свободной раскладки) и, у общего видео, «убрать из своей раскладки». В свободной раскладке плитку
+// двигают за заголовок и меняют размер ручкой в углу кадра; меняется только её место в раскладке.
+void draw_broadcast_stage(app_t& app, main_ui_state_t& state, const video_frame_t& frame, ImVec2 size,
+                          window_requests_t& requests);
+// Размеры плиток сцены при текущем масштабе: промежуток, заголовок, минимум свободной плитки, видимая
+// часть заголовка (по ним же самотест находит плитки и их ручки).
+client::tile_metrics_t broadcast_tile_metrics();
 void draw_live_dialog(app_t& app, main_ui_state_t& state);
 // Индикатор своей трансляции в верхней панели (ничего, если трансляции нет).
 void draw_live_indicator(app_t& app, main_ui_state_t& state);
