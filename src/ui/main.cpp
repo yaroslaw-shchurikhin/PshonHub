@@ -26,6 +26,7 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <stb_image_write.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -48,6 +49,7 @@ constexpr int64_t k_input_redraw_ms = 350;  // ImGui нужно нескольк
 constexpr int k_default_w = 1280;
 constexpr int k_default_h = 780;
 constexpr int k_pip_default_w = 480;
+constexpr double k_pip_max_screen_share = 0.9; // доля рабочей области, больше которой PiP не растёт сам
 // Самотест эфиров: снимки, на которых проверяется испытательное изображение в кадрах эфиров.
 constexpr std::string_view k_fixture_shots[] = {"31-watching.png", "33-reconnected.png", "40-a-watches-b.png",
                                                            "41-b-watches-a.png", "42-two-broadcasts.png", "43-focus.png",
@@ -62,6 +64,48 @@ constexpr int64_t k_fixture_shot_wait_ms = 10'000;
 
 bool is_fixture_shot(std::string_view name) {
     return std::ranges::find(k_fixture_shots, name) != std::end(k_fixture_shots);
+}
+
+// SDL_SetWindowAspectRatio подгоняет окно под новые пропорции, только уменьшая ширину или высоту:
+// видео с разными пропорциями подряд (16:9, 4:3, вертикальное) сжимали PiP с каждой сменой до
+// минимального размера. Здесь площадь окна сохраняется, а окно остаётся прижатым к ближайшему углу
+// рабочей области — PiP обычно стоит в углу экрана.
+void fit_window_to_aspect(SDL_Window* window, float aspect) {
+    int x = 0;
+    int y = 0;
+    int w = 0;
+    int h = 0;
+    SDL_GetWindowPosition(window, &x, &y);
+    SDL_GetWindowSize(window, &w, &h);
+    double new_w = std::sqrt(static_cast<double>(w) * h * aspect);
+    double new_h = new_w / aspect;
+    SDL_Rect usable{};
+    const bool has_usable =
+        SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(window), &usable) && usable.w > 0 && usable.h > 0;
+    if (has_usable) {
+        const double fit = std::min({1.0, usable.w * k_pip_max_screen_share / new_w,
+                                     usable.h * k_pip_max_screen_share / new_h});
+        new_w *= fit;
+        new_h *= fit;
+    }
+    int min_w = 0;
+    int min_h = 0;
+    SDL_GetWindowMinimumSize(window, &min_w, &min_h);
+    const double grow = std::max({1.0, min_w / new_w, min_h / new_h});
+    const int nw = static_cast<int>(std::lround(new_w * grow));
+    const int nh = static_cast<int>(std::lround(new_h * grow));
+    SDL_SetWindowAspectRatio(window, aspect, aspect);
+    SDL_SetWindowSize(window, nw, nh);
+    if (!has_usable || !platform::window_caps().m_positioning) {
+        return;
+    }
+    const bool right = x + w / 2 > usable.x + usable.w / 2;
+    const bool bottom = y + h / 2 > usable.y + usable.h / 2;
+    const int nx = std::clamp(right ? x + w - nw : x, usable.x, std::max(usable.x, usable.x + usable.w - nw));
+    const int ny = std::clamp(bottom ? y + h - nh : y, usable.y, std::max(usable.y, usable.y + usable.h - nh));
+    if (nx != x || ny != y) {
+        SDL_SetWindowPosition(window, nx, ny);
+    }
 }
 
 // Семейство декодера для самотеста: «videotoolbox» и «videotoolbox-copy» — одно аппаратное
@@ -1357,8 +1401,7 @@ void application_t::frame() {
         (st.m_width != m_last_video_w || st.m_height != m_last_video_h)) {
         m_last_video_w = st.m_width;
         m_last_video_h = st.m_height;
-        const float ar = static_cast<float>(st.m_width) / static_cast<float>(st.m_height);
-        SDL_SetWindowAspectRatio(m_pip.m_window, ar, ar);
+        fit_window_to_aspect(m_pip.m_window, static_cast<float>(st.m_width) / static_cast<float>(st.m_height));
     }
 
     window_t& video_window = m_pip_open ? m_pip : m_main;
