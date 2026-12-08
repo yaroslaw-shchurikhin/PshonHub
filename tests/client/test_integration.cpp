@@ -517,6 +517,97 @@ TEST_CASE("reload for everyone: both clients fetch new links and continue togeth
     server_io.run_sync([&] { server.reset(); });
 }
 
+// Одиночный просмотр эфира (раздел «Эфиры», этап 1) — это подмена элемента у себя. Комната
+// продолжает без участника, его пауза и перемотка ей не уходят, а возврат догоняет общую позицию.
+TEST_CASE("watching something here leaves the room alone and returning catches up with it") {
+    task_queue_t main;
+    io_thread_t server_io;
+    io_thread_t client_io;
+    server::server_config_t config;
+    config.m_listen_address = "127.0.0.1";
+    config.m_port = 0;
+    std::unique_ptr<server::ws_server_t> server;
+    uint16_t port = 0;
+    server_io.run_sync([&] {
+        server = std::make_unique<server::ws_server_t>(server_io.io(), config);
+        port = server->start();
+    });
+    REQUIRE(port != 0);
+    const std::string url = "ws://127.0.0.1:" + std::to_string(port) + "/ws";
+
+    worker_pool_t pool(2);
+    media::source_registry_t registry;
+    auto source = std::make_unique<fake_source_t>();
+    auto* fake = source.get();
+    registry.add(std::move(source));
+    participant_t alice(main, registry, pool);
+    participant_t bob(main, registry, pool);
+    const auto tick_all = [&] {
+        alice.tick();
+        bob.tick();
+    };
+    for (auto* p : {&alice, &bob}) {
+        p->m_room.connect(url, [&](client::transport_t::callbacks_t cb) {
+            return client::make_ws_transport(client_io.io(), main, url, std::nullopt, std::move(cb));
+        }, p == &alice ? "Alice" : "Bob");
+    }
+    alice.m_room.create_room({});
+    REQUIRE(pump_until(main, [&] { return alice.m_room.in_room(); }, std::chrono::seconds(5), tick_all));
+    bob.m_room.join_room(alice.m_room.room().m_room_id, {});
+    REQUIRE(pump_until(main, [&] { return bob.m_room.in_room() && bob.m_room.clock_synced(); },
+                       std::chrono::seconds(5), tick_all));
+
+    media_item_t movie;
+    movie.m_source = "fake";
+    movie.m_locator = "fake:movie";
+    movie.m_duration = 600;
+    alice.m_room.queue_add({movie}, "end");
+    REQUIRE(pump_until(main, [&] { return alice.m_player.playing() && bob.m_player.playing() &&
+                                          alice.m_player.position() > 0.5; },
+                       std::chrono::seconds(8), tick_all));
+
+    media_item_t side;
+    side.m_id = "side";
+    side.m_source = "fake";
+    side.m_locator = "fake:side";
+    side.m_duration = 600;
+    bob.m_controller.set_override(side);
+    REQUIRE(pump_until(main, [&] {
+        const auto r = fake->resolved();
+        const auto* status = alice.m_room.status_of(bob.m_room.member_id());
+        return std::ranges::find(r, "fake:side") != r.end() && bob.m_player.playing() && status && status->m_away;
+    }, std::chrono::seconds(8), tick_all));
+    const int64_t revision = alice.m_room.room().m_playback.m_revision;
+    // Пауза и перемотка у себя относятся к подменённому элементу и в комнату не уходят.
+    bob.m_controller.toggle_pause();
+    bob.m_controller.seek(300.0);
+    pump_until(main, [] { return false; }, std::chrono::milliseconds(1500), tick_all);
+    CHECK(alice.m_room.room().m_playback.m_revision == revision);
+    CHECK(alice.m_player.playing());
+    CHECK(bob.m_player.playing());
+    const double room_before = alice.m_player.position();
+    CHECK(room_before > 2.0);
+
+    bob.m_controller.set_override(std::nullopt);
+    REQUIRE(pump_until(main, [&] {
+        const auto* status = alice.m_room.status_of(bob.m_room.member_id());
+        return bob.m_player.playing() && bob.m_controller.phase() == client::local_phase_t::ready && status &&
+               !status->m_away;
+    }, std::chrono::seconds(8), tick_all));
+    pump_until(main, [] { return false; }, std::chrono::milliseconds(1500), tick_all);
+    // Боб вернулся к той же шкале, а не к началу или к позиции подменённого элемента.
+    CHECK(alice.m_player.position() > room_before);
+    CHECK(std::abs(alice.m_player.position() - bob.m_player.position()) < 0.15);
+    CHECK(alice.m_room.room().m_playback.m_revision == revision);
+
+    alice.m_room.disconnect();
+    bob.m_room.disconnect();
+    main.drain();
+    server_io.run_sync([&] { server->stop(); });
+    pump_until(main, [] { return false; }, std::chrono::milliseconds(100));
+    server_io.run_sync([&] { server.reset(); });
+}
+
 TEST_CASE("placeholder item gets its metadata later through queue_update") {
     task_queue_t main;
     worker_pool_t pool(1);

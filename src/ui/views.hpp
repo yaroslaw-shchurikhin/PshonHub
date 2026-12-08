@@ -34,7 +34,10 @@ struct window_requests_t {
     ImVec2 m_video_size_px{0, 0};    // нужный размер текстуры видео
 };
 
-enum class sidebar_tab_t { queue, search, history, members, streams };
+enum class sidebar_tab_t { queue, search, history, members };
+// Разделы комнаты в верхней панели. Переключение раздела — только навигация: эфир не открывается
+// и команды воспроизведения комнате не отправляются (действия эфиров — app_t::run_stream_action).
+enum class room_section_t { watch, streams };
 enum class settings_tab_t { general, playback, network, sync, pip, dependencies, updates, diagnostics };
 
 struct main_ui_state_t {
@@ -53,6 +56,7 @@ struct main_ui_state_t {
     // Комната
     std::array<char, 2048> m_add_link{};
     std::array<char, 256> m_search{};
+    room_section_t m_section = room_section_t::watch;
     sidebar_tab_t m_tab = sidebar_tab_t::queue;
     seek_bar_state_t m_seek;
     int64_t m_controls_until_ms = 0;
@@ -108,8 +112,14 @@ struct pip_ui_state_t {
 
 void draw_main_window(app_t& app, main_ui_state_t& state, const video_frame_t& frame, window_requests_t& requests);
 
-// Трансляции (live_view.cpp).
-void draw_streams_tab(app_t& app, main_ui_state_t& state);
+// Раздел «Эфиры» (live_view.cpp). Есть, только если сервер комнаты поддерживает трансляции.
+bool streams_section_available(app_t& app);
+// Панель раздела: свой эфир (запуск, остановка), список эфиров и их действия.
+void draw_streams_panel(app_t& app, main_ui_state_t& state);
+// Ряд над сценой раздела: состояние своего эфира и кнопка «начать или завершить свой эфир».
+void draw_streams_toolbar(app_t& app, main_ui_state_t& state, float width);
+// Сцена без открытого у себя эфира: что сейчас происходит и что можно сделать.
+void draw_streams_stage_empty(app_t& app, main_ui_state_t& state, ImVec2 min, ImVec2 max);
 void draw_live_dialog(app_t& app, main_ui_state_t& state);
 // Индикатор своей трансляции в верхней панели (ничего, если трансляции нет).
 void draw_live_indicator(app_t& app, main_ui_state_t& state);

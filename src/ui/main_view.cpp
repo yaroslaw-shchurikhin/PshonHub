@@ -493,6 +493,7 @@ void draw_members_chip(app_t& app, main_ui_state_t& state, float height) {
     const ImVec2 size(members_chip_w(app), height);
     const ImVec2 min = ImGui::GetCursorScreenPos();
     if (ImGui::InvisibleButton("##members_chip", size)) {
+        state.m_section = room_section_t::watch;
         state.m_tab = sidebar_tab_t::members;
     }
     const bool hovered = ImGui::IsItemHovered();
@@ -562,6 +563,82 @@ connection_status_t connection_status(app_t& app) {
         break;
     }
     return s;
+}
+
+// ---- разделы комнаты ----------------------------------------------------------------
+
+struct section_tab_t {
+    room_section_t m_section;
+    std::string m_label;
+    std::string m_tooltip;
+    bool m_live_dot = false; // кто-то в эфире
+};
+
+std::vector<section_tab_t> section_tabs(app_t& app) {
+    const size_t n = app.room().streams().size();
+    std::vector<section_tab_t> tabs;
+    tabs.push_back({room_section_t::watch, "Смотреть вместе", "Общий плеер, очередь и участники"});
+    tabs.push_back({room_section_t::streams, n > 0 ? std::format("Эфиры {}", n) : std::string("Эфиры"),
+                    n > 0 ? std::format("Эфиры участников · в эфире {}", n) : std::string("Эфиры участников"), n > 0});
+    return tabs;
+}
+
+float section_tab_w(const section_tab_t& tab) {
+    // Ширина по полужирной подписи: вкладка не меняет размер при выборе.
+    push_role(text_role_t::body_strong);
+    float w = scaled(tok::space_md) * 2 + text_w(tab.m_label);
+    ImGui::PopFont();
+    if (tab.m_live_dot) {
+        w += scaled(tok::dot_r) * 2 + scaled(tok::space_sm);
+    }
+    return std::floor(w);
+}
+
+float section_tabs_w(const std::vector<section_tab_t>& tabs) {
+    float w = 0;
+    for (const auto& t : tabs) {
+        w += section_tab_w(t);
+    }
+    return w + scaled(tok::space_xs) * static_cast<float>(tabs.size() - 1);
+}
+
+// Разделы во всю высоту шапки; выбранный — подпись основным цветом и акцентная полоса снизу.
+// Щелчок меняет только раздел: эфир не открывается, команды комнате не уходят.
+void draw_section_tabs(main_ui_state_t& state, const std::vector<section_tab_t>& tabs, float height) {
+    const palette_t& p = palette();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float r = scaled(tok::dot_r);
+    for (size_t i = 0; i < tabs.size(); ++i) {
+        const auto& t = tabs[i];
+        if (i > 0) {
+            ImGui::SameLine(0, scaled(tok::space_xs));
+        }
+        ImGui::PushID(static_cast<int>(i));
+        const float w = section_tab_w(t);
+        const ImVec2 min = ImGui::GetCursorScreenPos();
+        const ImVec2 max(min.x + w, min.y + height);
+        if (ImGui::InvisibleButton("##section", ImVec2(w, height))) {
+            state.m_section = t.m_section;
+        }
+        ImGui::SetItemTooltip("%s", t.m_tooltip.c_str());
+        const bool selected = state.m_section == t.m_section;
+        const bool hovered = ImGui::IsItemHovered();
+        const ImU32 fg = color(selected || hovered ? p.m_text : p.m_text_dim);
+        push_role(selected ? text_role_t::body_strong : text_role_t::body);
+        const float dot_w = t.m_live_dot ? r * 2 + scaled(tok::space_sm) : 0.0f;
+        float x = std::floor(min.x + (w - dot_w - text_w(t.m_label)) * 0.5f);
+        if (t.m_live_dot) {
+            dl->AddCircleFilled(ImVec2(x + r, min.y + height * 0.5f), r, color(p.m_danger), 12);
+            x += dot_w;
+        }
+        dl->AddText(ImVec2(x, std::floor(min.y + (height - ImGui::GetTextLineHeight()) * 0.5f)), fg, t.m_label.c_str());
+        ImGui::PopFont();
+        if (selected) {
+            dl->AddRectFilled(ImVec2(min.x, max.y - scaled(tok::marker)), max, color(p.m_accent), scaled(tok::marker) * 0.5f);
+        }
+        focus_ring(min, max, scaled(tok::radius_sm));
+        ImGui::PopID();
+    }
 }
 
 void draw_top_bar(app_t& app, main_ui_state_t& state, window_requests_t& requests) {
@@ -640,25 +717,49 @@ void draw_top_bar(app_t& app, main_ui_state_t& state, window_requests_t& request
                             color(p.m_success));
     }
 
+    // Разделы комнаты — только если сервер поддерживает эфиры (иначе раздел один и вкладки не нужны).
+    const bool sections = in_room && streams_section_available(app);
+    if (!sections) {
+        state.m_section = room_section_t::watch;
+    }
+    const std::vector<section_tab_t> tabs = sections ? section_tabs(app) : std::vector<section_tab_t>{};
+    const float tabs_w = sections ? section_tabs_w(tabs) : 0.0f;
+
     // Слева: логотип, название комнаты и одно состояние соединения.
     ImGui::SetCursorPos(ImVec2(pad, std::floor((bar_h - scaled(tok::font_logo)) * 0.5f)));
     draw_logo(tok::font_logo);
+    float left_end = pad;
     if (in_room) {
         const connection_status_t status = connection_status(app);
         push_role(text_role_t::meta);
-        const float status_w = scaled(tok::dot_r) * 2 + scaled(tok::space_sm) + text_w(status.m_text);
+        const float status_full_w = scaled(tok::dot_r) * 2 + scaled(tok::space_sm) + text_w(status.m_text);
         ImGui::PopFont();
         const float chip_w = local ? 0.0f : members_chip_w(app) + scaled(tok::space_sm);
-        const float live_w = live_indicator_width(app);
+        const float live_full_w = live_indicator_width(app);
         const float reconnect_w = status.m_reconnect ? gap + btn : 0.0f;
         const bool locked = room.room().m_settings.m_has_password;
         const float lock_w = locked ? scaled(tok::icon_sm) + scaled(tok::space_xs) : 0.0f;
         ImGui::SameLine(0, scaled(tok::space_md));
         const float name_x = ImGui::GetCursorPosX();
         const std::string& name = room.room().m_settings.m_name;
+        // Место под название; если его мало, сначала подпись состояния сворачивается в точку
+        // (текст — в подсказке), затем прячется индикатор своего эфира (он есть и во вкладке «Эфиры»).
+        const float tabs_part = tabs_w > 0 ? tabs_w + scaled(tok::space_md) * 2 : 0.0f;
+        const auto name_room_for = [&](float status_w, float live_w) {
+            return right_x - scaled(tok::space_md) - name_x - lock_w - scaled(tok::space_md) - status_w - reconnect_w - chip_w -
+                   (live_w > 0 ? live_w + scaled(tok::space_sm) : 0.0f) - tabs_part;
+        };
+        float status_w = status_full_w;
+        float live_w = live_full_w;
+        if (name_room_for(status_w, live_w) < scaled(tok::room_title_min_w)) {
+            status_w = scaled(tok::dot_r) * 2 + scaled(tok::space_sm);
+        }
+        if (name_room_for(status_w, live_w) < scaled(tok::room_title_min_w)) {
+            live_w = 0.0f;
+        }
+        const bool status_compact = status_w < status_full_w;
+        const float name_room = name_room_for(status_w, live_w);
         push_role(text_role_t::body_strong);
-        const float name_room = right_x - scaled(tok::space_md) - name_x - lock_w - scaled(tok::space_md) - status_w - reconnect_w -
-                                chip_w - (live_w > 0 ? live_w + scaled(tok::space_sm) : 0.0f);
         const float name_w = std::max(0.0f, std::min({text_w(name), scaled(tok::room_title_max_w), name_room}));
         ImGui::SetCursorPosY(std::floor((bar_h - ImGui::GetTextLineHeight()) * 0.5f));
         if (name_w > 0) {
@@ -676,15 +777,19 @@ void draw_top_bar(app_t& app, main_ui_state_t& state, window_requests_t& request
         x += scaled(tok::space_md);
         ImGui::SetCursorPos(ImVec2(x, btn_y));
         ImGui::InvisibleButton("##conn_status", ImVec2(status_w, btn));
-        if (!status.m_tooltip.empty()) {
-            ImGui::SetItemTooltip("%s", status.m_tooltip.c_str());
+        const std::string status_tip = status_compact ? (status.m_tooltip.empty() ? status.m_text : status.m_text + "\n" + status.m_tooltip)
+                                                      : status.m_tooltip;
+        if (!status_tip.empty()) {
+            ImGui::SetItemTooltip("%s", status_tip.c_str());
         }
         const float r = scaled(tok::dot_r);
         dl->AddCircleFilled(ImVec2(wpos.x + x + r, wpos.y + bar_h * 0.5f), r, status.m_dot, 12);
-        push_role(text_role_t::meta);
-        dl->AddText(ImVec2(wpos.x + x + r * 2 + scaled(tok::space_sm), wpos.y + std::floor((bar_h - ImGui::GetTextLineHeight()) * 0.5f)),
-                    color(p.m_text_dim), status.m_text.c_str());
-        ImGui::PopFont();
+        if (!status_compact) {
+            push_role(text_role_t::meta);
+            dl->AddText(ImVec2(wpos.x + x + r * 2 + scaled(tok::space_sm), wpos.y + std::floor((bar_h - ImGui::GetTextLineHeight()) * 0.5f)),
+                        color(p.m_text_dim), status.m_text.c_str());
+            ImGui::PopFont();
+        }
         x += status_w;
         if (status.m_reconnect) {
             ImGui::SetCursorPos(ImVec2(x + gap, btn_y));
@@ -701,7 +806,17 @@ void draw_top_bar(app_t& app, main_ui_state_t& state, window_requests_t& request
         if (live_w > 0) {
             ImGui::SetCursorPos(ImVec2(x + scaled(tok::space_sm), btn_y));
             draw_live_indicator(app, state);
+            x += live_w + scaled(tok::space_sm);
         }
+        left_end = x;
+    }
+    // По центру окна, если не задевает левую и правую части; иначе — между ними.
+    if (sections) {
+        const float lo = left_end + scaled(tok::space_md);
+        const float hi = right_x - scaled(tok::space_md) - tabs_w;
+        const float tx = std::max(lo, std::min(std::floor((ww - tabs_w) * 0.5f), hi));
+        ImGui::SetCursorPos(ImVec2(tx, 0));
+        draw_section_tabs(state, tabs, bar_h);
     }
     ImGui::EndChild();
 }
@@ -2042,11 +2157,6 @@ void draw_tab_strip(app_t& app, main_ui_state_t& state, float width) {
         {sidebar_tab_t::history, icon_t::history, "История", "История просмотра"},
         {sidebar_tab_t::members, icon_t::users, "Участники", std::format("Участники · {}", app.room().room().m_members.size())},
     };
-    if (app.room().server_supports("live")) {
-        tabs.push_back({sidebar_tab_t::streams, icon_t::live, "Трансляции",
-                        app.room().streams().empty() ? std::string("Трансляции")
-                                                     : std::format("Трансляции · в эфире {}", app.room().streams().size())});
-    }
     const float pad_x = scaled(tok::space_sm);
     const float pad_y = scaled(tok::space_sm);
     const float gap = scaled(tok::space_hair);
@@ -2144,7 +2254,7 @@ void draw_sidebar(app_t& app, main_ui_state_t& state, ImVec2 size) {
     draw_tab_strip(app, state, size.x);
     const float pad = scaled(tok::space_md);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad, pad));
-    // Очередь, поиск и история прокручивают свои списки; участники и трансляции — всю область.
+    // Очередь, поиск и история прокручивают свои списки; участники — всю область.
     const bool own_list = state.m_tab == sidebar_tab_t::queue || state.m_tab == sidebar_tab_t::search ||
                           state.m_tab == sidebar_tab_t::history;
     ImGui::BeginChild("##sidebar_body", ImVec2(0, 0), ImGuiChildFlags_AlwaysUseWindowPadding,
@@ -2155,7 +2265,6 @@ void draw_sidebar(app_t& app, main_ui_state_t& state, ImVec2 size) {
     case sidebar_tab_t::search: draw_search_tab(app, state); break;
     case sidebar_tab_t::history: draw_history_tab(app); break;
     case sidebar_tab_t::members: draw_members_tab(app, state); break;
-    case sidebar_tab_t::streams: draw_streams_tab(app, state); break;
     }
     ImGui::EndChild();
     ImGui::EndChild();
@@ -2255,6 +2364,7 @@ void handle_shortcuts(app_t& app, main_ui_state_t& state, window_requests_t& req
     if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_V) && app.room().in_room()) {
         const char* clip = ImGui::GetClipboardText();
         if (clip && app.add_external_link(clip)) {
+            state.m_section = room_section_t::watch;
             state.m_tab = sidebar_tab_t::queue;
         }
     }
@@ -2269,20 +2379,33 @@ float sidebar_width(float avail) {
                     scaled(tok::sidebar_min));
 }
 
-void draw_room(app_t& app, main_ui_state_t& state, const video_frame_t& frame, window_requests_t& requests) {
-    draw_top_bar(app, state, requests);
-    const float pad = scaled(tok::space_lg);
-    const float gap = scaled(tok::space_lg);
-    const bool diagnostics = app.settings().m_show_diagnostics;
-    ImGui::SetCursorPos(ImVec2(pad, ImGui::GetCursorPosY() + pad));
-    const ImVec2 avail = ImGui::GetContentRegionAvail();
-    const float inner_w = avail.x - pad;
-    const float body_h = avail.y - pad - (diagnostics ? scaled(tok::statusbar_h) : 0.0f);
-    const float sidebar_w = sidebar_width(inner_w);
-    const float left_w = inner_w - sidebar_w - gap;
+// Высота подложки ряда управления поверх фона комнаты.
+float controls_pad() {
+    return backdrop_active() ? scaled(tok::space_sm) : 0.0f;
+}
 
-    // Под видео: перемотка и кнопки, затем название видео и автор.
-    const media_item_t* item = app.room().current_item();
+// Ряд управления плеером под видео (существующий путь общего плеера), size — область под ним.
+void begin_controls_block(float width, float height) {
+    // Поверх фона комнаты блок управления получает подложку для читаемости.
+    const float cp = controls_pad();
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(cp, cp));
+    ImGui::BeginChild("##controls", ImVec2(width, std::max(1.0f, height)), ImGuiChildFlags_AlwaysUseWindowPadding,
+                      (backdrop_active() ? ImGuiWindowFlags_None : ImGuiWindowFlags_NoBackground) | ImGuiWindowFlags_NoScrollbar |
+                          ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::PopStyleVar();
+}
+
+// «Смотреть вместе»: общий плеер, его управление и боковая панель (очередь, поиск, история, участники).
+void draw_watch_section(app_t& app, main_ui_state_t& state, const video_frame_t& frame, window_requests_t& requests,
+                        ImVec2 body) {
+    const float gap = scaled(tok::space_lg);
+    const float sidebar_w = sidebar_width(body.x);
+    const float left_w = body.x - sidebar_w - gap;
+
+    // Под видео: перемотка и кнопки, затем название видео и автор. Пока у себя открыт эфир
+    // (одиночный просмотр), плеер показывает его, и подпись — его название.
+    const auto& over = app.playback().override_item();
+    const media_item_t* item = over ? &*over : app.room().current_item();
     push_role(text_role_t::section);
     const float title_h = ImGui::GetTextLineHeight();
     ImGui::PopFont();
@@ -2290,20 +2413,13 @@ void draw_room(app_t& app, main_ui_state_t& state, const video_frame_t& frame, w
     const float meta_h = ImGui::GetTextLineHeight();
     ImGui::PopFont();
     const float meta_block = scaled(tok::space_md) + title_h + scaled(tok::space_xs) + meta_h;
-    const float controls_pad = backdrop_active() ? scaled(tok::space_sm) : 0.0f;
-    const float controls_block = scaled(tok::space_sm) + controls_height() + meta_block + controls_pad * 2;
-    const float video_h = std::max(scaled(tok::video_min_h), body_h - controls_block);
+    const float controls_block = scaled(tok::space_sm) + controls_height() + meta_block + controls_pad() * 2;
+    const float video_h = std::max(scaled(tok::video_min_h), body.y - controls_block);
 
     ImGui::BeginGroup();
     draw_video_area(app, state, frame, requests, ImVec2(left_w, video_h));
     ImGui::SetCursorPosY(ImGui::GetCursorPosY() - ImGui::GetStyle().ItemSpacing.y + scaled(tok::space_sm));
-    // Поверх фона комнаты блок управления получает подложку для читаемости.
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(controls_pad, controls_pad));
-    ImGui::BeginChild("##controls", ImVec2(left_w, std::max(1.0f, body_h - video_h - scaled(tok::space_sm))),
-                      ImGuiChildFlags_AlwaysUseWindowPadding,
-                      (backdrop_active() ? ImGuiWindowFlags_None : ImGuiWindowFlags_NoBackground) | ImGuiWindowFlags_NoScrollbar |
-                          ImGuiWindowFlags_NoScrollWithMouse);
-    ImGui::PopStyleVar();
+    begin_controls_block(left_w, body.y - video_h - scaled(tok::space_sm));
     draw_controls(app, state, requests, false);
     if (item) {
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() - ImGui::GetStyle().ItemSpacing.y + scaled(tok::space_md));
@@ -2323,7 +2439,99 @@ void draw_room(app_t& app, main_ui_state_t& state, const video_frame_t& frame, w
     ImGui::EndChild();
     ImGui::EndGroup();
     ImGui::SameLine(0, gap);
-    draw_sidebar(app, state, ImVec2(sidebar_w, body_h));
+    draw_sidebar(app, state, ImVec2(sidebar_w, body.y));
+}
+
+// «Эфиры»: ряд своего эфира, сцена и панель со списком эфиров. Этап 1 — одиночный просмотр:
+// сцена показывает эфир, открытый у себя (тот же плеер и те же элементы управления), иначе —
+// подсказку. Раздел ничего не запускает сам: эфир открывается только действием в списке.
+void draw_streams_section(app_t& app, main_ui_state_t& state, const video_frame_t& frame, window_requests_t& requests,
+                          ImVec2 body) {
+    const palette_t& p = palette();
+    const float gap = scaled(tok::space_lg);
+    const float sidebar_w = sidebar_width(body.x);
+    const float left_w = body.x - sidebar_w - gap;
+    const ImVec2 origin = ImGui::GetCursorPos();
+    // Поверх фона комнаты ряд получает подложку, как блок управления плеером.
+    const float cp = controls_pad();
+    const float bar_h = scaled(tok::control_h) + cp * 2;
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(cp, cp));
+    ImGui::BeginChild("##streams_toolbar", ImVec2(body.x, bar_h), ImGuiChildFlags_AlwaysUseWindowPadding,
+                      (backdrop_active() ? ImGuiWindowFlags_None : ImGuiWindowFlags_NoBackground) | ImGuiWindowFlags_NoScrollbar |
+                          ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::PopStyleVar();
+    draw_streams_toolbar(app, state, ImGui::GetContentRegionAvail().x);
+    ImGui::EndChild();
+    const float toolbar_h = bar_h + scaled(tok::space_md);
+    const float rest_h = std::max(1.0f, body.y - toolbar_h);
+    ImGui::SetCursorPos(ImVec2(origin.x, origin.y + toolbar_h));
+
+    ImGui::BeginGroup();
+    const auto watched = client::watched_here_stream(app.playback());
+    const auto* info = watched ? app.room().stream(*watched) : nullptr;
+    if (watched) {
+        // Заголовок плитки: точка эфира, название и чей он.
+        const float header_h = scaled(tok::control_h);
+        const ImVec2 hp = ImGui::GetCursorPos();
+        push_role(text_role_t::body_strong);
+        ImGui::SetCursorPosY(hp.y + std::floor((header_h - ImGui::GetTextLineHeight()) * 0.5f));
+        status_dot(color(p.m_danger));
+        ImGui::SameLine(0, scaled(tok::space_sm));
+        const std::string owner = info ? (app.room().member(info->m_owner) ? app.room().member(info->m_owner)->m_name : std::string())
+                                       : std::string();
+        const std::string meta = owner.empty() ? std::string("только у вас") : owner + " · только у вас";
+        push_role(text_role_t::meta);
+        const float meta_w = text_w(meta);
+        ImGui::PopFont();
+        const std::string& title = info ? info->m_name : app.playback().override_item()->m_title;
+        const float title_room = std::max(0.0f, left_w - (ImGui::GetCursorPosX() - hp.x) - meta_w - scaled(tok::space_md));
+        text_ellipsis(title, std::min(text_w(title), title_room));
+        ImGui::PopFont();
+        ImGui::SameLine(0, scaled(tok::space_md));
+        push_role(text_role_t::meta);
+        ImGui::SetCursorPosY(hp.y + std::floor((header_h - ImGui::GetTextLineHeight()) * 0.5f));
+        text_ellipsis(meta, std::max(0.0f, left_w - (ImGui::GetCursorPosX() - hp.x)));
+        ImGui::PopFont();
+        ImGui::SetCursorPos(ImVec2(hp.x, hp.y + header_h));
+
+        const float controls_block = scaled(tok::space_sm) + controls_height() + controls_pad() * 2;
+        const float video_h = std::max(scaled(tok::video_min_h), rest_h - header_h - controls_block);
+        draw_video_area(app, state, frame, requests, ImVec2(left_w, video_h));
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() - ImGui::GetStyle().ItemSpacing.y + scaled(tok::space_sm));
+        begin_controls_block(left_w, rest_h - header_h - video_h - scaled(tok::space_sm));
+        draw_controls(app, state, requests, false);
+        ImGui::EndChild();
+    } else {
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+        ImGui::BeginChild("##streams_stage", ImVec2(left_w, rest_h), ImGuiChildFlags_None,
+                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        ImGui::PopStyleVar();
+        const ImVec2 min = ImGui::GetWindowPos();
+        draw_streams_stage_empty(app, state, min, ImVec2(min.x + left_w, min.y + rest_h));
+        ImGui::EndChild();
+    }
+    ImGui::EndGroup();
+    ImGui::SameLine(0, gap);
+    const float pad = scaled(tok::space_md);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad, pad));
+    ImGui::BeginChild("##streams_panel", ImVec2(sidebar_w, rest_h), ImGuiChildFlags_AlwaysUseWindowPadding);
+    ImGui::PopStyleVar();
+    draw_streams_panel(app, state);
+    ImGui::EndChild();
+}
+
+void draw_room(app_t& app, main_ui_state_t& state, const video_frame_t& frame, window_requests_t& requests) {
+    draw_top_bar(app, state, requests);
+    const float pad = scaled(tok::space_lg);
+    const bool diagnostics = app.settings().m_show_diagnostics;
+    ImGui::SetCursorPos(ImVec2(pad, ImGui::GetCursorPosY() + pad));
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    const ImVec2 body(avail.x - pad, avail.y - pad - (diagnostics ? scaled(tok::statusbar_h) : 0.0f));
+    if (state.m_section == room_section_t::streams) {
+        draw_streams_section(app, state, frame, requests, body);
+    } else {
+        draw_watch_section(app, state, frame, requests, body);
+    }
     if (diagnostics) {
         ImGui::SetCursorPosY(ImGui::GetWindowHeight() - scaled(tok::statusbar_h));
         draw_status_bar(app);
@@ -2373,6 +2581,7 @@ void draw_main_window(app_t& app, main_ui_state_t& state, const video_frame_t& f
     ImGui::PopStyleVar(2);
 
     if (!app.room().in_room()) {
+        state.m_section = room_section_t::watch; // в следующую комнату — с общего просмотра
         draw_top_bar(app, state, requests);
         ImGui::BeginChild("##lobby_scroll", ImVec2(0, 0), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
         draw_lobby(app, state);

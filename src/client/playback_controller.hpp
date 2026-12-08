@@ -74,8 +74,9 @@ public:
     bool audio_only() const { return m_audio_only; }
     void set_sync_config(const sync::drift_config_t& config) { m_drift.set_config(config); }
     // Смотреть свой элемент вместо текущего элемента комнаты (прямая трансляция участника):
-    // комната о нём не знает, участник сообщает «отошёл» и не задерживает остальных.
-    // nullopt — вернуться к комнате.
+    // комната о нём не знает, участник сообщает «отошёл» и не задерживает остальных. Пауза и
+    // перемотка в это время комнате не отправляются. nullopt — вернуться к комнате: следующий
+    // update() загружает текущий элемент комнаты и догоняет общую позицию.
     void set_override(std::optional<media_item_t> item);
     const std::optional<media_item_t>& override_item() const { return m_override; }
 

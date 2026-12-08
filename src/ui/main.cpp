@@ -257,6 +257,7 @@ private:
         int m_step = 0;
         int64_t m_step_at_ms = 0;
         uint64_t m_generation = 0;
+        int64_t m_revision = 0; // ревизия воспроизведения комнаты до переключения раздела
         double m_position = 0;
         std::string m_hwdec; // декодер до сворачивания: после возврата видео должен быть тем же
         bool m_failed = false;
@@ -1228,18 +1229,39 @@ void application_t::selftest_step(int64_t now_ms) {
             ImGui::SetCurrentContext(m_main.m_imgui);
             ImGui::ClosePopupToLevel(0, false);
             m_main_state.m_tab = ui::sidebar_tab_t::queue;
+            if (!ui::streams_section_available(*m_app)) {
+                fail("room has no streams section");
+                break;
+            }
+            // Раздел «Эфиры» — только навигация: ни эфира, ни команды комнате.
+            t.m_revision = m_app->room().room().m_playback.m_revision;
+            t.m_generation = st.m_load_generation;
+            m_main_state.m_section = ui::room_section_t::streams;
             next();
         }
         break;
     case 27:
+        if (elapsed > 1000) {
+            if (m_app->room().room().m_playback.m_revision != t.m_revision || st.m_load_generation != t.m_generation ||
+                m_app->playback().override_item()) {
+                fail("switching to the streams section changed playback");
+                break;
+            }
+            // Раздел возвращается на следующем шаге: снимок делается при отрисовке этого кадра.
+            shot(false, "12-streams-section.png");
+            next("streams section captured, room playback untouched");
+        }
+        break;
+    case 28:
         // Свёрнутое окно: видео выключается, звук (позиция) идёт, поток не перезагружается.
+        m_main_state.m_section = ui::room_section_t::watch;
         SDL_MinimizeWindow(m_main.m_window);
         t.m_generation = st.m_load_generation;
         t.m_hwdec = st.m_hwdec;
         t.m_position = st.position_now(time::steady_us());
         next("main window minimized");
         break;
-    case 28:
+    case 29:
         if (!st.m_video_enabled) {
             const double pos = st.position_now(time::steady_us());
             if (elapsed < 2500) {
@@ -1262,7 +1284,7 @@ void application_t::selftest_step(int64_t now_ms) {
             }
         }
         break;
-    case 29:
+    case 30:
         if (st.m_video_enabled && m_main.visible() && st.m_width > 0 && st.m_started && !st.m_seeking &&
             elapsed > 1500) {
             const double pos = st.position_now(time::steady_us());
@@ -1279,7 +1301,7 @@ void application_t::selftest_step(int64_t now_ms) {
                              m_main.visible(), st.m_width, st.m_height));
         }
         break;
-    case 30:
+    case 31:
         // mpv сообщает декодер вернувшегося видео не сразу. Важно, что аппаратное декодирование не
         // сменилось программным: без GPU-интеропа (виртуальные машины CI) mpv может вернуться с
         // вариантом «-copy» того же декодера.
@@ -1360,7 +1382,7 @@ void application_t::selftest_live_step(int64_t now_ms) {
             break;
         case 1:
             if (room.in_room() && room.server_supports("live")) {
-                m_main_state.m_tab = ui::sidebar_tab_t::streams;
+                m_main_state.m_section = ui::room_section_t::streams;
                 m_main_state.m_live_source = "test";
                 m_main_state.m_live_open = true;
                 next("room created");
@@ -1412,6 +1434,8 @@ void application_t::selftest_live_step(int64_t now_ms) {
             break;
         case 6:
             if (const auto* s = room.stream(t.m_stream_id); s && !s->m_viewers.empty()) {
+                // Заглушку своего эфира в общем плеере снимаем в разделе «Смотреть вместе».
+                m_main_state.m_section = ui::room_section_t::watch;
                 next("viewer joined");
             } else if (elapsed > 120'000) {
                 fail("no viewer within 120 s");
@@ -1498,7 +1522,10 @@ void application_t::selftest_live_step(int64_t now_ms) {
         if (room.in_room() && !room.streams().empty()) {
             t.m_stream_id = room.streams().front().m_id;
             t.m_live_room_id = room.room().m_room_id;
-            m_main_state.m_tab = ui::sidebar_tab_t::streams;
+            // Переход в раздел «Эфиры» сам ничего не открывает и комнате ничего не отправляет.
+            t.m_revision = room.room().m_playback.m_revision;
+            t.m_generation = st.m_load_generation;
+            m_main_state.m_section = ui::room_section_t::streams;
             next("stream listed: " + t.m_stream_id);
         } else if (elapsed > 60'000) {
             fail("no stream in the room");
@@ -1506,12 +1533,30 @@ void application_t::selftest_live_step(int64_t now_ms) {
         break;
     case 3:
         if (elapsed > 1200) {
-            shot("30-streams-tab.png");
-            m_app->watch_stream_here(t.m_stream_id);
-            next("watching here");
+            if (m_app->playback().override_item() || diag() || room.room().m_playback.m_revision != t.m_revision ||
+                st.m_load_generation != t.m_generation) {
+                fail(std::format("opening the streams section started a stream or changed room playback "
+                                 "(revision {} -> {}, load {} -> {})", t.m_revision, room.room().m_playback.m_revision,
+                                 t.m_generation, st.m_load_generation));
+                break;
+            }
+            // Действие — на следующем шаге: снимок делается при отрисовке этого кадра.
+            shot("30-streams-section.png");
+            next("streams section is navigation only");
         }
         break;
     case 4:
+        // То же действие, что у кнопки «Смотреть у себя»: по id эфира.
+        if (!m_app->run_stream_action(client::stream_action_t::watch_here, t.m_stream_id)) {
+            fail("watch here is not available for the stream");
+            break;
+        }
+        // Плашка диагностики в углу кадра может закрыть окно испытательного изображения, по
+        // которому проверяются снимки 31 и 33: на время этих снимков она скрыта.
+        m_app->settings().m_show_diagnostics = false;
+        next("watching here by stream id");
+        break;
+    case 5:
         if (st.m_has_media && st.m_started && st.m_width > 0 && m_app->playback().phase() == client::local_phase_t::ready) {
             next(std::format("first frame after {} ms, {}x{}, hwdec={}", elapsed, st.m_width, st.m_height,
                              st.m_hwdec.empty() ? "-" : st.m_hwdec));
@@ -1519,7 +1564,7 @@ void application_t::selftest_live_step(int64_t now_ms) {
             fail("stream did not start playing: " + live_state_text());
         }
         break;
-    case 5: {
+    case 6: {
         // Задержка (оценка по часам сервера) и частота кадров после разгона.
         if (elapsed < 3000) {
             break;
@@ -1568,14 +1613,15 @@ void application_t::selftest_live_step(int64_t now_ms) {
         }
         break;
     }
-    case 6:
+    case 7:
+        m_app->settings().m_show_diagnostics = true;
         m_app->playback().set_audio_only(true, time::steady_us());
         if (const auto d = diag()) {
             t.m_frames = d->m_stats.m_video.m_frames;
         }
         next("audio only on");
         break;
-    case 7:
+    case 8:
         if (elapsed > 12'000) {
             const auto d = diag();
             if (!d) {
@@ -1598,7 +1644,7 @@ void application_t::selftest_live_step(int64_t now_ms) {
             next(std::format("audio only: {} video frames after switching, decoder off", after));
         }
         break;
-    case 8:
+    case 9:
         if (const auto d = diag(); d && d->m_stats.m_video.m_frames > t.m_frames + 60 && st.m_video_enabled &&
                                    st.m_width > 0 && elapsed > 1500) {
             next("video is back");
@@ -1606,26 +1652,61 @@ void application_t::selftest_live_step(int64_t now_ms) {
             fail("video did not come back after audio-only");
         }
         break;
-    case 9:
-        m_app->play_stream_for_all(t.m_stream_id);
+    case 10:
+        if (!m_app->run_stream_action(client::stream_action_t::return_to_room, t.m_stream_id)) {
+            fail("return to room is not available while watching here");
+            break;
+        }
+        next("returning to the room");
+        break;
+    case 11: {
+        // Очередь комнаты пуста: возврат — это снятие подмены, плеер без эфира, «Смотреть у себя» снова доступно.
+        if (!m_app->playback().override_item() && !st.m_has_media && !diag() &&
+            m_app->stream_action_state(client::stream_action_t::watch_here, t.m_stream_id).m_enabled && elapsed > 800) {
+            shot("34-returned-to-room.png");
+            next("back to room playback");
+        } else if (elapsed > 10'000) {
+            fail("did not return to room playback");
+        }
+        break;
+    }
+    case 12:
+        if (!m_app->run_stream_action(client::stream_action_t::show_to_all, t.m_stream_id)) {
+            fail("show to everyone is not available");
+            break;
+        }
         next("stream put into the room queue");
         break;
-    case 10: {
+    case 13: {
         const auto* item = room.current_item();
         if (item && item->m_source == "live" && !m_app->playback().override_item() && st.m_started && st.m_width > 0 &&
             m_app->playback().phase() == client::local_phase_t::ready && elapsed > 2000) {
-            shot("32-room-live-item.png");
+            t.m_revision = room.room().m_playback.m_revision;
+            t.m_generation = st.m_load_generation;
+            m_main_state.m_section = ui::room_section_t::watch;
             next("room plays the stream");
         } else if (elapsed > 30'000) {
             fail("room item did not play: " + live_state_text());
         }
         break;
     }
-    case 11:
+    case 14:
+        if (elapsed > 800) {
+            // Только ревизия комнаты: поколение загрузки у эфира меняет и регулятор задержки (переоткрытие ленты).
+            if (room.room().m_playback.m_revision != t.m_revision) {
+                fail(std::format("switching back to the shared section changed room playback (revision {} -> {})",
+                                 t.m_revision, room.room().m_playback.m_revision));
+                break;
+            }
+            shot("32-room-live-item.png");
+            next("shared section shows the room item");
+        }
+        break;
+    case 15:
         m_app->disconnect();
         next("disconnected viewer from server");
         break;
-    case 12:
+    case 16:
         if (room.state() == client::connection_state_t::offline && !room.in_room() && !st.m_has_media) {
             m_app->connect_server(t.m_server);
             m_app->join(t.m_live_room_id, {});
@@ -1634,15 +1715,21 @@ void application_t::selftest_live_step(int64_t now_ms) {
             fail("viewer did not disconnect");
         }
         break;
-    case 13:
+    case 17:
         if (room.in_room() && room.stream(t.m_stream_id)) {
-            m_app->watch_stream_here(t.m_stream_id);
+            m_main_state.m_section = ui::room_section_t::streams;
+            if (!m_app->run_stream_action(client::stream_action_t::watch_here, t.m_stream_id)) {
+                fail("watch here is not available after reconnect");
+                break;
+            }
+            m_app->settings().m_show_diagnostics = false; // снимок 33 проверяется по изображению
+
             next("watching after reconnect");
         } else if (elapsed > 20'000) {
             fail("viewer did not rejoin the room");
         }
         break;
-    case 14:
+    case 18:
         if (const auto d = diag(); d && d->m_stats.m_video.m_frames > 20 && st.m_has_media && st.m_started &&
                                    st.m_width > 0 && m_app->playback().phase() == client::local_phase_t::ready) {
             const auto& peer = d->m_stats.m_peer;
@@ -1658,13 +1745,13 @@ void application_t::selftest_live_step(int64_t now_ms) {
             fail("stream did not play after reconnect: " + live_state_text());
         }
         break;
-    case 15:
+    case 19:
         if (elapsed > 1000) {
             room.leave_room();
             next("left the room");
         }
         break;
-    case 16:
+    case 20:
         if (room.streams().empty() && elapsed > 1500) {
             t.m_step = 100;
         }

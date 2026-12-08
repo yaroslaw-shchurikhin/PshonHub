@@ -7,6 +7,7 @@
 #include "client/media_service.hpp"
 #include "client/playback_controller.hpp"
 #include "client/room_client.hpp"
+#include "client/stream_actions.hpp"
 #include "client/watch_history.hpp"
 #include "config/settings.hpp"
 #include "core/task_queue.hpp"
@@ -97,7 +98,14 @@ public:
 #if PH_HAVE_LIVE
     client::live_service_t* live() { return m_live.get(); }
 #endif
-    // Смотреть трансляцию участника у себя, не меняя очередь комнаты (nullopt — вернуться).
+    // Действие над эфиром участника по его id — единственная точка входа раздела «Эфиры».
+    // Проверяет права и возможности сервера (client::stream_action_state) и выполняет действие;
+    // false — действие сейчас недоступно, ничего не отправлено.
+    bool run_stream_action(client::stream_action_t action, const std::string& stream_id);
+    client::stream_action_state_t stream_action_state(client::stream_action_t action, const std::string& stream_id) const;
+    // Одиночный просмотр (этап 1): эфир заменяет у себя воспроизведение комнаты через
+    // playback_controller_t::set_override; stop_watching_here снимает замену, и плеер
+    // возвращается к элементу и позиции комнаты.
     void watch_stream_here(const std::string& stream_id);
     void stop_watching_here();
     // Поставить трансляцию в очередь комнаты и включить её (для всех).

@@ -28,6 +28,11 @@ constexpr int64_t k_toast_ms = 4500;
 constexpr std::string_view k_update_log = "update";
 constexpr int64_t k_update_run_interval_ms = 60 * 60 * 1000;
 constexpr uint64_t k_max_update_size = 1ull << 30;
+#if PH_HAVE_LIVE
+constexpr bool k_live_built = true;
+#else
+constexpr bool k_live_built = false;
+#endif
 
 std::string random_token() {
     std::random_device rd;
@@ -911,6 +916,23 @@ void app_t::install_update_on_exit() {
         return;
     }
     m_update_installer_started = true;
+}
+
+client::stream_action_state_t app_t::stream_action_state(client::stream_action_t action, const std::string& stream_id) const {
+    return client::stream_action_state(action, client::stream_action_context(*m_room, *m_playback, stream_id, k_live_built));
+}
+
+bool app_t::run_stream_action(client::stream_action_t action, const std::string& stream_id) {
+    if (!stream_action_state(action, stream_id).m_enabled) {
+        return false;
+    }
+    switch (action) {
+    case client::stream_action_t::watch_here: watch_stream_here(stream_id); break;
+    case client::stream_action_t::return_to_room: stop_watching_here(); break;
+    case client::stream_action_t::show_to_all: play_stream_for_all(stream_id); break;
+    case client::stream_action_t::stop: m_room->stream_stop(stream_id); break;
+    }
+    return true;
 }
 
 void app_t::watch_stream_here(const std::string& stream_id) {

@@ -94,6 +94,7 @@ inline constexpr float menu_w = 220.0f;       // меню действий ст�
 // Шапка и раскладка комнаты
 inline constexpr float topbar_h = 48.0f;
 inline constexpr float room_title_max_w = 280.0f; // дальше название обрезается с подсказкой
+inline constexpr float room_title_min_w = 96.0f;  // уже — шапка сворачивает подпись состояния и индикатор эфира
 inline constexpr float wide_layout_min = 1000.0f; // от этой ширины — широкая панель
 inline constexpr float sidebar_min = 288.0f;
 inline constexpr float sidebar_max = 360.0f;

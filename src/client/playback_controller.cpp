@@ -690,7 +690,8 @@ void playback_controller_t::report_status(int64_t now_us, bool force) {
 // ---- действия пользователя --------------------------------------------------------
 
 void playback_controller_t::toggle_pause() {
-    if (!m_room.in_room() || !m_room.can_control() || m_item_id.empty()) {
+    // Пока у себя открыт эфир, плеер играет не элемент комнаты: пауза ушла бы в комнату с чужой позицией.
+    if (!m_room.in_room() || !m_room.can_control() || m_item_id.empty() || m_override) {
         return;
     }
     const int64_t now = time::steady_us();
@@ -709,7 +710,7 @@ void playback_controller_t::toggle_pause() {
 }
 
 void playback_controller_t::seek(double position) {
-    if (!m_room.in_room() || !m_room.can_control() || !can_seek()) {
+    if (!m_room.in_room() || !m_room.can_control() || !can_seek() || m_override) {
         return;
     }
     const double dur = duration();

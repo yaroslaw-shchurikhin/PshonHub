@@ -235,7 +235,133 @@ client::live_start_options_t live_options_from_settings(app_t& app, const main_u
 }
 #endif
 
-void draw_streams_tab(app_t& app, main_ui_state_t& state) {
+bool streams_section_available(app_t& app) {
+    return app.room().in_room() && app.room().server_supports("live");
+}
+
+void draw_streams_toolbar(app_t& app, main_ui_state_t& state, float width) {
+    const palette_t& p = palette();
+    auto& room = app.room();
+    const float btn = scaled(tok::control_h);
+    const float gap = scaled(tok::space_xs);
+    const float y = ImGui::GetCursorPosY();
+    const float x0 = ImGui::GetCursorPosX();
+    const auto center_text = [&] { ImGui::SetCursorPosY(y + std::floor((btn - ImGui::GetTextLineHeight()) * 0.5f)); };
+#if !PH_HAVE_LIVE
+    (void)state;
+    (void)p;
+    (void)room;
+    push_role(text_role_t::meta);
+    center_text();
+    text_dim("Эта сборка PshonHub собрана без трансляций");
+    ImGui::PopFont();
+    ImGui::SetCursorPos(ImVec2(x0 + width - btn, y));
+    icon_button("##own_stream", icon_t::live,
+                {.m_tooltip = "Начать свой эфир", .m_disabled_tooltip = "Эта сборка PshonHub собрана без трансляций",
+                 .m_disabled = true});
+#else
+    auto* live = app.live();
+    const auto live_state = live ? live->state() : client::live_state_t::idle;
+    const bool running = live_state != client::live_state_t::idle;
+    // Слева — состояние своего эфира; справа — его параметры и «начать или завершить».
+    const float right_w = running ? btn * 2 + gap : btn;
+    if (running) {
+        push_role(text_role_t::body_strong);
+        center_text();
+        status_dot(color(p.m_danger));
+        ImGui::SameLine(0, scaled(tok::space_sm));
+        center_text();
+        const int64_t elapsed_s = (time::steady_us() - live->started_us()) / 1'000'000;
+        std::string text = "Запуск трансляции…";
+        if (live_state == client::live_state_t::live) {
+            const auto* own = room.stream(live->stream_id());
+            text = std::format("Вы в эфире · {} · {}", viewers_text(own ? own->m_viewers.size() : 0),
+                               str::format_duration(static_cast<double>(elapsed_s)));
+        }
+        text_ellipsis(text, std::max(0.0f, width - right_w - scaled(tok::space_md) - (ImGui::GetCursorPosX() - x0)));
+        ImGui::PopFont();
+    } else {
+        push_role(text_role_t::meta);
+        center_text();
+        text_ellipsis(room.can_stream() ? "Свой эфир не запущен" : "Владелец комнаты не разрешил вам трансляции",
+                      std::max(0.0f, width - right_w - scaled(tok::space_md)));
+        ImGui::PopFont();
+    }
+    ImGui::SetCursorPos(ImVec2(x0 + width - right_w, y));
+    if (running) {
+        if (icon_button("##own_stream_params", icon_t::sliders, {.m_tooltip = "Параметры своего эфира"})) {
+            state.m_live_open = true;
+        }
+        ImGui::SameLine(0, gap);
+    }
+    icon_button_options_t toggle{.m_tooltip = running ? "Завершить свой эфир" : "Начать свой эфир"};
+    toggle.m_active = running;
+    toggle.m_disabled = !running && (!live || !room.can_stream());
+    toggle.m_disabled_tooltip = "Владелец комнаты не разрешил вам трансляции";
+    if (icon_button("##own_stream", icon_t::live, toggle)) {
+        if (running) {
+            live->stop();
+        } else {
+            state.m_live_open = true;
+        }
+    }
+#endif
+    ImGui::SetCursorPos(ImVec2(x0, y + btn));
+    ImGui::Dummy(ImVec2(0, 0));
+}
+
+void draw_streams_stage_empty(app_t& app, main_ui_state_t& state, ImVec2 min, ImVec2 max) {
+    auto& room = app.room();
+    const ImVec2 center((min.x + max.x) * 0.5f, (min.y + max.y) * 0.5f);
+    std::string text;
+    const char* button = nullptr;
+    bool accent = false;
+    room_section_t go_to = state.m_section;
+    bool open_live = false;
+    const auto* current = room.current_item();
+    const auto room_stream = current ? protocol::parse_live_locator(current->m_locator) : std::nullopt;
+    const bool any_foreign = std::ranges::any_of(room.streams(), [&](const auto& s) { return s.m_owner != room.member_id(); });
+    if (room_stream && room.stream(*room_stream)) {
+        text = std::format("Комната смотрит эфир «{}»", current->m_title);
+        button = "Смотреть вместе";
+        go_to = room_section_t::watch;
+    } else if (any_foreign) {
+        text = "Выберите эфир в списке, чтобы смотреть его у себя. Комната продолжит без вас";
+    } else if (!room.streams().empty()) {
+        text = "Ваш эфир идёт. Его видят те, кто открыл его у себя, или все, если показать его комнате";
+    } else {
+        text = "Сейчас никто не транслирует";
+#if PH_HAVE_LIVE
+        if (room.can_stream() && app.live() && app.live()->state() == client::live_state_t::idle) {
+            button = "Начать свой эфир";
+            accent = true;
+            open_live = true;
+        }
+#endif
+    }
+    const float wrap = std::min(max.x - min.x - scaled(tok::space_3xl), scaled(tok::placeholder_wrap));
+    const ImVec2 ts = ImGui::CalcTextSize(text.c_str(), nullptr, false, wrap);
+    const float button_h = button ? ImGui::GetFrameHeight() + scaled(tok::space_md) : 0.0f;
+    const float top = center.y - (ts.y + button_h) * 0.5f;
+    ImGui::SetCursorScreenPos(ImVec2(center.x - ts.x * 0.5f, top));
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrap);
+    ImGui::PushStyleColor(ImGuiCol_Text, palette().m_text_dim);
+    ImGui::TextWrapped("%s", text.c_str());
+    ImGui::PopStyleColor();
+    ImGui::PopTextWrapPos();
+    if (button) {
+        const float w = std::max(scaled(tok::button_w), ImGui::CalcTextSize(button).x + ImGui::GetStyle().FramePadding.x * 2);
+        ImGui::SetCursorScreenPos(ImVec2(center.x - w * 0.5f, top + ts.y + scaled(tok::space_md)));
+        const bool clicked = accent ? accent_button(button, ImVec2(w, 0)) : ImGui::Button(button, ImVec2(w, 0));
+        if (clicked) {
+            // Только навигация или открытие диалога: эфир и воспроизведение комнаты не меняются.
+            state.m_section = go_to;
+            state.m_live_open = open_live;
+        }
+    }
+}
+
+void draw_streams_panel(app_t& app, main_ui_state_t& state) {
     auto& room = app.room();
     const palette_t& p = palette();
     if (!room.server_supports("live")) {
@@ -251,58 +377,30 @@ void draw_streams_tab(app_t& app, main_ui_state_t& state) {
     text_dim("Эта сборка PshonHub собрана без трансляций.");
     ImGui::PopTextWrapPos();
 #else
+    (void)state;
     auto* live = app.live();
     if (!live) {
         return;
     }
+    using client::stream_action_t;
     const float width = ImGui::GetContentRegionAvail().x;
     const float gap = scaled(tok::space_sm);
     ImGui::PushTextWrapPos(0);
-    const auto live_state = live->state();
-    if (live_state == client::live_state_t::idle) {
-        const bool allowed = room.can_stream();
-        if (accent_button("Начать трансляцию", ImVec2(width, 0), allowed)) {
-            state.m_live_open = true;
-        }
-        if (!allowed) {
-            text_meta("Владелец комнаты не разрешил вам трансляции");
-        }
-    } else {
-        // Свой эфир: состояние и остановка.
-        push_role(text_role_t::body_strong);
-        status_dot(color(p.m_danger));
-        ImGui::SameLine(0, gap);
-        const int64_t elapsed_s = (time::steady_us() - live->started_us()) / 1'000'000;
-        if (live_state == client::live_state_t::live) {
-            const auto* own = room.stream(live->stream_id());
-            ImGui::TextUnformatted(std::format("Вы в эфире · {} · {}", viewers_text(own ? own->m_viewers.size() : 0),
-                                               str::format_duration(static_cast<double>(elapsed_s)))
-                                       .c_str());
-        } else {
-            ImGui::TextUnformatted("Запуск трансляции…");
-        }
-        ImGui::PopFont();
-        const float half = std::floor((width - gap) * 0.5f);
-        if (ImGui::Button("Параметры", ImVec2(half, 0))) {
-            state.m_live_open = true;
-        }
-        ImGui::SameLine(0, gap);
-        if (ImGui::Button("Остановить", ImVec2(half, 0))) {
-            live->stop();
-        }
-        if (live_state == client::live_state_t::live && app.settings().m_show_diagnostics &&
-            disclosure("##send_diag", "Диагностика отправки")) {
-            draw_sender_diagnostics(*live);
-        }
+    if (live->state() == client::live_state_t::live && app.settings().m_show_diagnostics &&
+        disclosure("##send_diag", "Диагностика отправки")) {
+        draw_sender_diagnostics(*live);
     }
-    ImGui::Dummy(ImVec2(0, scaled(tok::space_xs)));
 
     const auto& streams = room.streams();
     if (streams.empty()) {
         text_meta("Сейчас никто не транслирует");
+    } else {
+        push_role(text_role_t::body_strong);
+        ImGui::TextUnformatted(std::format("В эфире · {}", streams.size()).c_str());
+        ImGui::PopFont();
     }
-    const auto& over = app.playback().override_item();
-    const std::string watching_here = over ? protocol::parse_live_locator(over->m_locator).value_or("") : "";
+    const auto* current = room.current_item();
+    const auto room_stream = current ? protocol::parse_live_locator(current->m_locator) : std::nullopt;
     for (const auto& s : streams) {
         ImGui::PushID(s.m_id.c_str());
         const ImVec2 row = ImGui::GetCursorScreenPos();
@@ -315,15 +413,26 @@ void draw_streams_tab(app_t& app, main_ui_state_t& state) {
         text_ellipsis(s.m_name, ImGui::GetContentRegionAvail().x);
         ImGui::PopFont();
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() - ImGui::GetStyle().ItemSpacing.y + scaled(tok::space_hair));
-        text_meta(std::format("В эфире · {} · {}", own ? std::string("вы") : member_name(app, s.m_owner),
-                              viewers_text(s.m_viewers.size())));
+        std::string status = std::format("В эфире · {} · {}", own ? std::string("вы") : member_name(app, s.m_owner),
+                                         viewers_text(s.m_viewers.size()));
+        if (app.stream_action_state(stream_action_t::return_to_room, s.m_id).m_visible) {
+            status += " · у вас";
+        }
+        if (room_stream == s.m_id) {
+            status += " · показывается всем";
+        }
+        text_meta(status);
         if (const std::string meta = stream_meta(s); !meta.empty()) {
             ImGui::SetCursorPosY(ImGui::GetCursorPosY() - ImGui::GetStyle().ItemSpacing.y + scaled(tok::space_hair));
             text_meta(meta);
         }
-        // Кнопки в ряд, перенос — если ряд не помещается.
+        // Кнопки в ряд, перенос — если ряд не помещается. Каждое действие — по id этого эфира.
         float x = 0;
-        const auto place = [&](const char* label) {
+        const auto action_button = [&](stream_action_t action, const char* label, const char* tooltip) {
+            const auto st = app.stream_action_state(action, s.m_id);
+            if (!st.m_visible) {
+                return;
+            }
             const float w = ImGui::CalcTextSize(label).x + ImGui::GetStyle().FramePadding.x * 2;
             if (x > 0 && x + gap + w <= width) {
                 ImGui::SameLine(0, gap);
@@ -331,34 +440,17 @@ void draw_streams_tab(app_t& app, main_ui_state_t& state) {
             } else {
                 x = w;
             }
-        };
-        if (!own) {
-            const char* label = watching_here == s.m_id ? "Вернуться к комнате" : "Смотреть у себя";
-            place(label);
+            ImGui::BeginDisabled(!st.m_enabled);
             if (ImGui::Button(label)) {
-                if (watching_here == s.m_id) {
-                    app.stop_watching_here();
-                } else {
-                    app.watch_stream_here(s.m_id);
-                }
+                app.run_stream_action(action, s.m_id);
             }
-            ImGui::SetItemTooltip("Только у вас: комната продолжает своё, вы её не задерживаете");
-        }
-        place("Показать всем");
-        ImGui::BeginDisabled(!room.can_edit_queue());
-        if (ImGui::Button("Показать всем")) {
-            app.play_stream_for_all(s.m_id);
-        }
-        ImGui::EndDisabled();
-        ImGui::SetItemTooltip(room.can_edit_queue() ? "Добавить в очередь комнаты и включить у всех"
-                                                    : "Владелец комнаты не разрешил вам менять очередь");
-        if (!own && room.is_owner()) {
-            place("Остановить");
-            if (ImGui::Button("Остановить")) {
-                room.stream_stop(s.m_id);
-            }
-            ImGui::SetItemTooltip("Остановить чужую трансляцию (владелец комнаты)");
-        }
+            ImGui::EndDisabled();
+            ImGui::SetItemTooltip("%s", st.m_reason ? st.m_reason : tooltip);
+        };
+        action_button(stream_action_t::watch_here, "Смотреть у себя", "Только у вас: комната продолжает своё, вы её не задерживаете");
+        action_button(stream_action_t::return_to_room, "Вернуться к комнате", "Закрыть эфир у себя и продолжить с комнатой");
+        action_button(stream_action_t::show_to_all, "Показать всем", "Добавить в очередь комнаты и включить у всех");
+        action_button(stream_action_t::stop, "Остановить", "Остановить чужую трансляцию (владелец комнаты)");
         ImGui::Dummy(ImVec2(0, scaled(tok::space_xs)));
         ImGui::PopID();
     }
@@ -430,7 +522,7 @@ void draw_live_indicator(app_t& app, main_ui_state_t& state) {
     const ImVec2 min = ImGui::GetCursorScreenPos();
     const ImVec2 size(live_indicator_width(app), scaled(tok::control_h));
     if (ImGui::InvisibleButton("##live_indicator", size)) {
-        state.m_tab = sidebar_tab_t::streams;
+        state.m_section = room_section_t::streams;
     }
     const bool hovered = ImGui::IsItemHovered();
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -444,7 +536,7 @@ void draw_live_indicator(app_t& app, main_ui_state_t& state) {
     push_role(text_role_t::meta);
     dl->AddText(ImVec2(min.x + pad + r * 2 + pad, min.y + (size.y - ImGui::GetTextLineHeight()) * 0.5f), color(p.m_text), text.c_str());
     ImGui::PopFont();
-    ImGui::SetItemTooltip("Идёт захват экрана для трансляции. Открыть список трансляций");
+    ImGui::SetItemTooltip("Идёт захват экрана для трансляции. Открыть раздел «Эфиры»");
 }
 
 void draw_live_dialog(app_t& app, main_ui_state_t& state) {
