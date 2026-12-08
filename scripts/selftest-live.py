@@ -38,6 +38,8 @@ SCENARIOS = {
             "41-b-watches-a.png": "multi-b",
             "42-two-broadcasts.png": "multi-watch",
             "43-focus.png": "multi-watch",
+            "57-thumb-switched.png": "multi-watch",
+            "59-streams-list.png": "multi-watch",
             "44-b-reconnected.png": "multi-watch",
             "45-a-ended.png": "multi-watch",
             "46-returned.png": None,

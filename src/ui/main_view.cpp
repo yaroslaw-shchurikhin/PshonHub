@@ -2573,50 +2573,43 @@ void draw_watch_section(app_t& app, main_ui_state_t& state, const video_frame_t&
     draw_sidebar(app, state, ImVec2(sidebar_w, body.y));
 }
 
-// «Эфиры»: ряд своего эфира и раскладки, сцена и панель со списком эфиров. Сцена показывает эфиры,
-// открытые у себя (плитки по раскладке), иначе — подсказку. Раздел ничего не запускает сам: эфир
-// открывается только действием в списке.
+// «Эфиры»: ряд над сценой (раскладка, «В эфире · N» со списком эфиров поверх сцены, общее видео, свой
+// эфир) и сцена на всю ширину. Сцена показывает видео, открытые у себя (кадры по раскладке), иначе —
+// подсказку. Раздел ничего не запускает сам: эфир открывается только действием в списке.
 void draw_streams_section(app_t& app, main_ui_state_t& state, const video_frame_t& frame, window_requests_t& requests,
                           ImVec2 body) {
-    const float gap = scaled(tok::space_lg);
-    const float sidebar_w = sidebar_width(body.x);
-    const float left_w = body.x - sidebar_w - gap;
     const ImVec2 origin = ImGui::GetCursorPos();
     // Поверх фона комнаты ряд получает подложку, как блок управления плеером.
     const float cp = controls_pad();
     const float bar_h = scaled(tok::control_h) + cp * 2;
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(cp, cp));
-    ImGui::BeginChild("##streams_toolbar", ImVec2(body.x, bar_h), ImGuiChildFlags_AlwaysUseWindowPadding,
+    ImGui::BeginChild("##streams_toolbar", ImVec2(body.x, bar_h),
+                      ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_NavFlattened,
                       (backdrop_active() ? ImGuiWindowFlags_None : ImGuiWindowFlags_NoBackground) | ImGuiWindowFlags_NoScrollbar |
                           ImGuiWindowFlags_NoScrollWithMouse);
     ImGui::PopStyleVar();
     draw_streams_toolbar(app, state, ImGui::GetContentRegionAvail().x);
     ImGui::EndChild();
-    const float toolbar_h = bar_h + scaled(tok::space_md);
+    const float toolbar_h = bar_h + scaled(tok::space_sm);
     const float rest_h = std::max(1.0f, body.y - toolbar_h);
     ImGui::SetCursorPos(ImVec2(origin.x, origin.y + toolbar_h));
 
-    // Плитки — эфиры у себя и общее видео, если его добавили; без них — подсказка.
+    // Кадры — эфиры у себя и общее видео, если его добавили; без них — подсказка. Список «В эфире»
+    // открывается поверх: размер сцены от него не зависит.
     const bool has_tiles = !app.broadcast_layout().m_order.empty();
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-    // У плиток своя подложка; подсказка без эфиров — на подложке сцены, как раньше.
-    ImGui::BeginChild("##streams_stage", ImVec2(left_w, rest_h), ImGuiChildFlags_None,
+    // У кадров своя подложка; подсказка без эфиров — на подложке сцены, как раньше.
+    ImGui::BeginChild("##streams_stage", ImVec2(body.x, rest_h), ImGuiChildFlags_NavFlattened,
                       (has_tiles ? ImGuiWindowFlags_NoBackground : ImGuiWindowFlags_None) |
                           ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     ImGui::PopStyleVar();
     if (has_tiles) {
-        draw_broadcast_stage(app, state, frame, ImVec2(left_w, rest_h), requests);
+        draw_broadcast_stage(app, state, frame, ImVec2(body.x, rest_h), requests);
     } else {
+        state.m_tile_overlays.clear();
         const ImVec2 min = ImGui::GetWindowPos();
-        draw_streams_stage_empty(app, state, min, ImVec2(min.x + left_w, min.y + rest_h));
+        draw_streams_stage_empty(app, state, min, ImVec2(min.x + body.x, min.y + rest_h));
     }
-    ImGui::EndChild();
-    ImGui::SameLine(0, gap);
-    const float pad = scaled(tok::space_md);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad, pad));
-    ImGui::BeginChild("##streams_panel", ImVec2(sidebar_w, rest_h), ImGuiChildFlags_AlwaysUseWindowPadding);
-    ImGui::PopStyleVar();
-    draw_streams_panel(app, state);
     ImGui::EndChild();
 }
 

@@ -38,6 +38,24 @@ struct icon_button_options_t {
 
 bool icon_button(const char* id, icon_t icon, const icon_button_options_t& options = {});
 
+// Кнопка с иконкой и подписью (панели инструментов). Без подписи — квадратная, как icon_button.
+struct icon_text_button_options_t {
+    std::optional<icon_t> m_icon;     // иконка слева (контур tok::icon_sm)
+    const char* m_tooltip = nullptr;
+    const char* m_disabled_tooltip = nullptr;
+    bool m_active = false;            // выбранное состояние: подложка с оттенком акцента и акцентная иконка
+    bool m_primary = false;           // основное действие: акцентная заливка
+    bool m_live = false;              // идёт свой эфир: подложка с оттенком m_danger
+    bool m_dot = false;               // точка эфира перед подписью
+    bool m_chevron = false;           // стрелка вниз после подписи: кнопка открывает список
+    bool m_disabled = false;
+};
+float icon_text_button_width(std::string_view label, const icon_text_button_options_t& options);
+bool icon_text_button(const char* id, std::string_view label, const icon_text_button_options_t& options);
+
+// У последнего элемента клавиатурный фокус и его рамка видна (фокус получен клавиатурой, а не щелчком).
+bool item_keyboard_focused();
+
 // Кнопка «⋯», открывающая меню. true — меню открыто, вызывающий заполняет его и вызывает EndPopup().
 bool menu_button(const char* id, const char* tooltip, const icon_button_options_t& options = {});
 

@@ -19,6 +19,9 @@ using namespace ph::test;
 
 namespace {
 
+// Сетка и главный кадр: промежуток и наибольшая ширина миниатюры под главным кадром.
+constexpr client::tile_metrics_t k_fixed{.m_gap = 10, .m_thumb_w = 144};
+
 // Поток трансляции без сети: поколение, сбой и «только звук» задаёт тест.
 class fake_feed_t final : public media::live_feed_t {
 public:
@@ -272,10 +275,11 @@ TEST_CASE("broadcast watches: changing the main tile and the order keeps both wa
     layout.make_main(tile_id_t::broadcast(b));
     CHECK(layout.m_mode == client::broadcast_layout_mode_t::focus);
     CHECK(layout.m_order == std::vector<tile_id_t>{tile_id_t::broadcast(b), tile_id_t::broadcast(a)});
-    const auto tiles = client::broadcast_tiles(layout, 1000, 500, 10, 40);
+    const auto tiles = client::broadcast_tiles(layout, 1000, 500, k_fixed);
     REQUIRE(tiles.size() == 2);
     CHECK(tiles[0].m_id == tile_id_t::broadcast(b));
     CHECK(tiles[0].m_main);
+    CHECK(tiles[1].m_thumb);
     CHECK(tiles[0].m_w > tiles[1].m_w);
     layout.m_mode = client::broadcast_layout_mode_t::grid;
     layout.sync(f.m_watches->ids()); // порядок показа не зависит от порядка открытия
@@ -368,34 +372,104 @@ TEST_CASE("broadcast watches: hidden tiles stop video, the stream keeps only sou
 TEST_CASE("broadcast layout: grid and focus tiles") {
     using client::tile_id_t;
     client::broadcast_layout_t layout;
-    CHECK(client::broadcast_tiles(layout, 800, 400, 10, 40).empty());
+    CHECK(client::broadcast_tiles(layout, 800, 400, k_fixed).empty());
     layout.sync(std::vector<uint64_t>{7});
-    auto tiles = client::broadcast_tiles(layout, 800, 400, 10, 40);
+    auto tiles = client::broadcast_tiles(layout, 800, 400, k_fixed);
     REQUIRE(tiles.size() == 1);
     CHECK(tiles[0].m_w == 800);
     CHECK(tiles[0].m_h == 400);
 
     layout.sync(std::vector<uint64_t>{7, 9});
-    tiles = client::broadcast_tiles(layout, 800, 400, 10, 40); // широкая сцена — рядом
+    tiles = client::broadcast_tiles(layout, 800, 400, k_fixed); // широкая сцена — рядом
     REQUIRE(tiles.size() == 2);
     CHECK(tiles[0].m_y == tiles[1].m_y);
     CHECK(tiles[0].m_w == tiles[1].m_w);
     CHECK(tiles[1].m_x >= tiles[0].m_x + tiles[0].m_w + 10);
     CHECK(tiles[1].m_x + tiles[1].m_w <= 800);
-    tiles = client::broadcast_tiles(layout, 400, 800, 10, 40); // узкая — столбцом
+    tiles = client::broadcast_tiles(layout, 400, 800, k_fixed); // узкая — столбцом
     REQUIRE(tiles.size() == 2);
     CHECK(tiles[0].m_x == tiles[1].m_x);
     CHECK(tiles[1].m_y >= tiles[0].m_y + tiles[0].m_h + 10);
     CHECK(tiles[1].m_y + tiles[1].m_h <= 800);
 
+    // Три плитки на широкой сцене — две строки (кадр 16:9 крупнее), неполная строка по центру.
+    layout.sync(std::vector<uint64_t>{7, 9, 11});
+    tiles = client::broadcast_tiles(layout, 1000, 600, k_fixed);
+    REQUIRE(tiles.size() == 3);
+    CHECK(tiles[0].m_y == tiles[1].m_y);
+    CHECK(tiles[2].m_y >= tiles[0].m_y + tiles[0].m_h + 10);
+    CHECK(tiles[2].m_x + tiles[2].m_w * 0.5f == doctest::Approx(500).epsilon(0.01));
+    for (const auto& t : tiles) {
+        CHECK(t.m_w == tiles[0].m_w);
+        CHECK(t.m_h == tiles[0].m_h);
+        CHECK_FALSE(t.m_thumb);
+    }
+    layout.sync(std::vector<uint64_t>{7, 9});
+
+    // Главный кадр: вся ширина над полосой миниатюр, миниатюра 16:9 не шире m_thumb_w и по центру.
     layout.m_mode = client::broadcast_layout_mode_t::focus;
-    tiles = client::broadcast_tiles(layout, 1000, 500, 10, 40);
+    tiles = client::broadcast_tiles(layout, 1000, 500, k_fixed);
     REQUIRE(tiles.size() == 2);
     CHECK(tiles[0].m_id == tile_id_t::broadcast(7)); // без выбора главная — первая по порядку
     CHECK(tiles[0].m_main);
+    CHECK_FALSE(tiles[0].m_thumb);
+    CHECK(tiles[0].m_x == 0);
+    CHECK(tiles[0].m_y == 0);
+    CHECK(tiles[0].m_w == 1000);
     CHECK_FALSE(tiles[1].m_main);
-    CHECK(tiles[0].m_w * tiles[0].m_h > tiles[1].m_w * tiles[1].m_h * 4);
-    CHECK(tiles[1].m_x + tiles[1].m_w <= 1000);
+    CHECK(tiles[1].m_thumb);
+    CHECK(tiles[1].m_w == 144);
+    CHECK(tiles[1].m_h == 81);
+    CHECK(tiles[1].m_y + tiles[1].m_h == 500);
+    CHECK(tiles[0].m_h + 10 + tiles[1].m_h == 500);
+    CHECK(tiles[1].m_x == 428);
+
+    // Много миниатюр в узкой сцене — одна строка, миниатюры уже, полоса не выше; все на сцене.
+    layout.sync(std::vector<uint64_t>{7, 9, 11, 13, 15, 17, 19});
+    tiles = client::broadcast_tiles(layout, 400, 500, k_fixed);
+    REQUIRE(tiles.size() == 7);
+    for (size_t i = 1; i < tiles.size(); ++i) {
+        CAPTURE(i);
+        CHECK(tiles[i].m_thumb);
+        CHECK(tiles[i].m_y == tiles[1].m_y);
+        CHECK(tiles[i].m_h <= 81);
+        CHECK(tiles[i].m_x >= 0);
+        CHECK(tiles[i].m_x + tiles[i].m_w <= 400);
+        CHECK(tiles[i].m_w * 9 == doctest::Approx(tiles[i].m_h * 16).epsilon(0.03));
+    }
+    CHECK(tiles[0].m_h > 400);
+    // Низкая сцена — полоса не больше трети высоты.
+    tiles = client::broadcast_tiles(layout, 2000, 200, k_fixed);
+    CHECK(tiles[1].m_h <= 60);
+    CHECK(tiles[0].m_h >= 130);
+    layout.sync(std::vector<uint64_t>{7, 9});
+
+    // Выбор миниатюры: она — главный кадр, прежний главный — первым в полосе.
+    layout.sync(std::vector<uint64_t>{7, 9, 11});
+    layout.make_main(tile_id_t::broadcast(11));
+    CHECK(layout.m_order == std::vector<tile_id_t>{tile_id_t::broadcast(11), tile_id_t::broadcast(7), tile_id_t::broadcast(9)});
+    layout.make_main(tile_id_t::broadcast(9));
+    CHECK(layout.m_order == std::vector<tile_id_t>{tile_id_t::broadcast(9), tile_id_t::broadcast(11), tile_id_t::broadcast(7)});
+    tiles = client::broadcast_tiles(layout, 1000, 500, k_fixed);
+    CHECK(tiles[0].m_id == tile_id_t::broadcast(9));
+    CHECK(tiles[1].m_id == tile_id_t::broadcast(11));
+    CHECK(tiles[1].m_x < tiles[2].m_x);
+    layout.sync(std::vector<uint64_t>{7, 9});
+    layout.m_main.reset();
+    layout.m_order = {tile_id_t::broadcast(7), tile_id_t::broadcast(9)};
+
+    // Одна плитка в главном кадре — вся сцена, без полосы.
+    {
+        client::broadcast_layout_t one;
+        one.sync(std::vector<uint64_t>{5});
+        one.m_mode = client::broadcast_layout_mode_t::focus;
+        const auto single = client::broadcast_tiles(one, 900, 500, k_fixed);
+        REQUIRE(single.size() == 1);
+        CHECK(single[0].m_main);
+        CHECK_FALSE(single[0].m_thumb);
+        CHECK(single[0].m_w == 900);
+        CHECK(single[0].m_h == 500);
+    }
 
     // Главная плитка закрыта — главной становится оставшаяся, порядок без закрытой.
     layout.make_main(tile_id_t::broadcast(9));
@@ -411,7 +485,7 @@ TEST_CASE("broadcast layout: the shared video tile is local, stable and absent u
     client::broadcast_layout_t layout;
     layout.sync(std::vector<uint64_t>{3, 4});
     CHECK_FALSE(layout.has_shared());
-    CHECK(client::broadcast_tiles(layout, 1200, 600, 10, 40).size() == 2);
+    CHECK(client::broadcast_tiles(layout, 1200, 600, k_fixed).size() == 2);
 
     // Добавлено — в конец; повторное добавление ничего не меняет.
     layout.add_shared();
@@ -427,16 +501,19 @@ TEST_CASE("broadcast layout: the shared video tile is local, stable and absent u
     CHECK(layout.m_order ==
           std::vector<tile_id_t>{tile_id_t::broadcast(4), tile_id_t::shared_video(), tile_id_t::broadcast(8)});
 
-    // Главный кадр: общее видео крупно, эфиры — полосой; идентичности плиток прежние.
+    // Главный кадр: общее видео крупно, эфиры — миниатюрами под ним; идентичности плиток прежние.
     layout.make_main(tile_id_t::shared_video());
-    auto tiles = client::broadcast_tiles(layout, 1200, 600, 10, 40);
+    auto tiles = client::broadcast_tiles(layout, 1200, 600, k_fixed);
     REQUIRE(tiles.size() == 3);
     CHECK(tiles[0].m_id == tile_id_t::shared_video());
     CHECK(tiles[0].m_main);
     CHECK(tiles[1].m_id == tile_id_t::broadcast(4));
     CHECK(tiles[2].m_id == tile_id_t::broadcast(8));
-    CHECK(tiles[1].m_x == tiles[2].m_x);
-    CHECK(tiles[2].m_y >= tiles[1].m_y + tiles[1].m_h + 10);
+    CHECK(tiles[1].m_thumb);
+    CHECK(tiles[2].m_thumb);
+    CHECK(tiles[1].m_y == tiles[2].m_y);
+    CHECK(tiles[2].m_x >= tiles[1].m_x + tiles[1].m_w + 10);
+    CHECK(tiles[1].m_y >= tiles[0].m_y + tiles[0].m_h + 10);
     CHECK(tiles[2].m_y + tiles[2].m_h <= 600);
 
     // Звук общего видео выключен только пока плитка в раскладке.
@@ -453,7 +530,7 @@ TEST_CASE("broadcast layout: the shared video tile is local, stable and absent u
     // Только общее видео, без эфиров — одна плитка на всю сцену.
     layout.sync(std::vector<uint64_t>{});
     layout.add_shared();
-    tiles = client::broadcast_tiles(layout, 800, 400, 10, 40);
+    tiles = client::broadcast_tiles(layout, 800, 400, k_fixed);
     REQUIRE(tiles.size() == 1);
     CHECK(tiles[0].m_id == tile_id_t::shared_video());
     CHECK(tiles[0].m_w == 800);
@@ -461,7 +538,8 @@ TEST_CASE("broadcast layout: the shared video tile is local, stable and absent u
 
 namespace {
 
-// Заголовок плитки b открыт на всю высоту под плитками выше неё (по порядку наложения) — отрезок не короче grab.
+// Верхняя полоса плитки b (ручка перетаскивания) открыта на всю высоту под плитками выше неё (по порядку
+// наложения) — отрезок не короче grab.
 bool header_reachable(const std::vector<client::broadcast_tile_t>& tiles, size_t i, float header, float grab) {
     const auto& b = tiles[i];
     // Проверка с шагом в пиксель: независимо от алгоритма раскладки.
@@ -536,7 +614,7 @@ TEST_CASE("broadcast layout: free placement keeps tile identity, survives other 
     }
 
     // Другой размер окна и крупный масштаб (те же места в долях, размеры токенов ×1,5): все плитки на
-    // сцене, у каждой виден заголовок.
+    // сцене, у каждой видна верхняя полоса.
     const client::tile_metrics_t big{.m_gap = 18, .m_header = 66, .m_min_w = 300, .m_min_h = 174, .m_grab = 54};
     for (const auto& [w, h, mt] : {std::tuple{1200.0f, 600.0f, metrics}, std::tuple{560.0f, 300.0f, metrics},
                                    std::tuple{560.0f, 300.0f, big}, std::tuple{420.0f, 260.0f, big}}) {
@@ -576,7 +654,7 @@ TEST_CASE("broadcast layout: a buried header is uncovered, but not while another
     CHECK(tiles[0].m_y == doctest::Approx(120));
     CHECK(tiles[1].m_id == tile_id_t::broadcast(2));
 
-    // Отпустили: заголовок плитки 1 снова виден — она у края плитки 2, сохранённое место прежнее.
+    // Отпустили: верхняя полоса плитки 1 снова видна — она у края плитки 2, сохранённое место прежнее.
     tiles = client::broadcast_tiles(layout, 1000, 600, metrics);
     REQUIRE(tiles.size() == 2);
     CHECK(header_reachable(tiles, 0, 44, 36));
@@ -584,7 +662,7 @@ TEST_CASE("broadcast layout: a buried header is uncovered, but not while another
     CHECK(layout.free_place(tile_id_t::broadcast(1))->m_rect == (client::free_rect_t{0.2f, 0.2f, 0.3f, 0.3f}));
 
     // Заголовок закрыт только снизу (ниже средней линии) — это тоже не годится: название и кнопки обрезаны.
-    layout.place(tile_id_t::broadcast(1), {0.1f, 0.1f, 0.6f, 0.4f});  // y = 60, заголовок до 104
+    layout.place(tile_id_t::broadcast(1), {0.1f, 0.1f, 0.6f, 0.4f});  // y = 60, верхняя полоса до 104
     layout.place(tile_id_t::broadcast(2), {0.1f, 0.15f, 0.6f, 0.5f}); // y = 90
     tiles = client::broadcast_tiles(layout, 1000, 600, metrics);
     REQUIRE(tiles.size() == 2);
@@ -592,7 +670,7 @@ TEST_CASE("broadcast layout: a buried header is uncovered, but not while another
     CHECK(header_reachable(tiles, 0, 44, 36));
     CHECK(tiles[0].m_y + 44 <= tiles[1].m_y + 0.5f);
 
-    // Тесная сцена: три плитки на всю сцену — ступенями, заголовок каждой виден.
+    // Тесная сцена: три плитки на всю сцену — ступенями, верхняя полоса каждой видна.
     layout.sync(std::vector<uint64_t>{1, 2, 3});
     layout.ensure_free_places(400, 300, metrics);
     for (const uint64_t id : {1, 2, 3}) {
@@ -605,8 +683,8 @@ TEST_CASE("broadcast layout: a buried header is uncovered, but not while another
         CHECK(inside(tiles[i], 400, 300));
         CHECK(header_reachable(tiles, i, 44, 36));
     }
-    // Минимальное окно при масштабе 150 %: ступени заголовков и минимальная высота вместе не помещаются
-    // (2 × 66 + 174 > 276) — заголовки важнее, верхняя плитка получает оставшуюся высоту.
+    // Минимальное окно при масштабе 150 %: ступени верхних полос и минимальная высота вместе не помещаются
+    // (2 × 66 + 174 > 276) — полосы важнее, верхняя плитка получает оставшуюся высоту.
     const client::tile_metrics_t big{.m_gap = 18, .m_header = 66, .m_min_w = 336, .m_min_h = 174, .m_grab = 72};
     tiles = client::broadcast_tiles(layout, 388, 276, big);
     REQUIRE(tiles.size() == 3);

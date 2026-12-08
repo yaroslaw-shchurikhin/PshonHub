@@ -660,7 +660,8 @@ bool icon_button(const char* id, icon_t icon, const icon_button_options_t& o) {
     const ImVec2 pos = snap(ImGui::GetCursorScreenPos());
     const bool disabled = o.m_disabled || item_disabled();
     ImGui::BeginDisabled(o.m_disabled);
-    const bool pressed = ImGui::InvisibleButton(id, ImVec2(size, size));
+    // EnableNav: без него InvisibleButton недоступна с клавиатуры (Tab), а кольцо фокуса не появится.
+    const bool pressed = ImGui::InvisibleButton(id, ImVec2(size, size), ImGuiButtonFlags_EnableNav);
     const bool hovered_any = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled);
     const bool hovered = hovered_any && !disabled;
     const bool held = ImGui::IsItemActive() && !disabled;
@@ -709,6 +710,124 @@ bool icon_button(const char* id, icon_t icon, const icon_button_options_t& o) {
         }
     }
     return pressed && !disabled;
+}
+
+namespace {
+
+struct icon_text_metrics_t {
+    float m_pad = 0;
+    float m_gap = 0;
+    float m_glyph = 0;
+    float m_dot = 0;
+};
+
+icon_text_metrics_t icon_text_metrics() {
+    return {scaled(tok::space_md), scaled(tok::space_sm), scaled(tok::icon_sm), scaled(tok::dot_r) * 2};
+}
+
+} // namespace
+
+float icon_text_button_width(std::string_view label, const icon_text_button_options_t& o) {
+    const auto m = icon_text_metrics();
+    if (label.empty() && !o.m_dot && !o.m_chevron) {
+        return scaled(tok::control_h);
+    }
+    float w = m.m_pad * 2;
+    int parts = 0;
+    const auto add = [&](float part) {
+        w += part + (parts++ > 0 ? m.m_gap : 0.0f);
+    };
+    if (o.m_icon) {
+        add(m.m_glyph);
+    }
+    if (o.m_dot) {
+        add(m.m_dot);
+    }
+    if (!label.empty()) {
+        add(ImGui::CalcTextSize(label.data(), label.data() + label.size()).x);
+    }
+    if (o.m_chevron) {
+        add(m.m_glyph);
+    }
+    return std::ceil(w);
+}
+
+bool icon_text_button(const char* id, std::string_view label, const icon_text_button_options_t& o) {
+    const auto m = icon_text_metrics();
+    const float h = scaled(tok::control_h);
+    const float w = icon_text_button_width(label, o);
+    const ImVec2 pos = snap(ImGui::GetCursorScreenPos());
+    const bool disabled = o.m_disabled || item_disabled();
+    ImGui::BeginDisabled(o.m_disabled);
+    const bool pressed = ImGui::InvisibleButton(id, ImVec2(w, h), ImGuiButtonFlags_EnableNav);
+    const bool hovered_any = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled);
+    const bool hovered = hovered_any && !disabled;
+    const bool held = ImGui::IsItemActive() && !disabled;
+    ImGui::EndDisabled();
+    const palette_t& p = palette();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 max(pos.x + w, pos.y + h);
+    const float rounding = scaled(tok::radius_md);
+    ImVec4 fg = p.m_text;
+    ImVec4 icon_fg = p.m_text;
+    std::optional<ImVec4> bg;
+    if (o.m_primary) {
+        bg = held ? mix(p.m_accent, p.m_accent_text, 0.12f) : hovered ? p.m_accent_hover : p.m_accent;
+        fg = icon_fg = p.m_accent_text;
+        if (disabled) {
+            bg = mix(p.m_accent, p.m_panel, 0.55f);
+            fg = icon_fg = mix(p.m_accent_text, *bg, 0.5f);
+        }
+    } else if (o.m_live) {
+        // Свой эфир идёт: подложка с оттенком «ошибки» — тот же цвет, что у точки эфира.
+        bg = mix(p.m_panel, p.m_danger, held ? 0.34f : hovered ? 0.26f : 0.18f);
+    } else if (held) {
+        bg = p.m_border;
+    } else if (hovered) {
+        bg = p.m_elevated;
+    } else if (o.m_active && !disabled) {
+        bg = ImVec4(p.m_accent.x, p.m_accent.y, p.m_accent.z, 0.16f);
+    }
+    if (o.m_active && !o.m_primary && !disabled) {
+        icon_fg = p.m_accent;
+    }
+    if (disabled && !o.m_primary) {
+        fg = icon_fg = p.m_text_dim;
+    }
+    if (bg) {
+        dl->AddRectFilled(pos, max, color(*bg), rounding);
+    }
+    float x = pos.x + (label.empty() && !o.m_dot && !o.m_chevron ? (w - m.m_glyph) * 0.5f : m.m_pad);
+    const float cy = pos.y + h * 0.5f;
+    if (o.m_icon) {
+        draw_icon(dl, *o.m_icon, snap(ImVec2(x, cy - m.m_glyph * 0.5f)), m.m_glyph, color(icon_fg));
+        x += m.m_glyph + m.m_gap;
+    }
+    if (o.m_dot) {
+        dl->AddCircleFilled(ImVec2(x + m.m_dot * 0.5f, cy), m.m_dot * 0.5f, color(p.m_danger), 12);
+        x += m.m_dot + m.m_gap;
+    }
+    if (!label.empty()) {
+        const ImVec2 ts = ImGui::CalcTextSize(label.data(), label.data() + label.size());
+        dl->AddText(snap(ImVec2(x, cy - ts.y * 0.5f)), color(fg), label.data(), label.data() + label.size());
+        x += ts.x + m.m_gap;
+    }
+    if (o.m_chevron) {
+        draw_icon(dl, icon_t::chevron_down, snap(ImVec2(x, cy - m.m_glyph * 0.5f)), m.m_glyph, color(fg));
+    }
+    focus_ring(pos, max, rounding);
+    if (hovered_any) {
+        const char* tip = disabled && o.m_disabled_tooltip ? o.m_disabled_tooltip : o.m_tooltip;
+        if (tip) {
+            ImGui::SetTooltip("%s", tip);
+        }
+    }
+    return pressed && !disabled;
+}
+
+bool item_keyboard_focused() {
+    const ImGuiContext& g = *GImGui;
+    return g.NavCursorVisible && g.NavId != 0 && g.NavId == g.LastItemData.ID;
 }
 
 bool menu_button(const char* id, const char* tooltip, const icon_button_options_t& options) {

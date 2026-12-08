@@ -104,13 +104,17 @@ inline constexpr float sidebar_compact_ratio = 0.36f;
 inline constexpr float tab_h = 44.0f;         // вкладка: иконка 20 и подпись 12
 inline constexpr float video_min_h = 120.0f;
 inline constexpr float wide_queue_min_h = 216.0f; // раскрытая очередь под плеером в широком режиме
-inline constexpr float tile_header_h = 44.0f;  // заголовок плитки эфира: точка, имя, кнопки-иконки 36
-inline constexpr float tile_free_min_w = 224.0f; // свободная раскладка: название и кнопки заголовка помещаются
-inline constexpr float tile_free_min_video_h = 72.0f; // свободная раскладка: кадр под заголовком и ручка размера
-inline constexpr float tile_grab_min = 48.0f;  // видимая часть заголовка, за которую плитку можно взять
+// Кадр «Эфиров» без заголовка: управление — полупрозрачная полоса поверх верха кадра (кнопки-иконки 36
+// и отступ 4), в свободной раскладке она же — ручка перетаскивания; подпись с именем — внизу слева.
+inline constexpr float tile_overlay_h = 44.0f;
+inline constexpr float tile_free_min_w = 224.0f; // свободная раскладка: кнопки полосы и подпись помещаются
+inline constexpr float tile_free_min_video_h = 72.0f; // свободная раскладка: кадр под полосой и ручка размера
+inline constexpr float tile_grab_min = 48.0f;  // видимая часть верхней полосы, за которую плитку можно взять
 inline constexpr float tile_resize_handle = 28.0f; // ручка размера в углу кадра плитки (иконка 16)
-// Отдельное окно эфира (точки окна ОС): ширина по умолчанию, минимум (название и три кнопки заголовка,
-// кадр под ним) и отступ от края рабочей области экрана при первом открытии.
+inline constexpr float thumb_strip_w = 144.0f; // миниатюра под главным кадром (16:9 → 81), уже — если не помещаются
+inline constexpr float streams_list_w = 380.0f; // список «В эфире» поверх сцены
+// Отдельное окно эфира (точки окна ОС): ширина по умолчанию, минимум (кнопки полосы управления и кадр)
+// и отступ от края рабочей области экрана при первом открытии.
 inline constexpr float detached_w = 640.0f;
 inline constexpr float detached_min_w = 320.0f;
 inline constexpr float detached_min_h = 224.0f;
@@ -171,6 +175,8 @@ inline constexpr float pip_volume_w = 80.0f;
 inline constexpr float backdrop_panel_alpha = 0.78f; // панели поверх фона комнаты
 inline constexpr float backdrop_fade_seconds = 0.35f;
 inline constexpr float overlay_fade = 1.5f;   // высота растушёвки подложки над панелью видео (доля панели)
+inline constexpr float overlay_idle_seconds = 2.0f;  // управление кадром «Эфиров» скрывается после покоя указателя
+inline constexpr float overlay_hide_seconds = 0.2f;  // и гаснет за это время
 
 } // namespace tok
 

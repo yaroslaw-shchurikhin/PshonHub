@@ -48,6 +48,21 @@ constexpr int64_t k_input_redraw_ms = 350;  // ImGui нужно нескольк
 constexpr int k_default_w = 1280;
 constexpr int k_default_h = 780;
 constexpr int k_pip_default_w = 480;
+// Самотест эфиров: снимки, на которых проверяется испытательное изображение в кадрах эфиров.
+constexpr std::string_view k_fixture_shots[] = {"31-watching.png", "33-reconnected.png", "40-a-watches-b.png",
+                                                           "41-b-watches-a.png", "42-two-broadcasts.png", "43-focus.png",
+                                                           "44-b-reconnected.png", "45-a-ended.png",
+                                                           "47-shared-tile.png", "48-shared-removed.png",
+                                                           "49-shared-main.png", "53-detached-a.png",
+                                                           "54-detached-b.png", "56-a-returned.png",
+                                                           "57-thumb-switched.png", "58-a-detached.png",
+                                                           "59-streams-list.png"};
+// Сколько снимок с проверкой ждёт кадров эфиров (переоткрытие потока сторожем задержки — секунды).
+constexpr int64_t k_fixture_shot_wait_ms = 10'000;
+
+bool is_fixture_shot(std::string_view name) {
+    return std::ranges::find(k_fixture_shots, name) != std::end(k_fixture_shots);
+}
 
 // Семейство декодера для самотеста: «videotoolbox» и «videotoolbox-copy» — одно аппаратное
 // декодирование, пусто и «no» — программное.
@@ -83,15 +98,22 @@ struct window_t {
     SDL_Window* m_window = nullptr;
     ImGuiContext* m_imgui = nullptr;
     int64_t m_redraw_until_ms = 0;
+    // Кадр к этому моменту без событий ввода (window_requests_t::m_redraw_at_ms последнего кадра; 0 — нет).
+    int64_t m_redraw_at_ms = 0;
     bool m_dirty = true;
+    // Перекрытие другими окнами не считается скрытием (самотест: его окна делят рабочий стол с чужими
+    // окнами, которые тест не контролирует). Свёрнутое и скрытое окно по-прежнему скрыто.
+    bool m_ignore_occlusion = false;
+    bool m_occluded = false; // последнее событие окна — OCCLUDED (для журнала самотеста)
 
     SDL_WindowID id() const { return m_window ? SDL_GetWindowID(m_window) : 0; }
+    bool due(int64_t now_ms) const { return m_dirty || m_redraw_until_ms > now_ms || (m_redraw_at_ms != 0 && m_redraw_at_ms <= now_ms); }
     bool visible() const {
         if (!m_window) {
             return false;
         }
-        const SDL_WindowFlags flags = SDL_GetWindowFlags(m_window);
-        return (flags & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED | SDL_WINDOW_OCCLUDED)) == 0;
+        const SDL_WindowFlags hidden = SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED | (m_ignore_occlusion ? 0 : SDL_WINDOW_OCCLUDED);
+        return (SDL_GetWindowFlags(m_window) & hidden) == 0;
     }
     void touch(int64_t now_ms) {
         m_dirty = true;
@@ -268,6 +290,9 @@ private:
     void selftest_step(int64_t now_ms);
     void selftest_live_step(int64_t now_ms);
     void selftest_multi_step(int64_t now_ms);
+    // Главный кадр «Эфиров» с плиткой общего видео: одна плитка на всю сцену, список «В эфире» поверх
+    // сцены, управление поверх кадра (указатель, покой, Tab). "" — идёт, "ok" — готово, иначе — причина сбоя.
+    std::string selftest_stage_overlay(int64_t now_ms);
     // Самотест свободной раскладки: жест мышью в главном окне (нажать в from, провести к to, отпустить),
     // по одному кадру на вызов; true — жест завершён. Плитки сцены «Эфиров» в координатах окна.
     bool selftest_gesture(ImVec2 from, ImVec2 to);
@@ -285,6 +310,8 @@ private:
     void release_tiles();
     void save_screenshot(const std::string& path, int width, int height,
                          const std::map<uint64_t, ui::window_requests_t::tile_t>& tiles);
+    bool fixture_shot_ready(const std::string& path, const std::map<uint64_t, ui::window_requests_t::tile_t>& tiles,
+                            int64_t now_ms);
 
     // Самотест: сценарий без участия пользователя со снимками окон (для проверки и CI).
     struct selftest_t {
@@ -295,6 +322,8 @@ private:
         int64_t m_step_at_ms = 0;
         uint64_t m_generation = 0;
         int64_t m_revision = 0; // ревизия воспроизведения комнаты до переключения раздела
+        int64_t m_fixture_wait_since_ms = 0; // снимок с проверкой ждёт кадров эфиров с этого момента (0 — не ждёт)
+        int64_t m_fixture_wait_step_ms = 0;  // время шага в начале этого ожидания
         int64_t m_saved_video_off_delay_ms = 0; // укороченная задержка выключения видео на время полного экрана
         double m_position = 0;
         std::string m_hwdec; // декодер до сворачивания: после возврата видео должен быть тем же
@@ -361,6 +390,15 @@ private:
         client::broadcast_layout_mode_t m_detach_mode = client::broadcast_layout_mode_t::grid;
         SDL_DisplayID m_move_display = 0;
         SDL_Point m_move_to{0, 0};
+        // Главный кадр «Эфиров»: шаг проверки управления поверх кадра и списка «В эфире», число нажатий
+        // Tab до кнопок управления, сцена до открытия списка (её размер от списка не зависит).
+        int m_overlay_step = 0;
+        int64_t m_overlay_at_ms = 0;
+        bool m_overlay_done = false;
+        int m_overlay_tabs = 0;
+        ImVec2 m_overlay_origin{0, 0};
+        ImVec2 m_overlay_stage{0, 0};
+        uint64_t m_thumb_requests = 0; // запросы просмотра до выбора миниатюры (новых быть не должно)
     };
     std::optional<selftest_t> m_selftest;
     // Указатель самотеста: подаётся в ImGui главного окна после событий SDL каждый кадр, поэтому
@@ -370,6 +408,8 @@ private:
         bool m_down = false;
     };
     std::optional<selftest_pointer_t> m_selftest_pointer;
+    // Клавиша самотеста: нажатие и отпускание подаются в ImGui главного окна при следующем его кадре.
+    std::optional<ImGuiKey> m_selftest_key;
     std::string m_screenshot_main;
     std::string m_screenshot_pip;
     int m_exit_code = 0;
@@ -508,6 +548,13 @@ bool application_t::init() {
             SDL_SetWindowSize(m_main.m_window, w, h);
             m_selftest->m_size_override = true;
         }
+    }
+    if (m_selftest) {
+        // Окно самотеста, закрытое чужим окном, выключало бы видео через 500 мс и переставало рисовать
+        // кадры — шаги ждали бы до тайм-аута или проверяли бы выключенное видео. Сворачивание и скрытие,
+        // которые самотест делает сам, по-прежнему считаются.
+        m_main.m_ignore_occlusion = true;
+        m_pip.m_ignore_occlusion = true;
     }
     if (m_selftest && !m_selftest->m_live_role.empty() && platform::window_caps().m_positioning) {
         SDL_Rect bounds{};
@@ -737,6 +784,15 @@ void application_t::process_event(const SDL_Event& e) {
     if (!target) {
         return;
     }
+    if (e.type == SDL_EVENT_WINDOW_OCCLUDED || e.type == SDL_EVENT_WINDOW_EXPOSED) {
+        // В журнале самотеста видно, когда окно закрывали другие окна: иначе выключенное видео не объяснить.
+        const bool occluded = e.type == SDL_EVENT_WINDOW_OCCLUDED;
+        if (m_selftest && occluded != target->m_occluded) {
+            log::info(k_log, "window {} {}{}", id, occluded ? "occluded by other windows" : "no longer occluded",
+                      target->m_ignore_occlusion ? " (ignored by the self-test)" : "");
+        }
+        target->m_occluded = occluded;
+    }
     if (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
         if (target == &m_pip) {
             close_pip();
@@ -939,7 +995,7 @@ bool application_t::open_detached(uint64_t watch_id) {
     // Размеры окна — в единицах окна ОС; интерфейс в них масштабирован так же, как в главном окне.
     const float scale = ui_scale_for(m_main.m_window, s);
     const int w = static_cast<int>(ui::tok::detached_w * scale);
-    const int h = static_cast<int>((ui::tok::detached_w * 9.0f / 16.0f + ui::tok::tile_header_h) * scale);
+    const int h = static_cast<int>(ui::tok::detached_w * 9.0f / 16.0f * scale);
     const auto* info = m_app->room().stream(watch->stream_id());
     const auto* owner = info ? m_app->room().member(info->m_owner) : nullptr;
     const std::string title = std::format("{} — PshonHub", owner ? owner->m_name : watch->title());
@@ -978,6 +1034,7 @@ bool application_t::open_detached(uint64_t watch_id) {
     }
     detached_window_t dw;
     dw.m_win.m_window = window;
+    dw.m_win.m_ignore_occlusion = m_main.m_ignore_occlusion;
     dw.m_state.m_watch = watch_id;
     dw.m_state.m_on_top_unsupported = caps.m_always_on_top ? std::string() : caps.m_always_on_top_note;
     SDL_GL_MakeCurrent(window, m_gl);
@@ -1037,7 +1094,8 @@ void application_t::render_detached(uint64_t watch, detached_window_t& dw) {
     if (const auto it = requests.m_tiles.find(watch); it != requests.m_tiles.end()) {
         tiles.emplace(*it);
     }
-    end_window_frame(dw.m_win, ui::palette().m_panel, dw.m_screenshot, tiles);
+    end_window_frame(dw.m_win, ui::palette().m_video_bg, dw.m_screenshot, tiles);
+    dw.m_win.m_redraw_at_ms = requests.m_redraw_at_ms;
     if (auto* output = tile_output(watch)) {
         output->report_swap();
     }
@@ -1083,6 +1141,9 @@ int application_t::compute_timeout_ms() {
         if (w->m_redraw_until_ms > now_ms) {
             timeout = std::min<int64_t>(timeout, 16);
         }
+        if (w->m_redraw_at_ms != 0) {
+            timeout = std::min<int64_t>(timeout, std::max<int64_t>(0, w->m_redraw_at_ms - now_ms));
+        }
     }
     if (m_main.visible() && ui::main_needs_animation(*m_app, m_main_state)) {
         timeout = std::min<int64_t>(timeout, 33);
@@ -1115,12 +1176,46 @@ void application_t::end_window_frame(window_t& w, ImVec4 bg, std::string& shot,
     g.ClearColor(bg.x, bg.y, bg.z, 1.0f);
     g.Clear(GL_COLOR_BUFFER_BIT);
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+    bool waiting = false;
     if (!shot.empty()) {
-        save_screenshot(shot, width, height, tiles);
-        shot.clear();
+        waiting = !fixture_shot_ready(shot, tiles, time::steady_ms());
+        if (!waiting) {
+            save_screenshot(shot, width, height, tiles);
+            shot.clear();
+        }
     }
     SDL_GL_SwapWindow(w.m_window);
-    w.m_dirty = false;
+    w.m_dirty = waiting; // снимок отложен — следующий кадр без ожидания событий
+}
+
+bool application_t::fixture_shot_ready(const std::string& path,
+                                       const std::map<uint64_t, ui::window_requests_t::tile_t>& tiles, int64_t now_ms) {
+    if (!m_selftest || m_selftest->m_live_role.empty() || !is_fixture_shot(path_to_utf8(utf8_to_path(path).filename()))) {
+        return true;
+    }
+    // Сторож задержки может переоткрыть поток эфира в любой момент; пока кадра нет, плитка показывает
+    // заставку, и проверка изображения провалилась бы не из-за проверяемого шага. Снимок ждёт кадров.
+    const auto shows_frame = [&](uint64_t watch) {
+        const auto* w = m_app->broadcasts().find(watch);
+        const auto frame = m_main_state.m_tile_frames.find(watch);
+        return w && w->phase() == client::broadcast_phase_t::playing && frame != m_main_state.m_tile_frames.end() &&
+               frame->second.m_valid;
+    };
+    const bool ready = std::ranges::all_of(tiles, [&](const auto& tile) { return shows_frame(tile.first); });
+    auto& since = m_selftest->m_fixture_wait_since_ms;
+    if (ready || (since != 0 && now_ms - since >= k_fixture_shot_wait_ms)) {
+        if (since != 0) {
+            log::info("selftest", "{}: waited {} ms for broadcast frames{}", path, now_ms - since,
+                      ready ? "" : ", taking it anyway");
+        }
+        since = 0;
+        return true;
+    }
+    if (since == 0) {
+        since = now_ms;
+        m_selftest->m_fixture_wait_step_ms = now_ms - m_selftest->m_step_at_ms;
+    }
+    return false;
 }
 
 void application_t::render_window(window_t& w, bool pip, const ui::video_frame_t& video) {
@@ -1129,6 +1224,14 @@ void application_t::render_window(window_t& w, bool pip, const ui::video_frame_t
         ImGuiIO& io = ImGui::GetIO();
         io.AddMousePosEvent(m_selftest_pointer->m_pos.x, m_selftest_pointer->m_pos.y);
         io.AddMouseButtonEvent(ImGuiMouseButton_Left, m_selftest_pointer->m_down);
+    }
+    if (!pip && m_selftest_key) {
+        // Нажатие и отпускание ImGui разносит по двум кадрам (очередь событий по кадрам).
+        ImGuiIO& io = ImGui::GetIO();
+        io.AddKeyEvent(*m_selftest_key, true);
+        io.AddKeyEvent(*m_selftest_key, false);
+        m_selftest_key.reset();
+        w.m_dirty = true;
     }
     ImGui::NewFrame();
     ui::window_requests_t requests;
@@ -1143,6 +1246,7 @@ void application_t::render_window(window_t& w, bool pip, const ui::video_frame_t
     if (shows_video) {
         m_app->player().report_swap();
     }
+    w.m_redraw_at_ms = requests.m_redraw_at_ms;
     if (!pip) {
         m_tile_requests = requests.m_tiles;
         // Кадры плиток этого окна; у отдельного окна эфира — свой (render_detached).
@@ -1201,6 +1305,10 @@ void application_t::frame() {
     if (m_selftest) {
         if (m_selftest->m_live_role.empty()) {
             selftest_step(now_ms);
+        } else if (m_selftest->m_fixture_wait_since_ms != 0) {
+            // Снимок с проверкой изображения ждёт кадров эфиров (fixture_shot_ready): шаг не идёт дальше и
+            // не меняет сцену до снимка, время шага на это ожидание остановлено.
+            m_selftest->m_step_at_ms = now_ms - m_selftest->m_fixture_wait_step_ms;
         } else if (m_selftest->m_live_role.starts_with("multi-")) {
             selftest_multi_step(now_ms);
         } else {
@@ -1264,8 +1372,7 @@ void application_t::frame() {
     video.m_valid = m_video.has_frame();
 
     const bool animate_main = ui::main_needs_animation(*m_app, m_main_state);
-    if (m_main.visible() && (m_main.m_dirty || m_main.m_redraw_until_ms > now_ms || animate_main ||
-                             m_app->playback().room_playing())) {
+    if (m_main.visible() && (m_main.due(now_ms) || animate_main || m_app->playback().room_playing())) {
         render_window(m_main, false, video);
     }
     if (m_pip_open && m_pip.visible() &&
@@ -1273,7 +1380,7 @@ void application_t::frame() {
         render_window(m_pip, true, video);
     }
     for (auto& [watch, dw] : m_detached) {
-        if (dw.m_win.visible() && (dw.m_win.m_dirty || dw.m_win.m_redraw_until_ms > now_ms || !dw.m_screenshot.empty() ||
+        if (dw.m_win.visible() && (dw.m_win.due(now_ms) || !dw.m_screenshot.empty() ||
                                    ui::detached_needs_animation(*m_app, dw.m_state))) {
             render_detached(watch, dw);
         }
@@ -1349,14 +1456,8 @@ void application_t::save_screenshot(const std::string& path, int width, int heig
     if (!m_selftest || m_selftest->m_live_role.empty()) {
         return;
     }
-    static constexpr std::string_view k_fixture_shots[] = {"31-watching.png", "33-reconnected.png", "40-a-watches-b.png",
-                                                           "41-b-watches-a.png", "42-two-broadcasts.png", "43-focus.png",
-                                                           "44-b-reconnected.png", "45-a-ended.png",
-                                                           "47-shared-tile.png", "48-shared-removed.png",
-                                                           "49-shared-main.png", "53-detached-a.png",
-                                                           "54-detached-b.png", "56-a-returned.png",
-                                                           "58-a-detached.png"};
-    if (std::ranges::find(k_fixture_shots, path_to_utf8(name)) == std::end(k_fixture_shots)) {
+
+    if (!is_fixture_shot(path_to_utf8(name))) {
         return;
     }
     // У испытательного рабочего стола светлый нейтральный фон и окно с зелёным градиентом. Проверяется
@@ -1783,6 +1884,14 @@ void application_t::selftest_step(int64_t now_ms) {
                 shot(false, "19-shared-tile.png");
                 break;
             }
+            if (!t.m_overlay_done) {
+                // Главный кадр, список «В эфире» и управление поверх кадра — шаг 61, затем снова сюда.
+                t.m_overlay_step = 0;
+                t.m_overlay_at_ms = now_ms;
+                t.m_step = 61;
+                t.m_step_at_ms = now_ms;
+                break;
+            }
             if (!t.m_free_done) {
                 // Свободная раскладка с той же плиткой — шаг 60, затем снова сюда.
                 t.m_free_step = 0;
@@ -1922,7 +2031,7 @@ void application_t::selftest_step(int64_t now_ms) {
             t.m_step_at_ms = now_ms;
         } else if (m_main_state.m_section == ui::room_section_t::streams && elapsed > 1000) {
             // «Эфиры» не зависят от широкого режима: своя раскладка со списком эфиров.
-            if (!active_window("##streams_panel") || active_window("##watch_wide")) {
+            if (!active_window("##streams_stage") || active_window("##watch_wide")) {
                 fail("streams section is affected by wide mode");
                 break;
             }
@@ -2040,6 +2149,30 @@ void application_t::selftest_step(int64_t now_ms) {
         m_exit_code = t.m_failed ? 1 : 0;
         m_running = false;
         break;
+    case 61: {
+        if (m_app->room().room().m_playback.m_revision != t.m_revision || st.m_load_generation != t.m_generation ||
+            m_app->playback().away() || !m_app->broadcast_layout().has_shared()) {
+            m_selftest_pointer.reset();
+            fail("main frame check changed room playback or the shared tile");
+            break;
+        }
+        const std::string result = selftest_stage_overlay(now_ms);
+        if (result == "ok") {
+            m_app->set_broadcast_layout_mode(client::broadcast_layout_mode_t::grid);
+            t.m_overlay_done = true;
+            t.m_step = 28;
+            t.m_step_at_ms = now_ms;
+            log::info("selftest", "step 61: main frame, streams list and video controls checked; same room session");
+            t.m_report.push_back("main frame and video controls checked");
+        } else if (!result.empty()) {
+            m_selftest_pointer.reset();
+            fail("main frame: " + result);
+        } else if (elapsed > 60'000) {
+            m_selftest_pointer.reset();
+            fail("main frame check timed out at its step " + std::to_string(t.m_overlay_step));
+        }
+        break;
+    }
     case 60: {
         // Свободная раскладка: настоящие жесты мышью (указатель самотеста) по плитке общего видео —
         // размер, сдвиг, сетка и обратно, малое окно. Воспроизведение комнаты при этом не меняется.
@@ -2068,6 +2201,196 @@ void application_t::selftest_step(int64_t now_ms) {
         }
         break;
     }
+    }
+}
+
+std::string application_t::selftest_stage_overlay(int64_t now_ms) {
+    auto& t = *m_selftest;
+    const auto elapsed = now_ms - t.m_overlay_at_ms;
+    const auto next = [&](int step = -1) {
+        t.m_overlay_step = step >= 0 ? step : t.m_overlay_step + 1;
+        t.m_overlay_at_ms = now_ms;
+        m_main.m_dirty = true;
+    };
+    const auto shot = [&](const char* name) {
+        std::error_code ec;
+        std::filesystem::create_directories(t.m_dir, ec);
+        m_screenshot_main = path_to_utf8(t.m_dir / name);
+    };
+    ImVec2 origin;
+    ImVec2 stage;
+    const auto tiles = selftest_stage_tiles(origin, stage);
+    const auto shared = client::tile_id_t::shared_video();
+    const auto overlay = [&]() -> const ui::video_overlay_state_t* {
+        const auto it = m_main_state.m_tile_overlays.find(shared);
+        return it == m_main_state.m_tile_overlays.end() ? nullptr : &it->second;
+    };
+    const auto alpha = [&] { return overlay() ? overlay()->m_alpha : -1.0f; };
+    const auto focused = [&] { return overlay() && overlay()->m_focused; };
+    // Одна плитка в главном кадре — вся сцена, без полосы миниатюр.
+    const auto single_main = [&]() -> std::string {
+        if (tiles.size() != 1 || !tiles[0].m_main || tiles[0].m_thumb || tiles[0].m_w != stage.x || tiles[0].m_h != stage.y) {
+            return std::format("single video does not fill the stage ({} tiles, {:.0f}x{:.0f} on {:.0f}x{:.0f})",
+                               tiles.size(), tiles.empty() ? 0.0f : tiles[0].m_w, tiles.empty() ? 0.0f : tiles[0].m_h,
+                               stage.x, stage.y);
+        }
+        return {};
+    };
+    const auto same_stage = [&](const char* when) -> std::string {
+        if (origin.x != t.m_overlay_origin.x || origin.y != t.m_overlay_origin.y || stage.x != t.m_overlay_stage.x ||
+            stage.y != t.m_overlay_stage.y) {
+            return std::format("{}: the stage moved from {:.0f},{:.0f} {:.0f}x{:.0f} to {:.0f},{:.0f} {:.0f}x{:.0f}", when,
+                               t.m_overlay_origin.x, t.m_overlay_origin.y, t.m_overlay_stage.x, t.m_overlay_stage.y,
+                               origin.x, origin.y, stage.x, stage.y);
+        }
+        return single_main();
+    };
+    const ImVec2 center(origin.x + stage.x * 0.5f, origin.y + stage.y * 0.5f);
+    const int64_t idle_ms = static_cast<int64_t>(ui::tok::overlay_idle_seconds * 1000.0f);
+    const int64_t hidden_ms = idle_ms + static_cast<int64_t>(ui::tok::overlay_hide_seconds * 1000.0f) + 400;
+
+    switch (t.m_overlay_step) {
+    case 0:
+        // Главный кадр — та же функция, что у кнопки; указатель вне окна.
+        m_app->set_broadcast_layout_mode(client::broadcast_layout_mode_t::focus);
+        m_selftest_pointer = selftest_pointer_t{ImVec2(-FLT_MAX, -FLT_MAX), false};
+        next();
+        return {};
+    case 1:
+        if (elapsed < 600) {
+            return {};
+        }
+        if (auto why = single_main(); !why.empty()) {
+            return why;
+        }
+        t.m_overlay_origin = origin;
+        t.m_overlay_stage = stage;
+        m_main_state.m_streams_list_open = true; // та же переменная, что у подсказки пустой сцены
+        next();
+        return {};
+    case 2:
+        if (elapsed < 400) {
+            return {};
+        }
+        if (!m_main_state.m_streams_list_visible) {
+            return "the streams list did not open";
+        }
+        if (auto why = same_stage("streams list open"); !why.empty()) {
+            return why;
+        }
+        shot("20-streams-list.png");
+        next();
+        return {};
+    case 3:
+        if (!m_screenshot_main.empty()) {
+            return {};
+        }
+        ImGui::SetCurrentContext(m_main.m_imgui);
+        ImGui::ClosePopupToLevel(0, false);
+        next();
+        return {};
+    case 4:
+        // В покое (указатель вне кадра дольше задержки): управления не видно, только подпись.
+        if (elapsed < 400) {
+            return {};
+        }
+        if (m_main_state.m_streams_list_visible) {
+            return "the streams list did not close";
+        }
+        if (auto why = same_stage("streams list closed"); !why.empty()) {
+            return why;
+        }
+        if (alpha() != 0.0f) {
+            return std::format("video controls are visible at rest (alpha {:.2f})", alpha());
+        }
+        shot("21-main-at-rest.png");
+        next();
+        return {};
+    case 5:
+        if (!m_screenshot_main.empty()) {
+            return {};
+        }
+        m_selftest_pointer = selftest_pointer_t{ImVec2(center.x - 24, center.y), false};
+        next();
+        return {};
+    case 6:
+        if (elapsed > 150) {
+            m_selftest_pointer = selftest_pointer_t{center, false}; // движение над кадром
+            next();
+        }
+        return {};
+    case 7:
+        if (elapsed < 150) {
+            return {};
+        }
+        if (alpha() != 1.0f) {
+            return std::format("video controls did not appear on pointer movement (alpha {:.2f})", alpha());
+        }
+        shot("22-main-controls.png");
+        next();
+        return {};
+    case 8:
+        // Указатель покоится над кадром (не над кнопками): управление гаснет после задержки.
+        if (elapsed < hidden_ms) {
+            return {};
+        }
+        if (alpha() != 0.0f) {
+            return std::format("video controls did not fade after {} ms of pointer rest (alpha {:.2f})", elapsed, alpha());
+        }
+        log::info("selftest", "main frame: controls faded after {} ms of pointer rest", elapsed);
+        m_selftest_pointer = selftest_pointer_t{ImVec2(-FLT_MAX, -FLT_MAX), false};
+        // Клавиатурная навигация идёт по окну в фокусе — как после щелчка по главному окну.
+        ImGui::SetCurrentContext(m_main.m_imgui);
+        ImGui::SetWindowFocus("##main");
+        next();
+        return {};
+    case 9:
+        if (elapsed < 200) {
+            return {};
+        }
+        // Клавиатура: Tab, пока фокус не дойдёт до кнопок управления кадра (они есть и скрытыми).
+        if (focused()) {
+            log::info("selftest", "main frame: controls focused after {} Tab presses", t.m_overlay_tabs);
+            next();
+            return {};
+        }
+        if (t.m_overlay_tabs >= 120) {
+            return "video controls are not reachable with Tab";
+        }
+        ++t.m_overlay_tabs;
+        m_selftest_key = ImGuiKey_Tab;
+        t.m_overlay_at_ms = now_ms - 140; // следующий Tab — через кадр-другой
+        m_main.m_dirty = true;
+        return {};
+    case 10:
+        // Фокус на кнопке держит управление видимым и после задержки покоя.
+        if (elapsed < hidden_ms) {
+            return {};
+        }
+        if (!focused() || alpha() != 1.0f) {
+            return std::format("video controls with keyboard focus faded (focused {}, alpha {:.2f})", focused(), alpha());
+        }
+        shot("23-main-keyboard.png");
+        next();
+        return {};
+    case 11:
+        if (!m_screenshot_main.empty()) {
+            return {};
+        }
+        ImGui::SetCurrentContext(m_main.m_imgui);
+        ImGui::SetWindowFocus(nullptr); // фокус ушёл из окна
+        next();
+        return {};
+    case 12:
+        if (elapsed < hidden_ms) {
+            return {};
+        }
+        if (focused() || alpha() != 0.0f) {
+            return std::format("video controls stayed after focus left (focused {}, alpha {:.2f})", focused(), alpha());
+        }
+        m_selftest_pointer.reset();
+        return "ok";
+    default: return "unknown step";
     }
 }
 
@@ -2188,12 +2511,12 @@ std::string application_t::selftest_free_layout(int64_t now_ms, const std::funct
         const float inset = ui::scaled(ui::tok::space_sm) + ui::scaled(ui::tok::tile_resize_handle) * 0.5f;
         return ImVec2(origin.x + b.m_x + b.m_w - inset, origin.y + b.m_y + b.m_h - inset);
     };
-    // Видимая точка заголовка вне кнопок (там, где его можно взять), nullopt — заголовок закрыт.
+    // Видимая точка верхней полосы вне кнопок (там, где плитку можно взять), nullopt — полоса закрыта. В
+    // свободной раскладке у полосы две кнопки справа: звук и «в отдельное окно» (у общего видео — «убрать»).
     const auto visible_grab = [&](client::tile_id_t id) -> std::optional<ImVec2> {
         const auto it = std::ranges::find(tiles, id, &client::broadcast_tile_t::m_id);
         const float line = it->m_y + metrics.m_header * 0.5f;
-        const int buttons = id.is_shared() ? 2 : 1;
-        const float title_w = it->m_w - (ui::scaled(ui::tok::control_h) + ui::scaled(ui::tok::space_xs)) * buttons -
+        const float title_w = it->m_w - (ui::scaled(ui::tok::control_h) + ui::scaled(ui::tok::space_xs)) * 2 -
                               ui::scaled(ui::tok::space_sm) * 2;
         for (float x = it->m_x + ui::scaled(ui::tok::space_sm); x < it->m_x + title_w; x += 4.0f) {
             const bool covered = std::any_of(std::next(it), tiles.end(), [&](const auto& o) {
@@ -2205,7 +2528,7 @@ std::string application_t::selftest_free_layout(int64_t now_ms, const std::funct
         }
         return std::nullopt;
     };
-    // Плитка не сверху — сначала щелчок по видимой части заголовка (как сделал бы пользователь), потом
+    // Плитка не сверху — сначала щелчок по видимой части верхней полосы (как сделал бы пользователь), потом
     // жест. true — щелчок назначен.
     const auto raise_first = [&](client::tile_id_t id) -> std::optional<std::string> {
         if (tiles.back().m_id == id) {
@@ -2366,7 +2689,7 @@ std::string application_t::selftest_free_layout(int64_t now_ms, const std::funct
             return {};
         }
         // Сетка: плитки рядом, свободные места не тронуты.
-        const auto grid = client::broadcast_tiles(layout, stage.x, stage.y, metrics.m_gap, metrics.m_header);
+        const auto grid = client::broadcast_tiles(layout, stage.x, stage.y, metrics);
         if (grid.size() != tiles.size()) {
             return "grid lost a tile";
         }
@@ -3077,6 +3400,13 @@ void application_t::selftest_multi_step(int64_t now_ms) {
     const auto extra_loads = [&](uint64_t id, const std::string& stream, uint64_t load_before, uint64_t restarts_before) {
         return static_cast<int64_t>(load_of(id) - load_before) - static_cast<int64_t>(restarts_of(stream) - restarts_before);
     };
+    // Сторож задержки переоткрыл поток после базовой точки: пока плеер ждёт опорного кадра, эфир не
+    // играет и кадров мало — это не сбой проверяемого шага, шаг ждёт (в пределах своего тайм-аута).
+    // Счётчик перезапусков растёт раньше загрузки плеера, поэтому до опорного кадра extra_loads < 0;
+    // сбой проверяемого шага — только лишняя загрузка (extra_loads > 0).
+    const auto restarted = [&](const std::string& stream, uint64_t restarts_before) {
+        return restarts_of(stream) != restarts_before;
+    };
     // Перезапуск регулятора загружает плеер не сразу, а когда придёт опорный кадр. Базовую точку берём,
     // когда загрузки и перезапуски обоих просмотров не менялись 1,5 с: иначе загрузка от перезапуска
     // до неё попала бы в проверку после неё.
@@ -3461,13 +3791,143 @@ void application_t::selftest_multi_step(int64_t now_ms) {
                 fail(std::format("focus change touched the watches (same={}, frames {} and {})", same, fa, fb));
                 break;
             }
+            // Главный кадр — Б, эфир А — миниатюрой в полосе под ним.
+            ImVec2 origin;
+            ImVec2 stage;
+            const auto tiles = selftest_stage_tiles(origin, stage);
+            if (tiles.size() != 2 || tiles[0].m_id != client::tile_id_t::broadcast(t.m_watch_b) || !tiles[0].m_main ||
+                tiles[1].m_id != client::tile_id_t::broadcast(t.m_watch_a) || !tiles[1].m_thumb ||
+                tiles[1].m_y < tiles[0].m_y + tiles[0].m_h) {
+                fail("focus layout does not show A as a thumbnail under B");
+                break;
+            }
             shot("43-focus.png");
-            next(std::format("focus change kept both subscriptions: {} and {} frames", fa, fb));
-            // Дальше — общее видео плиткой (30–38), свободная раскладка (50), отдельные окна (70–75) и
-            // переподключение Б (8); без общего видео — сразу отдельные окна.
+            next(std::format("focus change kept both subscriptions: {} and {} frames; A is a {:.0f}x{:.0f} thumbnail", fa,
+                             fb, tiles[1].m_w, tiles[1].m_h));
+            // Дальше — щелчок по миниатюре и список «В эфире» (80–84), общее видео плиткой (30–38),
+            // свободная раскладка (50), отдельные окна (70–75) и переподключение Б (8); без общего видео —
+            // сразу отдельные окна.
+            t.m_step = 80;
+        }
+        break;
+    case 80: {
+        // Щелчок указателем по миниатюре А — как пользователь. Базовая точка — устоявшиеся загрузки.
+        if (!m_screenshot_main.empty() || !settled()) {
+            break;
+        }
+        ImVec2 origin;
+        ImVec2 stage;
+        const auto tiles = selftest_stage_tiles(origin, stage);
+        const auto thumb = std::ranges::find(tiles, client::tile_id_t::broadcast(t.m_watch_a), &client::broadcast_tile_t::m_id);
+        if (thumb == tiles.end() || !thumb->m_thumb) {
+            fail("A is not a thumbnail before the click");
+            break;
+        }
+        t.m_gesture_from = ImVec2(origin.x + thumb->m_x + thumb->m_w * 0.5f, origin.y + thumb->m_y + thumb->m_h * 0.5f);
+        t.m_gesture_to = t.m_gesture_from;
+        t.m_thumb_requests = live->watch_requests();
+        t.m_load_a = load_of(t.m_watch_a);
+        t.m_load_b = load_of(t.m_watch_b);
+        t.m_restarts_a = restarts_of(t.m_stream_a);
+        t.m_restarts_b = restarts_of(t.m_stream_b);
+        t.m_frames_a = frames_of(t.m_stream_a);
+        t.m_frames_b = frames_of(t.m_stream_b);
+        next("clicking A's thumbnail");
+        break;
+    }
+    case 81:
+        if (selftest_gesture(t.m_gesture_from, t.m_gesture_to)) {
+            next();
+        }
+        break;
+    case 82:
+        if (elapsed > 1500) {
+            const auto& layout = m_app->broadcast_layout();
+            ImVec2 origin;
+            ImVec2 stage;
+            const auto tiles = selftest_stage_tiles(origin, stage);
+            const auto fa = frames_of(t.m_stream_a) - t.m_frames_a;
+            const auto fb = frames_of(t.m_stream_b) - t.m_frames_b;
+            const bool same = broadcasts.find(t.m_watch_a)->player() == t.m_player_a &&
+                              broadcasts.find(t.m_watch_b)->player() == t.m_player_b &&
+                              extra_loads(t.m_watch_a, t.m_stream_a, t.m_load_a, t.m_restarts_a) <= 0 &&
+                              extra_loads(t.m_watch_b, t.m_stream_b, t.m_load_b, t.m_restarts_b) <= 0 &&
+                              live->watch_requests() == t.m_thumb_requests;
+            if (layout.main_tile() != client::tile_id_t::broadcast(t.m_watch_a) || tiles.size() != 2 ||
+                tiles[1].m_id != client::tile_id_t::broadcast(t.m_watch_b) || !tiles[1].m_thumb) {
+                fail("clicking A's thumbnail did not make it the main frame with B in the strip");
+                break;
+            }
+            if (!same || fa < 12 || fb < 12 || !broadcasts.find(t.m_watch_a)->muted() || broadcasts.find(t.m_watch_b)->muted()) {
+                fail(std::format("thumbnail switch touched the watches (same={}, frames {} and {}, A muted {}, B muted {})",
+                                 same, fa, fb, broadcasts.find(t.m_watch_a)->muted(), broadcasts.find(t.m_watch_b)->muted()));
+                break;
+            }
+            // Указатель над главным кадром — его управление видно на снимке.
+            const ImVec2 c(origin.x + tiles[0].m_x + tiles[0].m_w * 0.5f, origin.y + tiles[0].m_y + tiles[0].m_h * 0.5f);
+            m_selftest_pointer = selftest_pointer_t{ImVec2(c.x - 20, c.y), false};
+            t.m_gesture_from = c;
+            next(std::format("thumbnail switch: A is the main frame, B in the strip; same players and streams, {} and {} frames, "
+                             "A still muted",
+                             fa, fb));
+        }
+        break;
+    case 83:
+        if (elapsed > 150 && m_screenshot_main.empty()) {
+            if (t.m_overlay_step == 0) {
+                m_selftest_pointer = selftest_pointer_t{t.m_gesture_from, false};
+                t.m_overlay_step = 1;
+                t.m_step_at_ms = now_ms;
+                m_main.m_dirty = true;
+                break;
+            }
+            const auto it = m_main_state.m_tile_overlays.find(client::tile_id_t::broadcast(t.m_watch_a));
+            if (it == m_main_state.m_tile_overlays.end() || it->second.m_alpha != 1.0f) {
+                fail("main frame controls did not appear under the pointer");
+                break;
+            }
+            shot("57-thumb-switched.png");
+            t.m_overlay_step = 0;
+            next("A is the main frame, its controls under the pointer");
+        }
+        break;
+    case 84: {
+        // Список «В эфире» поверх сцены: оба эфира открыты у себя; сцена не сдвигается.
+        if (!m_screenshot_main.empty()) {
+            break;
+        }
+        if (t.m_overlay_step == 0) {
+            m_selftest_pointer = selftest_pointer_t{ImVec2(-FLT_MAX, -FLT_MAX), false};
+            selftest_stage_tiles(t.m_overlay_origin, t.m_overlay_stage);
+            m_main_state.m_streams_list_open = true;
+            t.m_overlay_step = 1;
+            t.m_step_at_ms = now_ms;
+            m_main.m_dirty = true;
+            break;
+        }
+        if (t.m_overlay_step == 1 && elapsed > 600) {
+            ImVec2 origin;
+            ImVec2 stage;
+            selftest_stage_tiles(origin, stage);
+            if (!m_main_state.m_streams_list_visible || origin.x != t.m_overlay_origin.x || origin.y != t.m_overlay_origin.y ||
+                stage.x != t.m_overlay_stage.x || stage.y != t.m_overlay_stage.y) {
+                fail("the streams list did not open over an unchanged stage");
+                break;
+            }
+            shot("59-streams-list.png");
+            t.m_overlay_step = 2;
+            break;
+        }
+        if (t.m_overlay_step == 2) {
+            ImGui::SetCurrentContext(m_main.m_imgui);
+            ImGui::ClosePopupToLevel(0, false);
+            m_selftest_pointer.reset();
+            t.m_overlay_step = 0;
+            next("streams list shown over the stage, then closed");
             t.m_step = with_shared ? 30 : 70;
         }
         break;
+    }
     case 8:
         // Переподключение только эфира Б: тот же просмотр заново получает поток.
         if (!settled()) {
@@ -3482,7 +3942,12 @@ void application_t::selftest_multi_step(int64_t now_ms) {
     case 9:
         if (playing(t.m_watch_b) && load_of(t.m_watch_b) != t.m_load_b && elapsed > 1500) {
             const auto fa = frames_of(t.m_stream_a) - t.m_frames_a;
-            if (extra_loads(t.m_watch_a, t.m_stream_a, t.m_load_a, t.m_restarts_a) != 0 || fa < 12 || !playing(t.m_watch_a)) {
+            const bool a_short = fa < 12 || !playing(t.m_watch_a);
+            if (a_short && extra_loads(t.m_watch_a, t.m_stream_a, t.m_load_a, t.m_restarts_a) <= 0 &&
+                restarted(t.m_stream_a, t.m_restarts_a) && elapsed <= 30'000) {
+                break;
+            }
+            if (extra_loads(t.m_watch_a, t.m_stream_a, t.m_load_a, t.m_restarts_a) > 0 || a_short) {
                 fail(std::format("reconnecting B disturbed A (load {} -> {}, latency restarts {} -> {}, {} frames)",
                                  t.m_load_a, load_of(t.m_watch_a), t.m_restarts_a, restarts_of(t.m_stream_a), fa));
                 break;
@@ -3513,8 +3978,14 @@ void application_t::selftest_multi_step(int64_t now_ms) {
     case 12:
         if (elapsed > 2000) {
             const auto fb = frames_of(t.m_stream_b) - t.m_frames_b;
-            if (!playing(t.m_watch_b) || extra_loads(t.m_watch_b, t.m_stream_b, t.m_load_b, t.m_restarts_b) != 0 || fb < 12) {
-                fail(std::format("B stopped after A ended ({} frames)", fb));
+            const bool b_short = !playing(t.m_watch_b) || fb < 12;
+            if (b_short && extra_loads(t.m_watch_b, t.m_stream_b, t.m_load_b, t.m_restarts_b) <= 0 &&
+                restarted(t.m_stream_b, t.m_restarts_b) && elapsed <= 20'000) {
+                break;
+            }
+            if (b_short || extra_loads(t.m_watch_b, t.m_stream_b, t.m_load_b, t.m_restarts_b) > 0) {
+                fail(std::format("B stopped after A ended ({} frames, latency restarts {} -> {})", fb, t.m_restarts_b,
+                                 restarts_of(t.m_stream_b)));
                 break;
             }
             // Общее видео тоже идёт дальше: тот же сеанс плеера комнаты, видео показывается.
@@ -3531,8 +4002,8 @@ void application_t::selftest_multi_step(int64_t now_ms) {
                 break;
             }
             shot_window(t.m_watch_b, "45-a-ended.png");
-            next(std::format("B kept playing in its window after A ended ({} frames in 2 s), A window released; {}", fb,
-                             room_state()));
+            next(std::format("B kept playing in its window after A ended ({} frames in {} ms), A window released; {}", fb,
+                             elapsed, room_state()));
         }
         break;
     case 13: {
@@ -3779,7 +4250,7 @@ void application_t::selftest_multi_step(int64_t now_ms) {
 
     // ---- Отдельные окна эфиров ----
     case 70: {
-        // Оба эфира — в отдельные окна (та же функция, что у кнопки в заголовке плитки). Запоминается
+        // Оба эфира — в отдельные окна (та же функция, что у кнопки поверх кадра плитки). Запоминается
         // место А в раскладке, чтобы проверить возврат.
         if (!settled()) {
             break;
@@ -3818,8 +4289,8 @@ void application_t::selftest_multi_step(int64_t now_ms) {
             const auto fb = frames_of(t.m_stream_b) - t.m_frames_b;
             const bool same = broadcasts.find(t.m_watch_a)->player() == t.m_player_a &&
                               broadcasts.find(t.m_watch_b)->player() == t.m_player_b &&
-                              extra_loads(t.m_watch_a, t.m_stream_a, t.m_load_a, t.m_restarts_a) == 0 &&
-                              extra_loads(t.m_watch_b, t.m_stream_b, t.m_load_b, t.m_restarts_b) == 0;
+                              extra_loads(t.m_watch_a, t.m_stream_a, t.m_load_a, t.m_restarts_a) <= 0 &&
+                              extra_loads(t.m_watch_b, t.m_stream_b, t.m_load_b, t.m_restarts_b) <= 0;
             if (!same || live->watch_requests() != t.m_watch_requests || live->watch_diagnostics().size() != 2) {
                 fail(std::format("moving to windows changed the watches (same players and loads {}, watch requests {} -> {})",
                                  same, t.m_watch_requests, live->watch_requests()));
@@ -3955,7 +4426,7 @@ void application_t::selftest_multi_step(int64_t now_ms) {
             const auto fa = frames_of(t.m_stream_a) - t.m_frames_a;
             const auto fb = frames_of(t.m_stream_b) - t.m_frames_b;
             if (broadcasts.find(t.m_watch_a)->player() != t.m_player_a ||
-                extra_loads(t.m_watch_a, t.m_stream_a, t.m_load_a, t.m_restarts_a) != 0 ||
+                extra_loads(t.m_watch_a, t.m_stream_a, t.m_load_a, t.m_restarts_a) > 0 ||
                 live->watch_requests() != t.m_watch_requests || fa < 12 || fb < 12) {
                 fail(std::format("returning A disturbed the watches (same player {}, load {} -> {}, latency restarts {} -> "
                                  "{}, {} and {} frames, watch requests {} -> {})",

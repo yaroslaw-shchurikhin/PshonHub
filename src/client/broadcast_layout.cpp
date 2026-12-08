@@ -9,47 +9,63 @@ namespace ph::client {
 
 namespace {
 
-// Доля сцены под главную плитку в режиме focus.
-constexpr float k_main_share = 0.72f;
+// Полоса миниатюр не выше этой доли сцены: главный кадр остаётся главным и в низком окне.
+constexpr float k_strip_max_share = 0.3f;
 
-// Площадь кадра 16:9, вписанного в плитку w×h под заголовком: по ней выбирается, ставить плитки
-// рядом или столбцом (кадр большинства эфиров — 16:9).
-float video_area(float w, float h, float header) {
-    const float vh = std::max(0.0f, h - header);
-    const float fit_w = std::min(w, vh * 16.0f / 9.0f);
+// Площадь кадра 16:9, вписанного в клетку w×h (кадр большинства эфиров — 16:9).
+float video_area(float w, float h) {
+    const float fit_w = std::max(0.0f, std::min(w, h * 16.0f / 9.0f));
     return fit_w * fit_w * 9.0f / 16.0f;
 }
 
+// Сетка: строки и столбцы, при которых кадр 16:9 в клетке крупнее; неполная последняя строка — по центру.
+void grid_tiles(std::span<const tile_id_t> tiles, float width, float height, float gap, std::vector<broadcast_tile_t>& out) {
+    const size_t n = tiles.size();
+    size_t best_rows = 1;
+    float best_area = -1;
+    for (size_t rows = 1; rows <= n; ++rows) {
+        const size_t cols = (n + rows - 1) / rows;
+        const float w = (width - gap * static_cast<float>(cols - 1)) / static_cast<float>(cols);
+        const float h = (height - gap * static_cast<float>(rows - 1)) / static_cast<float>(rows);
+        // Строго больше: при равенстве — меньше строк (два кадра на квадратной сцене — рядом).
+        if (const float area = video_area(w, h); area > best_area + 0.5f) {
+            best_area = area;
+            best_rows = rows;
+        }
+    }
+    const size_t rows = best_rows;
+    const size_t cols = (n + rows - 1) / rows;
+    const float w = std::floor((width - gap * static_cast<float>(cols - 1)) / static_cast<float>(cols));
+    const float h = std::floor((height - gap * static_cast<float>(rows - 1)) / static_cast<float>(rows));
+    for (size_t i = 0; i < n; ++i) {
+        const size_t row = i / cols;
+        const size_t in_row = std::min(cols, n - row * cols);
+        const float row_w = w * static_cast<float>(in_row) + gap * static_cast<float>(in_row - 1);
+        const float x0 = std::floor((width - row_w) * 0.5f);
+        const float col = static_cast<float>(i % cols);
+        out.push_back({tiles[i], x0 + col * (w + gap), static_cast<float>(row) * (h + gap), w, h, false, false});
+    }
+}
+
 // Сетка и главный кадр (в свободной раскладке — сетка как место по умолчанию).
-std::vector<broadcast_tile_t> fixed_tiles(const broadcast_layout_t& layout, float width, float height, float gap,
-                                         float header) {
+std::vector<broadcast_tile_t> fixed_tiles(const broadcast_layout_t& layout, float width, float height,
+                                         const tile_metrics_t& metrics) {
     std::vector<broadcast_tile_t> out;
     const size_t n = layout.m_order.size();
     if (n == 0 || width <= 0 || height <= 0) {
         return out;
     }
+    const bool focus = layout.m_mode == broadcast_layout_mode_t::focus;
     if (n == 1) {
-        out.push_back({layout.m_order.front(), 0, 0, width, height, layout.m_mode == broadcast_layout_mode_t::focus});
+        out.push_back({layout.m_order.front(), 0, 0, width, height, focus, false});
         return out;
     }
-    if (layout.m_mode != broadcast_layout_mode_t::focus) {
-        // Одинаковые ячейки в ряд или столбцом — где кадры крупнее.
-        const float count = static_cast<float>(n);
-        const bool side_by_side = video_area((width - gap * (count - 1)) / count, height, header) >=
-                                  video_area(width, (height - gap * (count - 1)) / count, header);
-        for (size_t i = 0; i < n; ++i) {
-            const float k = static_cast<float>(i);
-            if (side_by_side) {
-                const float w = std::floor((width - gap * (count - 1)) / count);
-                out.push_back({layout.m_order[i], k * (w + gap), 0, w, height, false});
-            } else {
-                const float h = std::floor((height - gap * (count - 1)) / count);
-                out.push_back({layout.m_order[i], 0, k * (h + gap), width, h, false});
-            }
-        }
+    if (!focus) {
+        grid_tiles(layout.m_order, width, height, metrics.m_gap, out);
         return out;
     }
-    // focus: главная плитка крупно, остальные — полосой справа (широкая сцена) или снизу.
+    // focus: главный кадр на всю ширину, остальные — миниатюрами 16:9 в одну строку под ним. Миниатюры
+    // сужаются, когда их много или окно узкое: строка всегда одна, полоса не растёт.
     const tile_id_t main = *layout.main_tile();
     std::vector<tile_id_t> rest;
     for (const tile_id_t& id : layout.m_order) {
@@ -57,28 +73,21 @@ std::vector<broadcast_tile_t> fixed_tiles(const broadcast_layout_t& layout, floa
             rest.push_back(id);
         }
     }
+    const float gap = metrics.m_gap;
     const float count = static_cast<float>(rest.size());
-    // Полоса остальных плиток — справа или снизу, где главный кадр крупнее.
-    const bool side_by_side = video_area((width - gap) * k_main_share, height, header) >=
-                              video_area(width, (height - gap) * k_main_share, header);
-    if (side_by_side) {
-        const float main_w = std::floor((width - gap) * k_main_share);
-        const float strip_w = width - gap - main_w;
-        out.push_back({main, 0, 0, main_w, height, true});
-        const float h = std::floor((height - gap * (count - 1)) / count);
-        // Боковые плитки не выше кадра 16:9 с заголовком: иначе одна плитка растягивалась бы на всю высоту.
-        const float cell_h = std::min(h, std::floor(strip_w * 9.0f / 16.0f) + header);
-        for (size_t i = 0; i < rest.size(); ++i) {
-            out.push_back({rest[i], main_w + gap, static_cast<float>(i) * (cell_h + gap), strip_w, cell_h, false});
-        }
-    } else {
-        const float main_h = std::floor((height - gap) * k_main_share);
-        const float strip_h = height - gap - main_h;
-        out.push_back({main, 0, 0, width, main_h, true});
-        const float w = std::floor((width - gap * (count - 1)) / count);
-        for (size_t i = 0; i < rest.size(); ++i) {
-            out.push_back({rest[i], static_cast<float>(i) * (w + gap), main_h + gap, w, strip_h, false});
-        }
+    float thumb_w = (width - gap * (count - 1)) / count;
+    if (metrics.m_thumb_w > 0) {
+        thumb_w = std::min(thumb_w, metrics.m_thumb_w);
+    }
+    float thumb_h = std::min(thumb_w * 9.0f / 16.0f, height * k_strip_max_share);
+    thumb_w = std::floor(std::max(1.0f, std::min(thumb_w, thumb_h * 16.0f / 9.0f)));
+    thumb_h = std::floor(std::max(1.0f, thumb_w * 9.0f / 16.0f));
+    const float main_h = std::max(1.0f, height - thumb_h - gap);
+    out.push_back({main, 0, 0, width, main_h, true, false});
+    const float strip_w = thumb_w * count + gap * (count - 1);
+    const float x0 = std::floor(std::max(0.0f, width - strip_w) * 0.5f);
+    for (size_t i = 0; i < rest.size(); ++i) {
+        out.push_back({rest[i], x0 + static_cast<float>(i) * (thumb_w + gap), height - thumb_h, thumb_w, thumb_h, false, true});
     }
     return out;
 }
@@ -148,7 +157,14 @@ void broadcast_layout_t::make_main(tile_id_t tile) {
     if (it == m_order.end()) {
         return;
     }
+    const auto previous = main_tile();
     std::rotate(m_order.begin(), it, std::next(it));
+    // Прежний главный кадр — первым в полосе миниатюр: туда, где его ищут взглядом.
+    if (previous && *previous != tile) {
+        if (const auto prev = std::ranges::find(m_order, *previous); prev != m_order.end() && prev != m_order.begin()) {
+            std::rotate(std::next(m_order.begin()), prev, std::next(prev));
+        }
+    }
     m_main = tile;
     m_mode = broadcast_layout_mode_t::focus;
 }
@@ -234,7 +250,7 @@ void broadcast_layout_t::ensure_free_places(float width, float height, const til
         return;
     }
     // Клетка сетки — место по умолчанию: переход из сетки в свободную раскладку ничего не сдвигает.
-    const auto grid = fixed_tiles(*this, width, height, metrics.m_gap, metrics.m_header);
+    const auto grid = fixed_tiles(*this, width, height, metrics);
     for (const tile_id_t& tile : m_order) {
         if (m_free.contains(tile)) {
             continue;
@@ -269,17 +285,12 @@ void broadcast_layout_t::restore_saved(std::vector<free_place_t> saved) {
     }
 }
 
-std::vector<broadcast_tile_t> broadcast_tiles(const broadcast_layout_t& layout, float width, float height, float gap,
-                                              float header) {
-    return broadcast_tiles(layout, width, height, tile_metrics_t{.m_gap = gap, .m_header = header});
-}
-
 std::vector<broadcast_tile_t> broadcast_tiles(const broadcast_layout_t& layout, float width, float height,
                                               const tile_metrics_t& metrics, std::optional<tile_id_t> moving) {
     if (layout.m_mode == broadcast_layout_mode_t::free) {
         return free_tiles(layout, width, height, metrics, moving);
     }
-    return fixed_tiles(layout, width, height, metrics.m_gap, metrics.m_header);
+    return fixed_tiles(layout, width, height, metrics);
 }
 
 namespace {
@@ -291,8 +302,8 @@ struct box_t {
     float m_h = 0;
 };
 
-// Самый длинный отрезок заголовка плитки b, открытый под плитками above на всю его высоту: заголовок,
-// закрытый наполовину, обрезает название и кнопки.
+// Самый длинный отрезок верхней полосы плитки b (ручки перетаскивания), открытый под плитками above на
+// всю её высоту: полоса, закрытая наполовину, прячет кнопки и не даёт взять плитку.
 float visible_grab(const box_t& b, float header, std::span<const box_t> above) {
     const float bottom = b.m_y + std::min(header, b.m_h);
     std::vector<std::pair<float, float>> covered;
@@ -323,7 +334,7 @@ std::vector<broadcast_tile_t> free_tiles(const broadcast_layout_t& layout, float
     if (layout.m_order.empty() || width <= 0 || height <= 0) {
         return out;
     }
-    const auto grid = fixed_tiles(layout, width, height, m.m_gap, m.m_header);
+    const auto grid = fixed_tiles(layout, width, height, m);
     const float min_w = std::min(m.m_min_w, width);
     const float min_h = std::min(m.m_min_h, height);
     struct item_t {
@@ -349,7 +360,7 @@ std::vector<broadcast_tile_t> free_tiles(const broadcast_layout_t& layout, float
         if (item.m_moving) {
             item.m_z = std::numeric_limits<uint64_t>::max();
         }
-        // Целиком на сцене и не меньше минимума: заголовок, кнопки и ручка размера внутри окна.
+        // Целиком на сцене и не меньше минимума: верхняя полоса, кнопки и ручка размера внутри окна.
         box_t& b = item.m_box;
         b.m_w = std::floor(std::clamp(b.m_w, min_w, width));
         b.m_h = std::floor(std::clamp(b.m_h, min_h, height));
@@ -359,7 +370,7 @@ std::vector<broadcast_tile_t> free_tiles(const broadcast_layout_t& layout, float
     }
     std::ranges::stable_sort(items, {}, &item_t::m_z);
 
-    // Сверху вниз: у каждой плитки должна быть открыта часть заголовка (на всю высоту) под плитками выше неё.
+    // Сверху вниз: у каждой плитки должна быть открыта часть верхней полосы (на всю высоту) под плитками выше неё.
     // Перетаскиваемая плитка в этом не участвует, пока её не отпустят.
     const float grab_need = m.m_grab;
     const auto above = [&](size_t i) {
@@ -387,7 +398,7 @@ std::vector<broadcast_tile_t> free_tiles(const broadcast_layout_t& layout, float
         if (visible_grab(b, m.m_header, over) >= need) {
             continue;
         }
-        // Ближайшее место у края закрывающей плитки: под ней, заголовком над ней, справа или слева.
+        // Ближайшее место у края закрывающей плитки: под ней, полосой над ней, справа или слева.
         std::optional<box_t> best;
         float best_d = std::numeric_limits<float>::max();
         for (const box_t& o : over) {
@@ -416,9 +427,9 @@ std::vector<broadcast_tile_t> free_tiles(const broadcast_layout_t& layout, float
         b = *best;
     }
     if (!reachable) {
-        // Места не хватает (малое окно, крупный масштаб): ступени по высоте заголовка в порядке
-        // наложения — заголовок каждой плитки выше верхнего края всех плиток над ней. Здесь заголовок
-        // важнее минимальной высоты: плитка выше ступени не опускается ниже сцены и не закрывает его.
+        // Места не хватает (малое окно, крупный масштаб): ступени по высоте полосы в порядке
+        // наложения — полоса каждой плитки выше верхнего края всех плиток над ней. Здесь полоса
+        // важнее минимальной высоты: плитка выше ступени не опускается ниже сцены и не закрывает её.
         float step = 0;
         for (auto& item : items) {
             if (item.m_moving) {
