@@ -2372,6 +2372,15 @@ std::string application_t::selftest_stage_overlay(int64_t now_ms) {
         if (elapsed < 200) {
             return {};
         }
+        // Нажатие и отпускание ImGui разбирает по кадру на каждое, а итог Tab применяет кадром позже. При медленных
+        // кадрах (виртуальная машина CI) новые Tab копились бы в очереди и уводили фокус с кнопок уже после проверки:
+        // следующее нажатие — только когда предыдущее разобрано до конца.
+        if (const ImGuiContext& g = *m_main.m_imgui;
+            m_selftest_key || !g.InputEventsQueue.empty() || g.NavMoveSubmitted || g.NavMoveScoringItems ||
+            g.NavMoveForwardToNextFrame) {
+            m_main.m_dirty = true;
+            return {};
+        }
         // Клавиатура: Tab, пока фокус не дойдёт до кнопок управления кадра (они есть и скрытыми).
         if (focused()) {
             log::info("selftest", "main frame: controls focused after {} Tab presses", t.m_overlay_tabs);
