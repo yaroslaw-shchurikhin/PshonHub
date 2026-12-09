@@ -29,6 +29,9 @@ struct player_status_t {
     double m_position = 0;
     int64_t m_position_time_us = 0; // локальное монотонное время замера позиции
     double m_duration = 0;
+    // Начало файла в его метках времени. У перематываемого эфира (позиции — метки потока) —
+    // начало окна перемотки; конец окна — m_start_time + m_duration.
+    double m_start_time = 0;
     double m_speed = 1.0;
     double m_volume = 100;
     bool m_muted = false;

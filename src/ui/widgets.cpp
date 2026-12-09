@@ -912,7 +912,8 @@ std::optional<double> seek_bar(const char* id, seek_bar_state_t& state, double p
             if (enabled) {
                 dl->AddCircleFilled(ImVec2(x, cy), scaled(tok::seek_knob), color(on_overlay ? p.m_on_video : p.m_accent), 20);
             }
-            std::string label = str::format_duration(at_value);
+            std::string label = marks.m_behind_end ? "−" + str::format_duration(std::max(0.0, duration - at_value))
+                                                   : str::format_duration(at_value);
             for (auto it = marks.m_chapters.rbegin(); it != marks.m_chapters.rend(); ++it) {
                 if (at_value >= it->m_start) {
                     label += " · " + it->m_title;

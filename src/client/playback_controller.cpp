@@ -26,6 +26,9 @@ constexpr int k_max_retries = 3;
 constexpr int k_max_fast_retries = 4;
 constexpr int64_t k_fast_retry_step_us = 300'000;
 constexpr int64_t k_live_edge_after_pause_us = 10'000'000;
+// Перемотка эфира ближе этого к живому краю — возврат «к эфиру»: край у участников различается на
+// задержку CDN, и отмотка на пару секунд только рассинхронизировала бы их.
+constexpr double k_live_edge_snap = 3.0;
 // После возврата видеодорожки mpv подгружает видео с текущей позиции — обычно за доли секунды,
 // через медленную сеть дольше. Это время подгрузка не считается буферизацией (не держит комнату).
 constexpr int64_t k_video_return_grace_us = 6'000'000;
@@ -59,8 +62,33 @@ bool playback_controller_t::is_live() const {
     return m_room.room().m_playback.m_is_live;
 }
 
+bool playback_controller_t::live_shifted() const {
+    if (!is_live()) {
+        return false;
+    }
+    if (m_optimistic && (m_optimistic->m_live_shift || m_optimistic->m_live_edge)) {
+        return m_optimistic->m_live_shift;
+    }
+    return m_room.room().m_playback.m_shifted;
+}
+
 bool playback_controller_t::can_seek() const {
-    return !is_live() && (!m_request || m_request->m_seekable);
+    if (!is_live()) {
+        return !m_request || m_request->m_seekable;
+    }
+    return m_request && m_request->m_live_seekable && !m_request->m_feed && m_room.server_supports("live_seek");
+}
+
+std::optional<playback_controller_t::live_window_t> playback_controller_t::live_window() const {
+    const auto& st = m_player.status();
+    if (!is_live() || !can_seek() || !st.m_has_media || st.m_duration <= 0) {
+        return std::nullopt;
+    }
+    live_window_t window{st.m_start_time, st.m_start_time + st.m_duration};
+    if (m_request->m_live_window > 0) {
+        window.m_start = std::max(window.m_start, window.m_end - m_request->m_live_window);
+    }
+    return window;
 }
 
 double playback_controller_t::duration() const {
@@ -84,7 +112,8 @@ double playback_controller_t::expected_position(int64_t server_ms) const {
             pos += static_cast<double>(time::steady_us() - m_optimistic->m_created_us) / 1e6 * pb.m_timeline.m_rate;
         }
     }
-    const double dur = duration();
+    // У эфира позиция — метка времени потока, а длительность — длина окна: ограничивать нечем.
+    const double dur = is_live() ? 0.0 : duration();
     return dur > 0 ? std::min(pos, dur) : pos;
 }
 
@@ -157,6 +186,7 @@ void playback_controller_t::start_item(const media_item_t& item, int64_t now_us)
     m_fast_retry_at_us = 0;
     m_optimistic.reset();
     m_drift.reset();
+    m_applied_shifted = false;
     m_feed_generation = 0;
     m_feed_paused = false;
     m_player.stop();
@@ -209,7 +239,7 @@ void playback_controller_t::resolve(const media_item_t& item, double start, bool
         }
         // За время разрешения шкала ушла вперёд — стартуем с актуальной позиции.
         const double now_pos = m_room.in_room() ? expected_position(m_room.server_now_ms()) : start;
-        load_request(is_live() ? 0.0 : now_pos);
+        load_request(at_live_edge() ? 0.0 : now_pos);
     });
 }
 
@@ -249,6 +279,7 @@ void playback_controller_t::load_request(double start) {
     player::load_options_t options;
     options.m_start = start;
     options.m_paused = true; // снятие паузы — только по шкале комнаты
+    m_applied_shifted = live_shifted() && !m_request->m_feed;
     options.m_http_proxy = m_hooks.m_http_proxy_for ? m_hooks.m_http_proxy_for(*m_item) : std::string();
     m_load_generation = m_player.load(*m_request, options);
     m_phase = local_phase_t::loading;
@@ -383,7 +414,7 @@ void playback_controller_t::update(int64_t now_us) {
 
     if (m_fast_retry_at_us > 0 && now_us >= m_fast_retry_at_us) {
         m_fast_retry_at_us = 0;
-        load_request(is_live() ? 0.0 : expected_position(m_room.server_now_ms()));
+        load_request(at_live_edge() ? 0.0 : expected_position(m_room.server_now_ms()));
     }
     if (m_retry_at_us > 0 && now_us >= m_retry_at_us && m_item) {
         m_retry_at_us = 0;
@@ -546,7 +577,13 @@ void playback_controller_t::apply_playback(int64_t now_us, int64_t server_ms) {
         m_diag.m_correcting = false;
         return;
     }
-    if (live) {
+    if (live && m_applied_shifted && !live_shifted()) {
+        // Комната вернулась «к эфиру»: поток открывается заново без начальной позиции — на живом крае.
+        m_paused_since_us = 0;
+        load_request(0);
+        return;
+    }
+    if (live && !live_shifted()) {
         // Эфир: синхронизируются только пауза/воспроизведение. После долгой паузы —
         // возврат к «живому» краю переоткрытием потока.
         if (paused) {
@@ -645,7 +682,7 @@ member_state_t playback_controller_t::compute_state(int64_t now_us) const {
         return member_state_t::loading;
     }
     if (st.m_paused) {
-        if (!is_live()) {
+        if (!at_live_edge()) {
             const double expected = expected_position(m_room.server_now_ms());
             if (std::abs(st.m_position - expected) > k_ready_tolerance) {
                 return member_state_t::loading; // ещё выравниваемся
@@ -703,7 +740,7 @@ void playback_controller_t::toggle_pause() {
         m_player.set_paused(true);
     } else {
         // Старт — только по ответу сервера: он назначит общий момент начала.
-        m_room.play(is_live() ? std::nullopt : std::optional<double>(m_player.status().m_position));
+        m_room.play(at_live_edge() ? std::nullopt : std::optional<double>(m_player.status().m_position));
     }
 }
 
@@ -711,8 +748,23 @@ void playback_controller_t::seek(double position) {
     if (!m_room.in_room() || !m_room.can_control() || !can_seek() || away()) {
         return;
     }
-    const double dur = duration();
-    position = std::clamp(position, 0.0, dur > 0 ? dur : position);
+    const bool live = is_live();
+    if (live) {
+        const auto window = live_window();
+        if (!window) {
+            return;
+        }
+        if (position >= window->m_end - k_live_edge_snap) {
+            if (live_shifted()) {
+                return_to_live();
+            }
+            return;
+        }
+        position = std::max(position, window->m_start);
+    } else {
+        const double dur = duration();
+        position = std::clamp(position, 0.0, dur > 0 ? dur : position);
+    }
     const int64_t now = time::steady_us();
     const bool playing = room_playing();
     m_room.seek(position);
@@ -721,7 +773,9 @@ void playback_controller_t::seek(double position) {
                                 now + k_optimistic_timeout_us,
                                 playing ? std::nullopt : std::optional<bool>(true),
                                 position,
-                                playing};
+                                playing,
+                                live};
+    m_applied_shifted = live;
     m_player.seek(position);
     m_drift.notify_external_seek(now / 1000);
 }
@@ -758,6 +812,18 @@ void playback_controller_t::return_to_live() {
         return;
     }
     if (is_live() && m_request) {
+        if (live_shifted()) {
+            // Отмотанный эфир — общий для комнаты: «К эфиру» возвращает к живому краю всех.
+            if (!m_room.in_room() || !m_room.can_control() || away()) {
+                return;
+            }
+            m_room.seek_live_edge();
+            const int64_t now = time::steady_us();
+            m_optimistic = optimistic_t{.m_base_revision = m_room.room().m_playback.m_revision,
+                                        .m_created_us = now,
+                                        .m_until_us = now + k_optimistic_timeout_us,
+                                        .m_live_edge = true};
+        }
         load_request(0);
     }
 }

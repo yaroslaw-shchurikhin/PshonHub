@@ -21,6 +21,12 @@ using namespace ph::test;
 
 namespace {
 
+// Живой край имитации эфира в метках времени потока: эфир идёт давно, метки у всех участников общие.
+const int64_t g_live_t0_us = time::steady_us();
+double live_edge_now() {
+    return 50'000.0 + static_cast<double>(time::steady_us() - g_live_t0_us) / 1e6;
+}
+
 // Плеер-имитация: позиция идёт по монотонным часам, загрузка и перемотка занимают время.
 class fake_player_t final : public player::player_t {
 public:
@@ -33,6 +39,15 @@ public:
         m_status.m_duration = request.m_duration;
         m_base = options.m_start;
         m_base_us = time::steady_us();
+        m_status.m_start_time = 0;
+        if (request.m_is_live && request.m_live_seekable) {
+            // Перематываемый эфир: окно в 10 минут до живого края; без начальной позиции плеер встаёт
+            // на край со своей задержкой (у участников она разная, как у настоящих CDN).
+            const double edge = live_edge_now();
+            m_status.m_start_time = edge - 600;
+            m_status.m_duration = 600;
+            m_base = options.m_start > 0.01 ? options.m_start : edge - m_live_latency;
+        }
         m_ready_at_us = m_base_us + 150'000;
         m_loads++;
         if (m_forbidden_loads > 0) {
@@ -119,6 +134,7 @@ public:
 
     int m_loads = 0;
     int m_seeks = 0;
+    double m_live_latency = 3.0; // отставание от живого края при открытии эфира без позиции
     bool m_hold_first_frame = false;
     int m_forbidden_loads = 0; // сколько следующих загрузок завершатся 403
 
@@ -190,6 +206,12 @@ public:
         }
         request.m_streams.push_back({"fake://" + item.m_locator, media::stream_kind_t::combined});
         request.m_duration = item.m_duration;
+        if (item.m_locator.starts_with("fake:live")) {
+            request.m_is_live = true;
+            request.m_seekable = false;
+            request.m_live_seekable = true;
+            request.m_duration = 0;
+        }
         return request;
     }
 
@@ -547,6 +569,95 @@ TEST_CASE("reload for everyone: both clients fetch new links and continue togeth
     pump_until(main, [] { return false; }, std::chrono::milliseconds(600), tick_all);
     CHECK(alice.m_player.position() >= before); // с той же позиции, не с начала
     CHECK(std::abs(alice.m_player.position() - bob.m_player.position()) < 0.1);
+
+    alice.m_room.disconnect();
+    bob.m_room.disconnect();
+    main.drain();
+    server_io.run_sync([&] { server->stop(); });
+    pump_until(main, [] { return false; }, std::chrono::milliseconds(100));
+    server_io.run_sync([&] { server.reset(); });
+}
+
+// Перемотка эфира (ADR 0031): позиции — метки времени потока, общие у всех. Отмотанный эфир идёт
+// синхронно, как видео; «К эфиру» возвращает всех на свой живой край.
+TEST_CASE("a live stream rewound by one member plays in sync for everyone and returns to the edge") {
+    task_queue_t main;
+    io_thread_t server_io;
+    io_thread_t client_io;
+    server::server_config_t config;
+    config.m_listen_address = "127.0.0.1";
+    config.m_port = 0;
+    std::unique_ptr<server::ws_server_t> server;
+    uint16_t port = 0;
+    server_io.run_sync([&] {
+        server = std::make_unique<server::ws_server_t>(server_io.io(), config);
+        port = server->start();
+    });
+    REQUIRE(port != 0);
+    const std::string url = "ws://127.0.0.1:" + std::to_string(port) + "/ws";
+
+    worker_pool_t pool(2);
+    media::source_registry_t registry;
+    registry.add(std::make_unique<fake_source_t>());
+    participant_t alice(main, registry, pool);
+    participant_t bob(main, registry, pool);
+    bob.m_player.m_live_latency = 5.0;
+    const auto tick_all = [&] {
+        alice.tick();
+        bob.tick();
+    };
+    for (auto* p : {&alice, &bob}) {
+        p->m_room.connect(url, [&](client::transport_t::callbacks_t cb) {
+            return client::make_ws_transport(client_io.io(), main, url, std::nullopt, std::move(cb));
+        }, p == &alice ? "Alice" : "Bob");
+    }
+    alice.m_room.create_room({});
+    REQUIRE(pump_until(main, [&] { return alice.m_room.in_room(); }, std::chrono::seconds(5), tick_all));
+    bob.m_room.join_room(alice.m_room.room().m_room_id, {});
+    REQUIRE(pump_until(main, [&] { return bob.m_room.in_room() && bob.m_room.clock_synced(); },
+                       std::chrono::seconds(5), tick_all));
+    REQUIRE(alice.m_room.server_supports("live_seek"));
+
+    media_item_t item;
+    item.m_source = "fake";
+    item.m_locator = "fake:live";
+    item.m_is_live = true;
+    alice.m_room.queue_add({item}, "end");
+    REQUIRE(pump_until(main, [&] { return alice.m_player.playing() && bob.m_player.playing(); },
+                       std::chrono::seconds(8), tick_all));
+    // «В эфире» у каждого свой живой край.
+    CHECK(alice.m_controller.is_live());
+    CHECK(alice.m_controller.can_seek());
+    CHECK_FALSE(alice.m_controller.live_shifted());
+    CHECK(alice.m_player.position() - bob.m_player.position() == doctest::Approx(2.0).epsilon(0.05));
+    const auto window = alice.m_controller.live_window();
+    REQUIRE(window);
+    CHECK(window->m_end == doctest::Approx(live_edge_now()).epsilon(0.001));
+    CHECK(window->m_end - window->m_start == doctest::Approx(600));
+
+    // Перемотка на две минуты назад: оба встают на одну метку потока и идут вместе.
+    const int bob_loads = bob.m_player.m_loads;
+    const double target = alice.m_player.position() - 120;
+    alice.m_controller.seek(target);
+    REQUIRE(pump_until(main, [&] {
+        return bob.m_room.room().m_playback.m_shifted && alice.m_player.playing() && bob.m_player.playing() &&
+               std::abs(bob.m_player.position() - target) < 30;
+    }, std::chrono::seconds(8), tick_all));
+    pump_until(main, [] { return false; }, std::chrono::milliseconds(800), tick_all);
+    CHECK(bob.m_controller.live_shifted());
+    CHECK(std::abs(alice.m_player.position() - bob.m_player.position()) < 0.1);
+    CHECK(alice.m_player.position() < live_edge_now() - 100);
+    CHECK(bob.m_player.m_loads == bob_loads); // перемотка в том же потоке, без переоткрытия
+
+    // Перемотка вперёд за живой край — «К эфиру» для всех: оба заново открывают поток на своём крае.
+    bob.m_controller.seek_relative(1000);
+    REQUIRE(pump_until(main, [&] {
+        return !alice.m_room.room().m_playback.m_shifted && alice.m_player.playing() && bob.m_player.playing() &&
+               alice.m_player.position() > live_edge_now() - 10 && bob.m_player.position() > live_edge_now() - 10;
+    }, std::chrono::seconds(8), tick_all));
+    CHECK_FALSE(alice.m_controller.live_shifted());
+    CHECK(bob.m_player.m_loads > bob_loads);
+    CHECK(alice.m_player.position() - bob.m_player.position() == doctest::Approx(2.0).epsilon(0.05));
 
     alice.m_room.disconnect();
     bob.m_room.disconnect();

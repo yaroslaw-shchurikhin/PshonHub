@@ -54,6 +54,7 @@ enum property_id_t : uint64_t {
     p_track_list,
     p_aid,
     p_sid,
+    p_start_time,
 };
 
 constexpr uint64_t k_loadfile_reply = 1000;
@@ -221,6 +222,7 @@ mpv_player_t::mpv_player_t(mpv_config_t config, std::function<void()> wakeup) : 
         {p_track_list, "track-list", MPV_FORMAT_NODE},
         {p_aid, "aid", MPV_FORMAT_INT64},
         {p_sid, "sid", MPV_FORMAT_INT64},
+        {p_start_time, "demuxer-start-time", MPV_FORMAT_DOUBLE},
     };
     for (const auto& o : k_observed) {
         mpv_observe_property(m_mpv, o.m_id, o.m_name, o.m_format);
@@ -310,6 +312,7 @@ uint64_t mpv_player_t::load(const media::playback_request_t& request, const load
     m_status.m_position = options.m_start;
     m_status.m_position_time_us = time::steady_us();
     m_status.m_duration = request.m_duration;
+    m_status.m_start_time = 0;
     m_status.m_audio_tracks.clear();
     m_status.m_sub_tracks.clear();
     m_last_error_forbidden = false;
@@ -364,6 +367,11 @@ uint64_t mpv_player_t::load(const media::playback_request_t& request, const load
     }
     if (request.m_low_latency) {
         file_options.emplace_back(k_low_latency_options);
+    }
+    if (request.m_is_live && request.m_live_seekable && !request.m_pipe) {
+        // Позиции — метки времени потока, а не секунды от начала окна в момент открытия: они
+        // одинаковы у всех участников, и start/seek принимают их как есть (ADR 0031).
+        file_options.emplace_back("rebase-start-time=no");
     }
     if (options.m_start > 0.01 && !request.m_pipe) {
         file_options.push_back(std::format("start={:.3f}", options.m_start));
@@ -528,6 +536,7 @@ void mpv_player_t::process_events() {
             case p_frame_drops: s.m_dropped_frames = i; break;
             case p_aid: s.m_audio_id = i; break;
             case p_sid: s.m_sub_id = i; break;
+            case p_start_time: s.m_start_time = has ? d : 0.0; break;
             case p_track_list:
                 s.m_audio_tracks.clear();
                 s.m_sub_tracks.clear();

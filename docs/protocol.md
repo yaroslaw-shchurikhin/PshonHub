@@ -37,7 +37,7 @@
 | `status` | `status`: {`state`, `item`, `pos`, `rev`, `rtt`, `drift`, `error`?, `away`?} | состояние плеера участника; `error` (≤160 Б) — почему не играет, при `state = error`; `away` — расширение `live` |
 | `play` | `item`, `pos`? | воспроизведение; требуется право `control` |
 | `pause` | `item`, `pos` | пауза в позиции |
-| `seek` | `item`, `pos` | перемотка (не для эфиров) |
+| `seek` | `item`, `pos` или `edge`: true | перемотка; эфир — только с расширением `live_seek` (`edge` — «К эфиру» для всех) |
 | `set_rate` | `item`, `rate` (0.25…4) | общая скорость |
 | `item_ended` | `item` | отчёт о конце элемента (сервер проверяет правдоподобие) |
 | `queue_add` | `items`: [media_item], `mode` (`end`/`next`/`play`) | добавление; право `queue` |
@@ -87,6 +87,16 @@ PBKDF2-SHA256 и сообщает участникам лишь факт нал�
 | `companion` | расширение браузера: `companion_code`, `companion_pair`, `companion_auth`, `companion_revoke`, поле `companion` у участника |
 | `request_id` | поле `request_id` в командах комнаты, ответ `ack`, флаг `unique` у `queue_add` |
 | `live` | прямые трансляции: `stream_*`, право `stream`, флаг `away` в статусе, элемент очереди `live` |
+| `live_seek` | перемотка эфира: `seek` для элемента `live`, поле `edge` у `seek`, поле `shifted` в `playback` |
+
+**Перемотка эфира (расширение `live_seek`, [ADR 0031](adr/0031-live-rewind.md)).** Пока `shifted` нет или
+`false`, эфир идёт «в эфире»: позиция шкалы не синхронизируется, у каждого участника свой живой край.
+`seek` {`item`, `pos`} для эфира делает `shifted = true`: `pos` — метка времени потока (как её сообщает
+плеер с `rebase-start-time=no`), без ограничения длительностью; дальше `play`, `pause` и удержания
+работают, как у видео. `seek` {`item`, `edge`: true} возвращает всех к живому краю (`shifted = false`,
+пауза не меняется); для не-эфира — `bad_message`. Смена элемента и перевод его в эфир через
+`queue_update` сбрасывают `shifted`. Клиент без расширения поле не получает (сервер передаёт его,
+только когда оно `true`) и остаётся на живом крае.
 
 **Расширение браузера.** Участник отправляет `companion_code` и получает `companion_code` {`code`
 (`XXXX-XXXX`, Crockford Base32), `expires_in`}. Код одноразовый, действует 5 минут. Расширение отправляет
@@ -210,7 +220,7 @@ TURN дольше `ttl` зритель восстанавливает повто
 | `room_list` | `rooms`: [{`id`, `name`, `members`, `has_password`, `now_playing`}] |
 | `joined` | `member_id`, `token`, `snapshot`, `server_time` |
 | `left` / `kicked` | — |
-| `playback` | `playback`: {`timeline`, `hold`, `rev`, `live`}, `server_time` |
+| `playback` | `playback`: {`timeline`, `hold`, `rev`, `live`, `shifted`?}, `server_time` |
 | `queue` | `queue`: {`items`, `rev`} |
 | `members` | `members`: [{`id`, `name`, `role`, `perms`, `connected`, `client`?}] — `client` из `hello` участника (≤32 Б, только `[A-Za-z0-9./+_-]`) |
 | `member_status` | `status` (как в `status` клиента + `member`) |

@@ -595,6 +595,12 @@ void room_client_t::seek(double position) {
     send(m);
 }
 
+void room_client_t::seek_live_edge() {
+    json_t m = playback_command(msg::k_seek, m_room.m_playback.m_timeline.m_item_id);
+    m["edge"] = true;
+    send(m);
+}
+
 void room_client_t::set_rate(double rate) {
     json_t m = playback_command(msg::k_set_rate, m_room.m_playback.m_timeline.m_item_id);
     m["rate"] = std::clamp(rate, limits::k_min_rate, limits::k_max_rate);

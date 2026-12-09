@@ -96,7 +96,16 @@ public:
     const std::string& current_subtitle() const { return m_subtitle_id; }
     const sync_diagnostics_t& diagnostics() const { return m_diag; }
     bool is_live() const;
+    // Эфир отмотан назад для всей комнаты (или своя перемотка эфира ещё ждёт ответа сервера):
+    // позиция синхронизируется, как у видео (ADR 0031).
+    bool live_shifted() const;
     bool can_seek() const;
+    // Окно перемотки эфира в метках времени потока (как позиции плеера); nullopt — эфир не перематывается.
+    struct live_window_t {
+        double m_start = 0;
+        double m_end = 0; // живой край
+    };
+    std::optional<live_window_t> live_window() const;
     double display_position(int64_t now_us) const;
     double duration() const;
     bool room_playing() const;
@@ -122,6 +131,7 @@ private:
     bool yields(const media_item_t& item) const;
     void update_skip_segments(int64_t server_ms);
     bool is_skip_leader() const;
+    bool at_live_edge() const { return is_live() && !live_shifted(); }
 
     room_client_t& m_room;
     player::player_t& m_player;
@@ -165,12 +175,16 @@ private:
         std::optional<bool> m_paused;    // nullopt — состояние паузы берётся из шкалы комнаты
         std::optional<double> m_position;
         bool m_advancing = false;        // позиция идёт (перемотка во время воспроизведения)
+        bool m_live_shift = false;       // перемотка эфира: он уже отмотан, не дожидаясь сервера
+        bool m_live_edge = false;        // «К эфиру»: уже на живом крае, не дожидаясь сервера
     };
     std::optional<optimistic_t> m_optimistic;
 
     int64_t m_last_align_seek_us = 0;
     int64_t m_buffering_since_us = 0;
     int64_t m_paused_since_us = 0;
+    // Загруженный поток эфира открыт с позиции отмотанного эфира (а не на живом крае).
+    bool m_applied_shifted = false;
     bool m_ended_reported = false;
     int64_t m_ended_revision = -1; // ревизия шкалы, при которой отправлен item_ended
     int m_retries = 0;

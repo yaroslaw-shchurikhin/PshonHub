@@ -6,6 +6,7 @@
 #include "sources/ytdlp_formats.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -319,11 +320,36 @@ result_t<playback_request_t> youtube_source_t::resolve_playback(const media_item
         return request.error();
     }
     request->m_use_proxy = ctx.m_proxy.has_value();
+    mark_live_window(*request);
     request->m_access_hint =
         "YouTube отклоняет запросы с этого IP-адреса — так бывает с общими адресами VPN и прокси. Выберите другой "
         "сервер VPN (лучше в другой стране) и нажмите «Повторить». Если VPN настроен правилами по доменам, "
         "проверьте, что через него идёт и *.googlevideo.com, а не только youtube.com.";
     return request;
+}
+
+void youtube_source_t::mark_live_window(playback_request_t& request) {
+    if (!request.m_is_live || request.m_streams.empty()) {
+        return;
+    }
+    double window = 0;
+    for (const auto& stream : request.m_streams) {
+        const std::string_view url = stream.m_url;
+        if (url.find("/playlist_type/DVR/") == std::string_view::npos) {
+            return; // хотя бы один поток без окна перемотки — эфир не перематывается
+        }
+        constexpr std::string_view k_duration = "/playlist_duration/";
+        if (const auto pos = url.find(k_duration); pos != std::string_view::npos) {
+            const auto begin = pos + k_duration.size();
+            int seconds = 0;
+            const auto [end, ec] = std::from_chars(url.data() + begin, url.data() + url.size(), seconds);
+            if (ec == std::errc{} && end != url.data() + begin && seconds > 0) {
+                window = window > 0 ? std::min(window, static_cast<double>(seconds)) : seconds;
+            }
+        }
+    }
+    request.m_live_seekable = true;
+    request.m_live_window = window;
 }
 
 void youtube_source_t::invalidate(const media_item_t& item) {

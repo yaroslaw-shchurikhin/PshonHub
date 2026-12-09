@@ -85,6 +85,8 @@ public:
     void play(std::optional<double> position);
     void pause(double position);
     void seek(double position);
+    // «К эфиру» для всей комнаты: отмотанный эфир снова идёт с живого края (расширение live_seek).
+    void seek_live_edge();
     void set_rate(double rate);
     void item_ended(const std::string& item_id);
     void send_status(const protocol::member_status_t& status);

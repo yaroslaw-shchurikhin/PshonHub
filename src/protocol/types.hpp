@@ -158,6 +158,9 @@ struct playback_t {
     hold_t m_hold = hold_t::none;
     int64_t m_revision = 0;
     bool m_is_live = false;
+    // Эфир отмотан назад (расширение live_seek): позиция шкалы — метка времени потока, и комната
+    // синхронизирует её как у видео. false — «в эфире»: у каждого свой живой край (ADR 0031).
+    bool m_shifted = false;
     bool operator==(const playback_t&) const = default;
 };
 

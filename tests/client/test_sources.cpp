@@ -415,6 +415,34 @@ TEST_CASE("sponsorblock response parsing") {
     CHECK(youtube_source_t::parse_sponsorblock("{}", "dQw4w9WgXcQ").empty());
 }
 
+TEST_CASE("YouTube live with a DVR playlist is seekable within its window") {
+    const auto hls = [](std::string_view itag, std::string_view tail) {
+        return std::format("https://manifest.googlevideo.com/api/manifest/hls_playlist/expire/1/id/x.5/itag/{}"
+                           "/source/yt_live_broadcast/live/1/playlist_duration/3600/manifest_duration/3600{}"
+                           "/playlist/index.m3u8",
+                           itag, tail);
+    };
+    media::playback_request_t request;
+    request.m_is_live = true;
+    request.m_streams = {{hls("270", "/playlist_type/DVR/sig/a"), media::stream_kind_t::video},
+                         {hls("233", "/playlist_type/DVR/sig/b"), media::stream_kind_t::audio}};
+    youtube_source_t::mark_live_window(request);
+    CHECK(request.m_live_seekable);
+    CHECK(request.m_live_window == doctest::Approx(3600));
+
+    // Поток без окна перемотки (или запись, а не эфир) — не перематывается как эфир.
+    media::playback_request_t partial = request;
+    partial.m_live_seekable = false;
+    partial.m_streams[1].m_url = hls("233", "/sig/b");
+    youtube_source_t::mark_live_window(partial);
+    CHECK_FALSE(partial.m_live_seekable);
+    media::playback_request_t vod = request;
+    vod.m_is_live = false;
+    vod.m_live_seekable = false;
+    youtube_source_t::mark_live_window(vod);
+    CHECK_FALSE(vod.m_live_seekable);
+}
+
 TEST_CASE("chapters from yt-dlp info are validated and sorted") {
     const json info = json::parse(R"({
         "duration": 600,

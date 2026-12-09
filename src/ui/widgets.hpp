@@ -71,6 +71,7 @@ struct seek_bar_state_t {
 struct seek_marks_t {
     std::span<const media::chapter_t> m_chapters;
     std::span<const media::skip_segment_t> m_segments;
+    bool m_behind_end = false; // полоса — окно эфира: подсказка показывает отставание от края («−2:00»)
 };
 std::optional<double> seek_bar(const char* id, seek_bar_state_t& state, double position, double duration,
                                double buffered_until, bool enabled, bool on_overlay, const seek_marks_t& marks = {});

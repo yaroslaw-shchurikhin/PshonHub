@@ -354,12 +354,16 @@ json_t to_json(const timeline_t& timeline) {
 }
 
 json_t to_json(const playback_t& playback) {
-    return {
+    json_t j = {
         {"timeline", to_json(playback.m_timeline)},
         {"hold", to_string(playback.m_hold)},
         {"rev", playback.m_revision},
         {"live", playback.m_is_live},
     };
+    if (playback.m_shifted) {
+        j["shifted"] = true; // расширение live_seek: без него поле не нужно и старым клиентам
+    }
+    return j;
 }
 
 json_t to_json(const queue_t& queue) {
@@ -585,6 +589,7 @@ result_t<playback_t> parse_playback(const json_t& value) {
     const auto hold = parse_hold(r.string("hold", 16));
     playback.m_revision = r.integer("rev", 0, std::numeric_limits<int64_t>::max());
     playback.m_is_live = r.boolean("live", false, false);
+    playback.m_shifted = playback.m_is_live && r.boolean("shifted", false, false);
     if (r.ok() && !hold) {
         r.fail("unknown hold");
     }

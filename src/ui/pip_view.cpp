@@ -107,13 +107,21 @@ void draw_pip_window(app_t& app, pip_ui_state_t& state, const video_frame_t& fra
                           ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar);
         const bool control = app.room().can_control();
         const bool live = pb.is_live();
+        const auto live_window = pb.live_window(); // эфир с окном перемотки (ADR 0031)
         const int64_t now_us = time::steady_us();
+        const auto& st = app.player().status();
         if (!live) {
-            const auto& st = app.player().status();
             if (auto target = seek_bar("##pip_seek", state.m_seek, pb.display_position(now_us), pb.duration(),
                                        st.m_position + st.m_cache_seconds, control && pb.can_seek(), true,
                                        {pb.chapters(), pb.skip_segments()})) {
                 pb.seek(*target);
+            }
+        } else if (live_window) {
+            const double start = live_window->m_start;
+            if (auto target = seek_bar("##pip_seek", state.m_seek, pb.display_position(now_us) - start,
+                                       live_window->m_end - start, st.m_position + st.m_cache_seconds - start, control,
+                                       true, {.m_behind_end = true})) {
+                pb.seek(*target + start);
             }
         } else {
             ImGui::Dummy(ImVec2(0, scaled(tok::seek_h)));
@@ -131,8 +139,8 @@ void draw_pip_window(app_t& app, pip_ui_state_t& state, const video_frame_t& fra
         const float step = scaled(tok::space_xs);
         ImGui::SameLine(0, step);
         if (size.x > scaled(tok::pip_seek_buttons_min_w)) {
-            o.m_disabled = !control || live;
-            o.m_disabled_tooltip = live ? "Перемотка недоступна в прямом эфире" : no_control;
+            o.m_disabled = !control || (live && !live_window);
+            o.m_disabled_tooltip = !control ? no_control : "Этот эфир нельзя перематывать";
             o.m_tooltip = "Назад на 10 с";
             if (icon_button("##pip_back10", icon_t::back10, o)) {
                 pb.seek_relative(-10);

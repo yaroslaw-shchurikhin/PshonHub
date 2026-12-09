@@ -42,6 +42,9 @@ public:
     static std::optional<std::string> video_id(std::string_view input);
     static std::optional<std::string> playlist_id(std::string_view input);
     static std::string canonical_url(std::string_view id);
+    // Эфир с окном перемотки: все потоки — HLS с playlist_type/DVR в адресе; длина окна — из
+    // playlist_duration (ADR 0031). Открыт для тестов.
+    static void mark_live_window(media::playback_request_t& request);
 
 private:
     // Сведения о видео: сначала без входа, с cookies браузера — только если YouTube требует вход.

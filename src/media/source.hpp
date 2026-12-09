@@ -128,6 +128,10 @@ struct playback_request_t {
     double m_duration = 0;
     bool m_is_live = false;
     bool m_seekable = true;
+    // Эфир с окном перемотки, метки времени которого одинаковы у всех участников (ADR 0031):
+    // плеер сообщает их как позицию, и комната может синхронизировать отмотанный эфир.
+    bool m_live_seekable = false;
+    double m_live_window = 0; // длина окна перемотки эфира, с; 0 — всё, что сообщает плеер
     bool m_use_proxy = false;
     std::vector<quality_option_t> m_qualities;
     std::string m_selected_quality;

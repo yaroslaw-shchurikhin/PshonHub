@@ -295,6 +295,73 @@ TEST_CASE("pause, play and seek commands with stale detection") {
     CHECK(h.playback(1).m_timeline.m_position == doctest::Approx(100));
 }
 
+TEST_CASE("live_seek: a live stream is rewound on the stream timeline and returns to the edge") {
+    harness_t h;
+    h.connect(1);
+    h.connect(2);
+    const auto room = h.create_room(1, {{"buffering", "pause_all"}});
+    h.join(2, room);
+    const auto features = (*h.last(1, "welcome"))["features"].get<std::vector<std::string>>();
+    CHECK(std::ranges::find(features, "live_seek") != features.end());
+    json_t live = harness_t::item("https://example.com/live.m3u8", 0);
+    live["live"] = true;
+    h.send(1, {{"type", "queue_add"}, {"items", json_t::array({live, harness_t::item("b")})}});
+    auto pb = h.playback(1);
+    REQUIRE(pb.m_is_live);
+    CHECK_FALSE(pb.m_shifted);
+    h.report(1, "ready", pb);
+    h.report(2, "ready", pb);
+    pb = h.playback(1);
+    REQUIRE_FALSE(pb.m_timeline.m_paused);
+
+    // «В эфире» участник, ушедший в буферизацию, комнату не останавливает: живой край у каждого свой.
+    h.report(2, "buffering", pb);
+    CHECK(h.playback(1).m_hold == hold_t::none);
+    h.report(2, "playing", pb);
+
+    // Перемотка эфира — метка времени потока: она не ограничивается длительностью (у эфира её нет).
+    h.send(1, {{"type", "seek"}, {"item", "i1"}, {"pos", 66001.5}});
+    pb = h.playback(2);
+    CHECK(pb.m_shifted);
+    CHECK(pb.m_hold == hold_t::buffering); // все перематываются и стартуют вместе
+    CHECK(pb.m_timeline.m_position == doctest::Approx(66001.5));
+    h.report(1, "ready", pb, 66001.5);
+    h.report(2, "ready", pb, 66001.5);
+    pb = h.playback(1);
+    CHECK(pb.m_hold == hold_t::none);
+    CHECK_FALSE(pb.m_timeline.m_paused);
+
+    // Отмотанный эфир синхронизируется как видео: буферизация участника держит комнату, пауза — с позицией.
+    h.advance_ms(5000);
+    h.report(2, "buffering", pb, 66006.0);
+    CHECK(h.playback(1).m_hold == hold_t::buffering);
+    h.send(1, {{"type", "pause"}, {"item", "i1"}, {"pos", 66010.0}});
+    pb = h.playback(1);
+    CHECK(pb.m_timeline.m_paused);
+    CHECK(pb.m_timeline.m_position == doctest::Approx(66010.0));
+    CHECK(pb.m_shifted);
+
+    // «К эфиру» для всех: позиция снова не синхронизируется, пауза сохраняется.
+    h.send(2, {{"type", "seek"}, {"item", "i1"}, {"edge", true}});
+    pb = h.playback(1);
+    CHECK_FALSE(pb.m_shifted);
+    CHECK(pb.m_timeline.m_paused);
+    CHECK(pb.m_timeline.m_position == doctest::Approx(0));
+    h.send(1, {{"type", "pause"}, {"item", "i1"}, {"pos", 12.0}});
+    CHECK(h.playback(1).m_timeline.m_position == doctest::Approx(0));
+
+    // Смена элемента сбрасывает отмотку; «К эфиру» для видео — ошибка.
+    h.send(1, {{"type", "seek"}, {"item", "i1"}, {"pos", 66020.0}});
+    REQUIRE(h.playback(1).m_shifted);
+    h.send(1, {{"type", "queue_next"}, {"from", "i1"}});
+    pb = h.playback(1);
+    CHECK(pb.m_timeline.m_item_id == "i2");
+    CHECK_FALSE(pb.m_is_live);
+    CHECK_FALSE(pb.m_shifted);
+    h.send(1, {{"type", "seek"}, {"item", "i2"}, {"edge", true}});
+    CHECK((*h.last(1, "error"))["code"] == "bad_message");
+}
+
 TEST_CASE("concurrent next requests skip only one item") {
     harness_t h;
     h.connect(1);

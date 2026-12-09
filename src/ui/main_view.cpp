@@ -981,17 +981,27 @@ void draw_controls(app_t& app, main_ui_state_t& state, window_requests_t& reques
     const double position = pb.display_position(now_us);
     const double duration = pb.duration();
     const bool live = pb.is_live();
+    // Эфир с окном перемотки (ADR 0031): полоса — окно в метках потока, правый край — живой край.
+    const auto live_window = pb.live_window();
+    const bool live_shifted = pb.live_shifted();
     const char* no_control = "Управляет владелец комнаты";
 
+    const double buffered = st.m_has_media ? st.m_position + st.m_cache_seconds : 0.0;
     if (!live) {
-        const double buffered = st.m_has_media ? st.m_position + st.m_cache_seconds : 0.0;
         if (auto target = seek_bar("##seek", state.m_seek, position, duration, buffered, control && pb.can_seek() && has_item,
                                    overlay, {pb.chapters(), pb.skip_segments()})) {
             pb.seek(*target);
         }
+    } else if (live_window) {
+        const double start = live_window->m_start;
+        if (auto target = seek_bar("##seek", state.m_seek, position - start, live_window->m_end - start, buffered - start,
+                                   control && has_item, overlay, {.m_behind_end = true})) {
+            pb.seek(*target + start);
+        }
     } else {
         ImGui::Dummy(ImVec2(0, scaled(tok::seek_h)));
     }
+    const bool can_rewind = live ? live_window.has_value() : true;
     ImGui::SetCursorPosY(ImGui::GetCursorPosY() - ImGui::GetStyle().ItemSpacing.y + scaled(tok::space_xs));
 
     const float row_y = ImGui::GetCursorPosY();
@@ -1039,14 +1049,14 @@ void draw_controls(app_t& app, main_ui_state_t& state, window_requests_t& reques
         ImGui::SameLine(0, spacing);
         ImGui::SetCursorPosY(btn_y);
     };
-    const char* seek_reason = !control ? no_control : live ? "Перемотка недоступна в прямом эфире" : "Нет видео";
+    const char* seek_reason = !control ? no_control : !can_rewind ? "Этот эфир нельзя перематывать" : "Нет видео";
     next_button(tight ? scaled(tok::space_xs) : scaled(tok::space_sm));
     if (!hide_seek) {
-        if (icon_button("##back10", icon_t::back10, opts("Назад на 10 с", !control || live || !has_item, seek_reason))) {
+        if (icon_button("##back10", icon_t::back10, opts("Назад на 10 с", !control || !can_rewind || !has_item, seek_reason))) {
             pb.seek_relative(-10);
         }
         next_button(step);
-        if (icon_button("##fwd10", icon_t::forward10, opts("Вперёд на 10 с", !control || live || !has_item, seek_reason))) {
+        if (icon_button("##fwd10", icon_t::forward10, opts("Вперёд на 10 с", !control || !can_rewind || !has_item, seek_reason))) {
             pb.seek_relative(10);
         }
         next_button(step);
@@ -1074,20 +1084,29 @@ void draw_controls(app_t& app, main_ui_state_t& state, window_requests_t& reques
     if (live) {
         ImGui::SetCursorPosY(row_y);
         const ImVec2 pos = ImGui::GetCursorScreenPos();
-        const char* label = "В эфире";
-        const float r = scaled(tok::dot_r);
-        ImGui::Dummy(ImVec2(r * 2 + scaled(tok::space_sm) + text_w(label), row_h));
+        // Отмотанный эфир — отставание от живого края; точка эфира — только на краю.
+        const std::string label =
+            live_shifted && live_window ? "−" + str::format_duration(std::max(0.0, live_window->m_end - position)) : "В эфире";
+        const float r = live_shifted ? 0.0f : scaled(tok::dot_r);
+        const float dot_w = live_shifted ? 0.0f : r * 2 + scaled(tok::space_sm);
+        ImGui::Dummy(ImVec2(dot_w + text_w(label), row_h));
         ImDrawList* dl = ImGui::GetWindowDrawList();
-        dl->AddCircleFilled(ImVec2(pos.x + r, pos.y + row_h * 0.5f), r, color(p.m_danger), 12);
-        dl->AddText(ImVec2(pos.x + r * 2 + scaled(tok::space_sm), pos.y + (row_h - ImGui::GetTextLineHeight()) * 0.5f),
-                    color(text_col), label);
+        if (!live_shifted) {
+            dl->AddCircleFilled(ImVec2(pos.x + r, pos.y + row_h * 0.5f), r, color(p.m_danger), 12);
+        }
+        dl->AddText(ImVec2(pos.x + dot_w, pos.y + (row_h - ImGui::GetTextLineHeight()) * 0.5f), color(text_col),
+                    label.c_str());
         ImGui::PopFont();
         ImGui::SameLine(0, scaled(tok::space_sm));
         ImGui::SetCursorPosY(btn_y);
+        // Отмотанный эфир общий: вернуть к краю всех может тот, кто управляет; «в эфире» — догнать у себя.
+        ImGui::BeginDisabled(live_shifted && !control);
         if (ImGui::Button("К эфиру")) {
             pb.return_to_live();
         }
-        ImGui::SetItemTooltip("Догнать прямой эфир");
+        ImGui::EndDisabled();
+        ImGui::SetItemTooltip("%s", live_shifted ? (control ? "Вернуть всех к прямому эфиру" : no_control)
+                                                 : "Догнать прямой эфир");
     } else if (!hide_time) {
         ImGui::SetCursorPosY(row_y);
         time_readout(position, duration, color(text_col), row_h);

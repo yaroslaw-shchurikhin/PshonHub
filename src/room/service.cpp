@@ -397,6 +397,7 @@ struct service_t::impl_t {
         pb.m_timeline.m_reference_time = m_now_ms;
         pb.m_timeline.m_paused = true;
         pb.m_is_live = item && item->m_is_live;
+        pb.m_shifted = false;
         if (!item) {
             pb.m_hold = hold_t::none;
             room.m_resume_playing = false;
@@ -627,7 +628,7 @@ struct service_t::impl_t {
                              {"max_members", m_config.m_max_members_per_room}};
         // Совместимые расширения протокола 1: клиент включает их, только если сервер их назвал.
         welcome["features"] = {"queue_update", "queue_shuffle", "repeat", "skip_sponsors", "reload", "companion",
-                               "request_id", "live"};
+                               "request_id", "live", "live_seek"};
         if (seq) {
             welcome["seq"] = *seq;
         }
@@ -898,7 +899,7 @@ struct service_t::impl_t {
         auto& pb = room.m_playback;
         const bool current_item = status.m_item_id == pb.m_timeline.m_item_id && !pb.m_timeline.m_item_id.empty();
         if (current_item && !status.m_away && status.m_state == member_state_t::buffering && pb.m_hold == hold_t::none &&
-            !pb.m_timeline.m_paused && !pb.m_is_live &&
+            !pb.m_timeline.m_paused && (!pb.m_is_live || pb.m_shifted) &&
             room.m_settings.m_buffering_policy == buffering_policy_t::pause_all &&
             status.m_revision >= pb.m_revision) {
             log::info(k_log, "room {}: member {} is buffering, holding playback", room.m_id, member.m_info.m_id);
@@ -928,6 +929,7 @@ struct service_t::impl_t {
         const std::string item_id = r.string("item", limits::k_max_id);
         const auto position = r.optional_number("pos", 0, limits::k_max_duration);
         const auto rate = r.optional_number("rate", limits::k_min_rate, limits::k_max_rate);
+        const bool to_edge = r.boolean("edge", false, false); // расширение live_seek: «К эфиру» для всех
         if (!r.ok()) {
             send_error(session.m_id, error_code::k_bad_message, r.error(), seq);
             return;
@@ -940,6 +942,9 @@ struct service_t::impl_t {
             return;
         }
         const bool live = pb.m_is_live;
+        // Позиция в командах применяется к видео и к отмотанному эфиру (метки времени потока);
+        // у эфира «в эфире» живой край у каждого свой, позиция не синхронизируется.
+        const bool at_edge = live && !pb.m_shifted;
         const auto* item = find_item(room, tl.m_item_id);
         const double duration = item ? item->m_duration : 0.0;
         const auto clamp_pos = [&](double p) { return duration > 0 ? std::clamp(p, 0.0, duration) : std::max(0.0, p); };
@@ -947,7 +952,7 @@ struct service_t::impl_t {
         if (type == msg::k_play) {
             if (pb.m_hold != hold_t::none) {
                 room.m_resume_playing = true;
-                if (position && !live) {
+                if (position && !at_edge) {
                     tl.m_position = clamp_pos(*position);
                 }
                 bump_playback(room);
@@ -958,7 +963,7 @@ struct service_t::impl_t {
             if (!tl.m_paused) {
                 return;
             }
-            if (position && !live) {
+            if (position && !at_edge) {
                 tl.m_position = clamp_pos(*position);
             }
             if (room.m_settings.m_buffering_policy == buffering_policy_t::pause_all &&
@@ -974,17 +979,31 @@ struct service_t::impl_t {
                 room.m_resume_playing = false;
             }
             tl.rebase(m_now_ms);
-            if (position && !live) {
+            if (position && !at_edge) {
                 tl.m_position = clamp_pos(*position);
             }
             tl.m_paused = true;
             pb.m_hold = hold_t::none;
         } else if (type == msg::k_seek) {
-            if (live || !position) {
-                send_error(session.m_id, error_code::k_bad_message, live ? "cannot seek live" : "pos required", seq);
+            if (to_edge) {
+                if (!live) {
+                    send_error(session.m_id, error_code::k_bad_message, "not a live stream", seq);
+                    return;
+                }
+                // Все заново открывают поток на живом крае; пауза или воспроизведение не меняются.
+                tl.rebase(m_now_ms);
+                tl.m_position = 0;
+                pb.m_shifted = false;
+                bump_playback(room);
+                broadcast_playback(room);
+                return;
+            }
+            if (!position) {
+                send_error(session.m_id, error_code::k_bad_message, "pos required", seq);
                 return;
             }
             const bool was_playing = !tl.m_paused || (pb.m_hold != hold_t::none && room.m_resume_playing);
+            pb.m_shifted = live;
             tl.m_position = clamp_pos(*position);
             tl.m_reference_time = m_now_ms;
             if (was_playing && room.m_settings.m_buffering_policy == buffering_policy_t::pause_all) {
@@ -1301,6 +1320,7 @@ struct service_t::impl_t {
         broadcast_queue(room);
         if (current_live_changed) {
             room.m_playback.m_is_live = update->m_is_live;
+            room.m_playback.m_shifted = false;
             bump_playback(room);
             broadcast_playback(room);
         }

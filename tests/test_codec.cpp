@@ -98,6 +98,30 @@ TEST_CASE("snapshot round trip") {
     CHECK(parsed->m_playback == s.m_playback);
 }
 
+TEST_CASE("playback of a rewound live stream round trips; shifted needs live") {
+    playback_t pb;
+    pb.m_timeline.m_item_id = "i1";
+    pb.m_timeline.m_position = 66001.25; // метка времени потока, не секунды от начала
+    pb.m_is_live = true;
+    pb.m_shifted = true;
+    const json_t j = to_json(pb);
+    CHECK(j["shifted"] == true);
+    auto parsed = parse_playback(json_t::parse(serialize(j)));
+    REQUIRE(parsed);
+    CHECK(*parsed == pb);
+
+    // «В эфире» поле не передаётся: для старых клиентов сообщение не меняется.
+    pb.m_shifted = false;
+    CHECK_FALSE(to_json(pb).contains("shifted"));
+
+    // Отмотанным может быть только эфир.
+    json_t not_live = j;
+    not_live["live"] = false;
+    parsed = parse_playback(not_live);
+    REQUIRE(parsed);
+    CHECK_FALSE(parsed->m_shifted);
+}
+
 TEST_CASE("background settings round trip and forward compatibility") {
     room_settings_t s;
     s.m_name = "x";
