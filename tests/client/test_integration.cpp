@@ -1106,5 +1106,7 @@ TEST_CASE("public rooms are loaded after connect and reconnect") {
     guest1.disconnect();
     host.disconnect();
     main.drain();
+    server_io.run_sync([&] { server->stop(); });
+    pump_until(main, [] { return false; }, std::chrono::milliseconds(100));
     server_io.run_sync([&] { server.reset(); });
 }

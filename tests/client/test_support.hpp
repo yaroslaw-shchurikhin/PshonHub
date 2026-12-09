@@ -63,7 +63,13 @@ public:
 
     ~fake_socks_server_t() {
         m_state->m_stopped = true;
-        asio::post(m_state->m_io, [state = m_state] { state->close_all(); });
+        std::promise<void> closed;
+        auto future = closed.get_future();
+        asio::post(m_state->m_io, [state = m_state, &closed] {
+            state->close_all();
+            closed.set_value();
+        });
+        future.get();
     }
 
     uint16_t port() const { return m_state->m_port; }
@@ -267,7 +273,13 @@ public:
 
     ~echo_server_t() {
         m_state->m_stopped = true;
-        asio::post(m_state->m_io, [state = m_state] { state->close_all(); });
+        std::promise<void> closed;
+        auto future = closed.get_future();
+        asio::post(m_state->m_io, [state = m_state, &closed] {
+            state->close_all();
+            closed.set_value();
+        });
+        future.get();
     }
 
     uint16_t port() const { return m_state->m_port; }

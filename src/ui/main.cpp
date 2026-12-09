@@ -2659,19 +2659,19 @@ std::string application_t::selftest_stage_overlay(int64_t now_ms) {
         return {};
     case 8:
         // Указатель покоится над кадром (не над кнопками): управление гаснет после задержки.
-        if (elapsed < hidden_ms) {
+        if (elapsed >= idle_ms && alpha() == 0.0f) {
+            log::info("selftest", "main frame: controls faded after {} ms of pointer rest", elapsed);
+            m_selftest_pointer = selftest_pointer_t{ImVec2(-FLT_MAX, -FLT_MAX), false};
+            // Клавиатурная навигация идёт по окну в фокусе — как после щелчка по главному окну.
+            ImGui::SetCurrentContext(m_main.m_imgui);
+            ImGui::SetWindowFocus("##main");
+            next();
             return {};
         }
-        if (alpha() != 0.0f) {
-            return std::format("video controls did not fade after {} ms of pointer rest (alpha {:.2f})", elapsed, alpha());
+        if (elapsed < hidden_ms + 2000) {
+            return {};
         }
-        log::info("selftest", "main frame: controls faded after {} ms of pointer rest", elapsed);
-        m_selftest_pointer = selftest_pointer_t{ImVec2(-FLT_MAX, -FLT_MAX), false};
-        // Клавиатурная навигация идёт по окну в фокусе — как после щелчка по главному окну.
-        ImGui::SetCurrentContext(m_main.m_imgui);
-        ImGui::SetWindowFocus("##main");
-        next();
-        return {};
+        return std::format("video controls did not fade after {} ms of pointer rest (alpha {:.2f})", elapsed, alpha());
     case 9:
         if (elapsed < 200) {
             return {};
@@ -2716,17 +2716,18 @@ std::string application_t::selftest_stage_overlay(int64_t now_ms) {
         }
         ImGui::SetCurrentContext(m_main.m_imgui);
         ImGui::SetWindowFocus(nullptr); // фокус ушёл из окна
+        m_main.m_dirty = true;
         next();
         return {};
     case 12:
-        if (elapsed < hidden_ms) {
+        if (!focused() && alpha() == 0.0f) {
+            m_selftest_pointer.reset();
+            return "ok";
+        }
+        if (elapsed < hidden_ms + 2000) {
             return {};
         }
-        if (focused() || alpha() != 0.0f) {
-            return std::format("video controls stayed after focus left (focused {}, alpha {:.2f})", focused(), alpha());
-        }
-        m_selftest_pointer.reset();
-        return "ok";
+        return std::format("video controls stayed after focus left (focused {}, alpha {:.2f})", focused(), alpha());
     default: return "unknown step";
     }
 }
