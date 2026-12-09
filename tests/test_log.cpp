@@ -84,12 +84,18 @@ TEST_CASE("open_run_log disambiguates same-second launches in chronological orde
     CHECK(ph::path_to_utf8(first.m_path.filename()) == "pshonhub-2026-01-02_03-04-05Z.log");
     CHECK(ph::path_to_utf8(second.m_path.filename()) == "pshonhub-2026-01-02_03-04-05Z_002.log");
     CHECK(ph::path_to_utf8(third.m_path.filename()) == "pshonhub-2026-01-02_03-04-05Z_003.log");
+    // На Windows открытый файл нельзя удалить: отпускаем дескрипторы завершившихся запусков.
+    first.m_sink = {};
+    second.m_sink = {};
+    third.m_sink = {};
 
     // Четвёртый и пятый запуски в ту же секунду сохраняют монотонный порядок суффиксов.
     auto fourth = ph::log::open_run_log(dir.m_path, "pshonhub", 3, k_ts_ms);
     REQUIRE(fourth.m_sink);
+    fourth.m_sink = {};
     auto fifth = ph::log::open_run_log(dir.m_path, "pshonhub", 3, k_ts_ms);
     REQUIRE(fifth.m_sink);
+    fifth.m_sink = {};
     CHECK(list_names(dir.m_path) == std::vector<std::string>{
                                         "pshonhub-2026-01-02_03-04-05Z_003.log",
                                         "pshonhub-2026-01-02_03-04-05Z_004.log",

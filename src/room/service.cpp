@@ -1988,13 +1988,13 @@ struct service_t::impl_t {
         }
     }
 
-    bool remove_viewer(room_t& room, stream_rec_t& stream, std::string_view member_id) {
+    bool remove_viewer(room_t& room, stream_rec_t& stream, std::string member_id) {
         const auto it = std::ranges::find_if(stream.m_viewers, [&](const auto& v) { return v.m_member_id == member_id; });
         if (it == stream.m_viewers.end()) {
             return false;
         }
         stream.m_viewers.erase(it);
-        std::erase(stream.m_info.m_viewers, std::string(member_id));
+        std::erase(stream.m_info.m_viewers, member_id);
         json_t notice = make_message(msg::k_stream_viewer);
         notice["stream"] = stream.m_info.m_id;
         notice["viewer"] = member_id;
@@ -2003,7 +2003,7 @@ struct service_t::impl_t {
         return true;
     }
 
-    void remove_viewer_everywhere(room_t& room, std::string_view member_id) {
+    void remove_viewer_everywhere(room_t& room, std::string member_id) {
         bool changed = false;
         for (auto& stream : room.m_streams) {
             changed = remove_viewer(room, stream, member_id) || changed;
@@ -2027,7 +2027,7 @@ struct service_t::impl_t {
 
     // Конец трансляции: зрителям и автору — stream_ended, элементы очереди с ней удаляются;
     // если её смотрела вся комната — возврат к тому, что играло до неё.
-    void end_stream(room_t& room, const std::string& stream_id, const std::string& reason) {
+    void end_stream(room_t& room, std::string stream_id, const std::string& reason) {
         const auto it = std::ranges::find_if(room.m_streams, [&](const auto& s) { return s.m_info.m_id == stream_id; });
         if (it == room.m_streams.end()) {
             return;
@@ -2071,7 +2071,7 @@ struct service_t::impl_t {
 
     // ---- жизненный цикл участников --------------------------------------------
 
-    void remove_member(room_t& room, const std::string& member_id, std::string_view reason) {
+    void remove_member(room_t& room, std::string member_id, std::string_view reason) {
         const auto it = std::ranges::find_if(room.m_members, [&](const auto& m) { return m.m_info.m_id == member_id; });
         if (it == room.m_members.end()) {
             return;
