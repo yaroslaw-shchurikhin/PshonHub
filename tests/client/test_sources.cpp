@@ -47,6 +47,77 @@ TEST_CASE("twitch link parsing") {
     CHECK_FALSE(tw::canonical_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
 }
 
+TEST_CASE("twitch stream title comes from description while vod and clip keep title") {
+    using tw = twitch_source_t;
+    // Прямой эфир: yt-dlp кладёт в title имя канала с датой, а название трансляции — в description.
+    const json live = {
+        {"extractor", "twitch:stream"},
+        {"title", "ESLCS (live) 2026-12-09 05:39"},
+        {"description", "  LIVE: Voca VS LAG Gaming\n\tESL Challenger League  "},
+        {"uploader", "ESLCS"},
+        {"uploader_id", "eslcs"},
+        {"is_live", true},
+        {"live_status", "is_live"},
+        {"thumbnail", "https://static-cdn.jtvnw.net/previews-ttv/live_user_eslcs-{width}x{height}.jpg"},
+    };
+    const auto live_item = tw::make_item(live, "https://www.twitch.tv/eslcs");
+    CHECK(live_item.m_title == "ESLCS — LIVE: Voca VS LAG Gaming ESL Challenger League");
+    CHECK(live_item.m_author == "ESLCS");
+    CHECK(live_item.m_is_live);
+    CHECK(live_item.m_duration == 0);
+    CHECK(live_item.m_thumbnail == "https://static-cdn.jtvnw.net/previews-ttv/live_user_eslcs-320x180.jpg");
+
+    // Название уже содержит имя канала (без учёта регистра) — канал не дублируется.
+    const json with_channel = {
+        {"extractor", "twitch:stream"},
+        {"title", "ShroomzTV (live) 2026-12-09 05:39"},
+        {"description", "Playing with shroomztv tonight"},
+        {"uploader", "ShroomzTV"},
+        {"is_live", true},
+    };
+    CHECK(tw::make_item(with_channel, "https://www.twitch.tv/shroomztv").m_title == "Playing with shroomztv tonight");
+
+    // Повтор (rerun) тоже идёт через twitch:stream, хотя is_live == false.
+    const json rerun = {
+        {"extractor", "twitch:stream"},
+        {"title", "ESLCS (rerun)"},
+        {"description", "RERUN: Grand Final"},
+        {"uploader", "ESLCS"},
+        {"is_live", false},
+    };
+    CHECK(tw::make_item(rerun, "https://www.twitch.tv/eslcs").m_title == "ESLCS — RERUN: Grand Final");
+
+    // Пустое описание: остаётся резервный заголовок yt-dlp, автор берётся из uploader_id.
+    const json empty_desc = {
+        {"extractor", "twitch:stream"},
+        {"title", "somechannel (live) 2026-12-09 05:39"},
+        {"description", nullptr},
+        {"uploader_id", "somechannel"},
+        {"is_live", true},
+    };
+    const auto fallback_item = tw::make_item(empty_desc, "https://www.twitch.tv/somechannel");
+    CHECK(fallback_item.m_title == "somechannel (live) 2026-12-09 05:39");
+    CHECK(fallback_item.m_author == "somechannel");
+
+    // VOD (включая запись ещё идущего эфира) и клип сохраняют собственный title.
+    const json vod = {
+        {"extractor", "twitch:vod"},
+        {"title", "LCK Summer Split - Week 6 Day 1"},
+        {"description", "Длинное описание записи"},
+        {"uploader", "Riot Games"},
+        {"is_live", true},
+    };
+    CHECK(tw::make_item(vod, "https://www.twitch.tv/videos/123456789").m_title == "LCK Summer Split - Week 6 Day 1");
+
+    const json clip = {
+        {"extractor", "twitch:clips"},
+        {"title", "A day in the life"},
+        {"description", "Описание клипа"},
+        {"uploader", "curator"},
+    };
+    CHECK(tw::make_item(clip, "https://clips.twitch.tv/SlugHere").m_title == "A day in the life");
+}
+
 TEST_CASE("direct source") {
     direct_source_t source;
     CHECK(source.accepts("https://example.com/movie.mp4"));
@@ -230,6 +301,14 @@ TEST_CASE("yt-dlp errors are explained, including browser sign-in problems") {
         "ERROR: Could not copy Chrome cookie database. See  https://github.com/yt-dlp/yt-dlp/issues/7271  for more info");
     CHECK(locked.find("закройте") != std::string::npos);
     CHECK(locked.find("Zen") != std::string::npos);
+    CHECK(tools::ytdlp_cookies_error("ERROR: Could not copy Chrome cookie database"));
+    CHECK(tools::ytdlp_cookies_error("ERROR: [twitch:stream] x: Unable to download JSON metadata: HTTP Error 401: Unauthorized"));
+    CHECK_FALSE(tools::ytdlp_cookies_error("ERROR: [twitch:stream] x: The channel is not currently live"));
+    CHECK(explain_ytdlp_error("ERROR: [twitch:vod] 1: You must be logged into an account that has access to this "
+                              "subscriber-only content")
+              .find("подписчикам") != std::string::npos);
+    CHECK(explain_ytdlp_error("ERROR: [twitch:vod] 1: Your account does not have access to this subscriber-only content")
+              .find("нет подписки") != std::string::npos);
 }
 
 #if !defined(_WIN32)
@@ -311,6 +390,101 @@ TEST_CASE("browser sign-in is used only when YouTube requires it") {
     CHECK(denied.error().m_code == errc_t::permission_denied);
     CHECK(denied.error().m_message.find("18+") != std::string::npos);
     CHECK(source.info().m_caps.has(media::capability_t::auth));
+    fs::remove_all(dir);
+}
+
+TEST_CASE("twitch passes browser cookies upfront and falls back when cookies cannot be read") {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "pshonhub_fake_ytdlp_twitch";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const fs::path script = dir / "yt-dlp";
+    const fs::path log_file = dir / "calls.txt";
+    {
+        std::ofstream out(script);
+        out << "#!/bin/sh\n"
+            << "echo \"$*\" >> '" << log_file.string() << "'\n"
+            << "case \"$*\" in *--cookies-from-browser\\ chrome*)\n"
+            << "  echo 'ERROR: Could not copy Chrome cookie database' >&2; exit 1;; esac\n"
+            << "case \"$*\" in *offlinechan*)\n"
+            << "  echo 'ERROR: [twitch:stream] offlinechan: The channel is not currently live' >&2; exit 1;; esac\n"
+            << "case \"$*\" in */videos/999*) case \"$*\" in *--cookies-from-browser*) ;; *)\n"
+            << "  echo 'ERROR: [twitch:vod] 999: You must be logged into an account that has access to this "
+               "subscriber-only content. Use --cookies-from-browser' >&2; exit 1;; esac;; esac\n"
+            << "echo '{\"extractor\":\"twitch:stream\",\"title\":\"eslcs (live) 2026-12-09 05:39\","
+               "\"description\":\"Grand Final\",\"uploader\":\"ESLCS\",\"is_live\":true,"
+               "\"formats\":[{\"format_id\":\"1080p60\",\"url\":\"https://hls/1080.m3u8\","
+               "\"protocol\":\"m3u8_native\",\"vcodec\":\"avc1\",\"acodec\":\"mp4a\",\"height\":1080,\"fps\":60}]}'\n";
+    }
+    fs::permissions(script, fs::perms::owner_all);
+    auto tool = std::make_shared<tools::ytdlp_t>([&] {
+        tools::ytdlp_config_t config;
+        config.m_executable = script;
+        return config;
+    });
+    twitch_source_t source(tool);
+    CHECK(source.info().m_caps.has(media::capability_t::auth));
+    const auto calls = [&] {
+        std::ifstream in(log_file);
+        std::vector<std::string> lines;
+        for (std::string line; std::getline(in, line);) {
+            lines.push_back(line);
+        }
+        fs::remove(log_file);
+        return lines;
+    };
+
+    media::source_context_t ctx;
+    // Без выбранного браузера cookies не передаются.
+    auto anon = source.resolve_input("https://www.twitch.tv/eslcs", ctx);
+    REQUIRE(anon);
+    CHECK((*anon)[0].m_title == "ESLCS — Grand Final");
+    auto c = calls();
+    REQUIRE(c.size() == 1);
+    CHECK(c[0].find("--cookies-from-browser") == std::string::npos);
+
+    // С выбранным браузером cookies передаются сразу, кэш отделён от анонимного.
+    ctx.m_auth_browser = "firefox";
+    auto authed = source.resolve_input("https://www.twitch.tv/eslcs", ctx);
+    REQUIRE(authed);
+    c = calls();
+    REQUIRE(c.size() == 1);
+    CHECK(c[0].find("--cookies-from-browser firefox") != std::string::npos);
+
+    // Повторный resolve_playback берётся из кэша со входом и сохраняет название трансляции.
+    auto playback = source.resolve_playback((*authed)[0], {}, ctx);
+    REQUIRE(playback);
+    CHECK(playback->m_title == "ESLCS — Grand Final");
+    CHECK(calls().empty());
+
+    // Zen: отдельный кэш и передача пути профиля.
+    ctx.m_auth_profile = "/Users/u/Library/Application Support/zen";
+    REQUIRE(source.resolve_input("https://www.twitch.tv/eslcs", ctx));
+    c = calls();
+    REQUIRE(c.size() == 1);
+    CHECK(c[0].find("--cookies-from-browser firefox:/Users/u/Library/Application Support/zen") != std::string::npos);
+    ctx.m_auth_profile.clear();
+
+    // Офлайн-канал с рабочими cookies: второй запрос без cookies не делается.
+    auto offline = source.resolve_input("https://www.twitch.tv/offlinechan", ctx);
+    REQUIRE_FALSE(offline);
+    CHECK(calls().size() == 1);
+
+    // База cookies недоступна (Chrome занят) — публичный эфир всё равно открывается без входа.
+    ctx.m_auth_browser = "chrome";
+    source.invalidate((*authed)[0]);
+    REQUIRE(source.resolve_input("https://www.twitch.tv/eslcs", ctx));
+    c = calls();
+    REQUIRE(c.size() == 2);
+    CHECK(c[0].find("--cookies-from-browser chrome") != std::string::npos);
+    CHECK(c[1].find("--cookies-from-browser") == std::string::npos);
+
+    // Запись только для подписчиков при недоступных cookies — возвращаем ошибку чтения cookies.
+    auto sub_only = source.resolve_input("https://www.twitch.tv/videos/999", ctx);
+    REQUIRE_FALSE(sub_only);
+    CHECK(sub_only.error().m_message.find("закройте") != std::string::npos);
+    CHECK(calls().size() == 2);
+
     fs::remove_all(dir);
 }
 #endif

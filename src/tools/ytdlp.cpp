@@ -63,12 +63,23 @@ bool access_denied(const std::string& dir) {
 bool ytdlp_needs_sign_in(std::string_view text) {
     const std::string lower = str::to_lower(text);
     for (std::string_view needle : {"confirm your age", "age-restricted", "inappropriate for some users", "sign in to confirm",
-                                    "not a bot", "members-only", "join this channel", "private video", "--cookies"}) {
+                                    "not a bot", "members-only", "join this channel", "private video", "subscriber-only",
+                                    "--cookies"}) {
         if (lower.find(needle) != std::string::npos) {
             return true;
         }
     }
     return false;
+}
+
+bool ytdlp_cookies_error(std::string_view text) {
+    const std::string lower = str::to_lower(text);
+    const auto has = [&](std::string_view needle) { return lower.find(needle) != std::string::npos; };
+    return (has("cookies") && has("operation not permitted")) ||
+           (has("could not find") && has("cookies database")) ||
+           (has("could not copy") && has("cookie database")) ||
+           has("failed to decrypt") || (has("cookies") && has("keyring")) ||
+           has("unsupported browser") || has("http error 401");
 }
 
 std::string explain_ytdlp_error(std::string_view text) {
@@ -88,13 +99,13 @@ std::string explain_ytdlp_error(std::string_view text) {
         if (access_denied(quoted_path_after(text, "cookies database in "))) {
             return std::string(k_full_disk_access);
         }
-        return "Не найден профиль выбранного браузера — войдите в YouTube в этом браузере или выберите другой "
-               "(Настройки → Воспроизведение → Вход YouTube).";
+        return "Не найден профиль выбранного браузера — откройте его или выберите другой "
+               "(Настройки → Воспроизведение → Вход из браузера).";
     }
     // Windows: Chromium держит базу cookies открытой, пока браузер запущен (yt-dlp issue 7271).
     if (has("could not copy") && has("cookie database")) {
         return "Браузер не даёт прочитать вход, пока он открыт. Полностью закройте его (и значок в трее) и "
-               "нажмите «Повторить» — или выберите Firefox либо Zen (Настройки → Воспроизведение → Вход YouTube): "
+               "нажмите «Повторить» — или выберите Firefox либо Zen (Настройки → Воспроизведение → Вход из браузера): "
                "новые версии Chrome, Edge и Brave на Windows шифруют вход так, что yt-dlp часто не может его "
                "прочитать даже у закрытого браузера.";
     }
@@ -103,7 +114,15 @@ std::string explain_ytdlp_error(std::string_view text) {
                "Windows новые Chrome, Edge и Brave так не читаются — выберите Firefox или Zen.";
     }
     if (has("confirm your age") || has("age-restricted") || has("inappropriate for some users")) {
-        return "Видео 18+: нужен вход в YouTube. Включите «Вход YouTube из браузера» (Настройки → Воспроизведение).";
+        return "Видео 18+: нужен вход в YouTube. Выберите браузер в разделе «Вход из браузера» "
+               "(Настройки → Воспроизведение).";
+    }
+    if (has("subscriber-only")) {
+        if (has("your account does not have")) {
+            return "Запись доступна только подписчикам канала: у выбранного аккаунта нет подписки.";
+        }
+        return "Запись доступна только подписчикам канала. Выберите браузер со входом в Twitch "
+               "(Настройки → Воспроизведение → Вход из браузера).";
     }
     if (has("sign in to confirm") || has("not a bot")) {
         return "YouTube требует подтверждения, что вы не бот. Попробуйте включить прокси, сменить его адрес "
@@ -143,7 +162,11 @@ std::string explain_ytdlp_error(std::string_view text) {
 
 result_t<nlohmann::json> ytdlp_t::dump_json(const std::string& url, const std::vector<std::string>& extra_args,
                                             const std::optional<net::socks_proxy_t>& proxy,
-                                            const cancel_token_t& cancel) const {
+                                            const cancel_token_t& cancel,
+                                            bool* cookies_failed) const {
+    if (cookies_failed) {
+        *cookies_failed = false;
+    }
     const ytdlp_config_t config = m_config();
     if (config.m_executable.empty()) {
         return make_error(errc_t::not_found, "yt-dlp не найден. Установите его в настройках зависимостей.");
@@ -185,6 +208,9 @@ result_t<nlohmann::json> ytdlp_t::dump_json(const std::string& url, const std::v
     }
     if (result->m_exit_code != 0) {
         log::warn(k_log, "exit {}: {}", result->m_exit_code, last_error_line(result->m_stderr));
+        if (cookies_failed) {
+            *cookies_failed = ytdlp_cookies_error(result->m_stderr);
+        }
         return make_error(ytdlp_needs_sign_in(result->m_stderr) ? errc_t::permission_denied : errc_t::external_tool,
                           explain_ytdlp_error(result->m_stderr));
     }

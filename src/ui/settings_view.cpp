@@ -145,13 +145,13 @@ void tab_playback(app_t& app, main_ui_state_t& state) {
                    "AV1 экономнее по трафику, но аппаратно декодируется только на новых GPU "
                    "(Apple M3+, NVIDIA RTX 30+, Intel Arc/11 gen+, AMD RX 6000+). Иначе выбирается VP9/H.264.");
     section_gap();
-    section_title("Вход YouTube (видео 18+)");
+    section_title("Вход из браузера (YouTube и Twitch)");
     ImGui::PushTextWrapPos(0);
-    text_meta("Для видео с возрастным ограничением YouTube требует вход. PshonHub может использовать вход из "
-             "браузера, где вы уже вошли в YouTube: данные входа читает yt-dlp на этом компьютере, на сервер "
-             "комнат и другим участникам они не передаются. Вход используется только для видео, которые без "
-             "него не открываются. Google иногда временно ограничивает аккаунты, используемые с yt-dlp, — "
-             "надёжнее войти в браузере второстепенным аккаунтом.");
+    text_meta("Используется для видео YouTube 18+, а на Twitch — для просмотра без рекламы (с Twitch Turbo или "
+              "подпиской на канал) и записей для подписчиков. Данные входа читает yt-dlp на этом компьютере, на "
+              "сервер комнат и другим участникам они не передаются. Для YouTube вход применяется только если видео "
+              "без него не открывается; для Twitch — сразу при открытии ссылки. Google иногда временно ограничивает "
+              "аккаунты, используемые с yt-dlp, — для YouTube надёжнее второстепенный аккаунт.");
     ImGui::PopTextWrapPos();
     static constexpr std::pair<const char*, const char*> k_browsers[] = {
         {"", "Не использовать"}, {"safari", "Safari"}, {"chrome", "Google Chrome"}, {"firefox", "Firefox"},
@@ -163,7 +163,7 @@ void tab_playback(app_t& app, main_ui_state_t& state) {
             browser_label = label;
         }
     }
-    field_label("Браузер со входом в YouTube");
+    field_label("Браузер со входом");
     field_width(tok::field_md);
     if (begin_combo("##auth_browser", browser_label)) {
         for (const auto& [id, label] : k_browsers) {

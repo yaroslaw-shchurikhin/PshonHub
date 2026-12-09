@@ -30,6 +30,8 @@ public:
 
     // Каноническая ссылка или nullopt, если строка не похожа на Twitch.
     static std::optional<std::string> canonical_url(std::string_view input);
+    // Элемент очереди из JSON yt-dlp — открыт для тестов.
+    static media_item_t make_item(const nlohmann::json& info, const std::string& url);
 
 private:
     result_t<nlohmann::json> fetch(const std::string& url, const media::source_context_t& ctx);

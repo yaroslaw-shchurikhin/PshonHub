@@ -72,7 +72,7 @@ result_t<json> explain_signed_in(result_t<json> info) {
                           "YouTube не принял вход из браузера. Откройте youtube.com в выбранном браузере и "
                           "убедитесь, что вы вошли (аватар в углу), либо смените сервер VPN или прокси. На Windows "
                           "Chrome, Edge и Brave не подходят — выберите Firefox или Zen (Настройки → Воспроизведение "
-                          "→ Вход YouTube).");
+                          "→ Вход из браузера).");
     }
     return info;
 }

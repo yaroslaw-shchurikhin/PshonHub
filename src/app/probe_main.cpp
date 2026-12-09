@@ -87,7 +87,7 @@ int main(int argc, char** argv) {
     std::printf("source: %s\n", source->info().m_id.c_str());
     media::source_context_t ctx;
     ctx.m_proxy = proxy;
-    ctx.m_auth_browser = auth_browser; // вход из браузера, как «Вход YouTube» в настройках приложения
+    ctx.m_auth_browser = auth_browser; // вход из браузера, как «Вход из браузера» в настройках приложения
 
     int64_t t0 = time::steady_ms();
     auto items = source->resolve_input(url, ctx);

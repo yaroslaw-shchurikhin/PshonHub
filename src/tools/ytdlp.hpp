@@ -32,7 +32,8 @@ public:
 
     result_t<nlohmann::json> dump_json(const std::string& url, const std::vector<std::string>& extra_args,
                                        const std::optional<net::socks_proxy_t>& proxy,
-                                       const cancel_token_t& cancel) const;
+                                       const cancel_token_t& cancel,
+                                       bool* cookies_failed = nullptr) const;
 
     bool available() const { return !m_config().m_executable.empty(); }
 
@@ -46,5 +47,9 @@ std::string explain_ytdlp_error(std::string_view stderr_text);
 // Сайт требует вход (возрастное ограничение, проверка «не бот», видео для подписчиков, приватное).
 // dump_json возвращает такие ошибки с кодом errc_t::permission_denied.
 bool ytdlp_needs_sign_in(std::string_view stderr_text);
+
+// Ошибка чтения cookies браузера или отклонения сессии (HTTP 401): локальная проблема входа,
+// при которой публичные потоки можно открыть без --cookies-from-browser.
+bool ytdlp_cookies_error(std::string_view stderr_text);
 
 } // namespace ph::tools
