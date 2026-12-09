@@ -18,6 +18,8 @@ public:
 
     // Требует текущий GL-контекст. Пересоздаёт текстуру при смене размера.
     void render(player::gl_video_output_t& output, int width, int height, bool wait_for_display_time);
+    // Загрузка готового кадра RGBA8 (например, локальный предпросмотр захвата экрана).
+    void upload_rgba(const uint8_t* rgba, int width, int height);
     void release();
 
     uint64_t texture() const { return m_texture; }

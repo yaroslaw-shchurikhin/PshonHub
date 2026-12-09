@@ -93,6 +93,8 @@ struct main_ui_state_t {
     watch_layout_t m_watch;
     // Кадры плиток эфиров по id просмотра (заполняет цикл отрисовки перед кадром окна).
     std::map<uint64_t, video_frame_t> m_tile_frames;
+    // Кадр локального предпросмотра своего эфира (до старта в диалоге или на плитке сцены).
+    video_frame_t m_own_preview_frame;
     // Управление поверх кадров сцены «Эфиров» по id плитки (у миниатюр его нет).
     std::map<client::tile_id_t, video_overlay_state_t> m_tile_overlays;
     bool m_streams_list_open = false;    // запрос открыть список «В эфире» (подсказка пустой сцены, самотест)
@@ -142,6 +144,8 @@ struct main_ui_state_t {
 
     // Трансляция
     bool m_live_open = false;          // открыть диалог «Трансляция»
+    bool m_live_dialog_visible = false; // диалог «Трансляция» открыт в последнем кадре
+    bool m_live_dialog_preview = true;  // показывать предпросмотр внутри диалога
     bool m_live_initialized = false;   // поля диалога заполнены из настроек
     std::string m_live_source;
     std::string m_live_audio_app;

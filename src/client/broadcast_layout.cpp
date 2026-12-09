@@ -96,7 +96,7 @@ std::vector<broadcast_tile_t> fixed_tiles(const broadcast_layout_t& layout, floa
 
 void broadcast_layout_t::sync(std::span<const uint64_t> watches) {
     const auto closed = [&](const tile_id_t& tile) {
-        return !tile.is_shared() && std::ranges::find(watches, tile.m_watch) == watches.end();
+        return tile.is_broadcast() && std::ranges::find(watches, tile.m_watch) == watches.end();
     };
     std::erase_if(m_order, closed);
     std::erase_if(m_free, [&](const auto& entry) { return closed(entry.first); });
@@ -115,7 +115,7 @@ void broadcast_layout_t::sync(std::span<const uint64_t> watches) {
 
 bool broadcast_layout_t::detach(tile_id_t tile) {
     const auto it = std::ranges::find(m_order, tile);
-    if (tile.is_shared() || it == m_order.end()) {
+    if (!tile.is_broadcast() || it == m_order.end()) {
         return false;
     }
     m_detached.push_back({tile, static_cast<size_t>(it - m_order.begin())});
@@ -149,7 +149,7 @@ std::vector<uint64_t> broadcast_layout_t::detached_watches() const {
 }
 
 bool broadcast_layout_t::has_broadcast_tiles() const {
-    return std::ranges::any_of(m_order, [](const tile_id_t& t) { return !t.is_shared(); });
+    return std::ranges::any_of(m_order, [](const tile_id_t& t) { return t.is_broadcast(); });
 }
 
 void broadcast_layout_t::make_main(tile_id_t tile) {
@@ -196,9 +196,25 @@ void broadcast_layout_t::remove_shared() {
     }
 }
 
+void broadcast_layout_t::add_own_stream() {
+    if (!has_own_stream()) {
+        m_order.push_back(tile_id_t::own_stream());
+    }
+}
+
+void broadcast_layout_t::remove_own_stream() {
+    std::erase(m_order, tile_id_t::own_stream());
+    if (m_main && m_main->is_own()) {
+        m_main.reset();
+    }
+}
+
 std::string broadcast_layout_t::free_slot(tile_id_t tile) const {
     if (tile.is_shared()) {
         return "shared";
+    }
+    if (tile.is_own()) {
+        return "own";
     }
     // Первый слот эфира, не занятый другой открытой плиткой: закрыли эфир и открыли другой — новый
     // встаёт на место закрытого.

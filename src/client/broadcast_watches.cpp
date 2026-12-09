@@ -45,6 +45,7 @@ std::optional<uint64_t> broadcast_watches_t::open(const std::string& stream_id, 
     watch->m_id = m_next_id++;
     watch->m_stream = stream_id;
     watch->m_title = title;
+    watch->m_volume = m_volume;
     watch->m_video_enabled = m_video_enabled;
     auto& ref = *watch;
     m_watches.push_back(std::move(watch));
@@ -165,17 +166,31 @@ void broadcast_watches_t::set_muted(uint64_t id, bool muted) {
     }
 }
 
+void broadcast_watches_t::set_watch_volume(uint64_t id, double volume) {
+    if (auto* w = find_mut(id)) {
+        w->m_volume = std::clamp(volume, 0.0, 130.0);
+        w->m_custom_volume = true;
+        if (w->m_muted && w->m_volume > 0.0) {
+            w->m_muted = false;
+        }
+        apply_audio(*w);
+    }
+}
+
 void broadcast_watches_t::set_volume(double volume, bool muted) {
     m_volume = volume;
     m_muted = muted;
     for (auto& w : m_watches) {
+        if (!w->m_custom_volume) {
+            w->m_volume = volume;
+        }
         apply_audio(*w);
     }
 }
 
 void broadcast_watches_t::apply_audio(broadcast_watch_t& watch) {
     if (watch.m_player) {
-        watch.m_player->set_volume(m_volume);
+        watch.m_player->set_volume(watch.m_volume);
         watch.m_player->set_muted(m_muted || watch.m_muted);
     }
 }

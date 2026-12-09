@@ -63,4 +63,25 @@ void video_target_t::render(player::gl_video_output_t& output, int width, int he
     m_has_frame = true;
 }
 
+void video_target_t::upload_rgba(const uint8_t* rgba, int width, int height) {
+    if (!rgba || width <= 0 || height <= 0) {
+        return;
+    }
+    const auto& g = gl::fn();
+    if (!m_texture) {
+        g.GenTextures(1, &m_texture);
+    }
+    g.BindTexture(GL_TEXTURE_2D, m_texture);
+    g.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    g.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    g.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    g.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    g.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    g.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    g.BindTexture(GL_TEXTURE_2D, 0);
+    m_width = width;
+    m_height = height;
+    m_has_frame = true;
+}
+
 } // namespace ph::ui

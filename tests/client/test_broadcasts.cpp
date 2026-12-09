@@ -894,3 +894,67 @@ TEST_CASE("broadcast watches: moving a broadcast between windows keeps its watch
     CHECK(f.playing(b));
     CHECK(f.player(b).m_loads == 1);
 }
+
+TEST_CASE("broadcast watches: per-stream volume is independent from master volume and other streams") {
+    fixture_t f;
+    f.m_watches->set_volume(80, false);
+    const auto a = *f.m_watches->open("a", "А");
+    const auto b = *f.m_watches->open("b", "Б");
+    REQUIRE(f.pump([&] { return f.playing(a) && f.playing(b); }));
+    CHECK(f.watch(a).volume() == 80);
+    CHECK(f.watch(b).volume() == 80);
+
+    // Отдельная громкость эфира А снимает его собственный mute и не трогает Б.
+    f.m_watches->set_muted(a, true);
+    f.m_watches->set_watch_volume(a, 35);
+    CHECK(f.watch(a).volume() == 35);
+    CHECK_FALSE(f.watch(a).muted());
+    CHECK(f.player(a).status().m_volume == 35);
+    CHECK_FALSE(f.player(a).status().m_muted);
+    CHECK(f.player(b).status().m_volume == 80);
+
+    // Изменение общей громкости обновляет только не настроенный отдельно эфир Б.
+    f.m_watches->set_volume(55, false);
+    CHECK(f.player(a).status().m_volume == 35);
+    CHECK(f.player(b).status().m_volume == 55);
+
+    // Общее выключение звука глушит и эфир с настроенной громкостью, а возврат восстанавливает её.
+    f.m_watches->set_volume(55, true);
+    CHECK(f.player(a).status().m_muted);
+    f.m_watches->set_volume(55, false);
+    CHECK_FALSE(f.player(a).status().m_muted);
+    CHECK(f.player(a).status().m_volume == 35);
+
+    // Ограничение диапазона 0..130.
+    f.m_watches->set_watch_volume(a, 200);
+    CHECK(f.watch(a).volume() == 130);
+    f.m_watches->set_watch_volume(a, -10);
+    CHECK(f.watch(a).volume() == 0);
+}
+
+TEST_CASE("broadcast layout: own stream preview tile coexists with broadcasts and shared video without backgrounding room") {
+    using client::tile_id_t;
+    const client::tile_metrics_t metrics{.m_gap = 12, .m_header = 44, .m_min_w = 200, .m_min_h = 116, .m_grab = 36};
+    client::broadcast_layout_t layout;
+    layout.add_own_stream();
+    CHECK(layout.has_own_stream());
+    CHECK_FALSE(layout.has_broadcast_tiles()); // собственный предпросмотр не уводит комнату в фон
+    CHECK_FALSE(layout.detach(tile_id_t::own_stream()));
+
+    layout.sync(std::vector<uint64_t>{1});
+    layout.add_shared();
+    CHECK(layout.m_order == std::vector<tile_id_t>{tile_id_t::own_stream(), tile_id_t::broadcast(1), tile_id_t::shared_video()});
+    CHECK(layout.has_broadcast_tiles());
+
+    // Главный кадр и свободный слот работают так же, как для остальных плиток.
+    layout.make_main(tile_id_t::own_stream());
+    CHECK(layout.main_tile() == tile_id_t::own_stream());
+    layout.m_mode = client::broadcast_layout_mode_t::free;
+    layout.ensure_free_places(1000, 600, metrics);
+    REQUIRE(layout.free_place(tile_id_t::own_stream()));
+    CHECK(layout.free_place(tile_id_t::own_stream())->m_slot == "own");
+
+    layout.remove_own_stream();
+    CHECK_FALSE(layout.has_own_stream());
+    CHECK(layout.main_tile() == tile_id_t::broadcast(1));
+}

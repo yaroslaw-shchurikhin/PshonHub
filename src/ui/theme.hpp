@@ -137,6 +137,9 @@ inline constexpr float lobby_server_ratio = 1.4f; // поле сервера ш�
 inline constexpr float dialog_small_w = 400.0f;
 inline constexpr float dialog_room_w = 560.0f;
 inline constexpr float dialog_live_w = 640.0f;
+inline constexpr float dialog_live_wide_w = 860.0f;      // двухколоночный диалог «Трансляция» с предпросмотром
+inline constexpr float dialog_live_two_col_min = 680.0f; // уже — предпросмотр и параметры в одну колонку
+inline constexpr float live_preview_max_h = 240.0f;      // предпросмотр в одноколоночном диалоге
 inline constexpr float dialog_margin = 16.0f; // минимальный отступ диалога от края окна
 inline constexpr float settings_w = 820.0f;
 inline constexpr float settings_h = 600.0f;
@@ -156,6 +159,8 @@ inline constexpr float seek_chapter_gap = 2.0f; // разрыв полосы м�
 
 // Громкость
 inline constexpr float volume_w = 76.0f;
+inline constexpr float tile_volume_w = 72.0f;     // ползунок громкости в полосе поверх кадра «Эфиров»
+inline constexpr float tile_volume_min_w = 240.0f; // уже — только кнопка звука без ползунка
 inline constexpr float volume_track = 4.0f;
 inline constexpr float volume_knob = 5.0f;
 inline constexpr float volume_knob_active = 6.0f;

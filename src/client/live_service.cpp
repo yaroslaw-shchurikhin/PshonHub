@@ -6,6 +6,11 @@
 #include "live/rate_control.hpp"
 #include "protocol/messages.hpp"
 
+extern "C" {
+#include <libavutil/pixfmt.h>
+#include <libswscale/swscale.h>
+}
+
 #include <algorithm>
 #include <cmath>
 #include <format>
@@ -24,6 +29,20 @@ constexpr int64_t k_session_timeout_us = 10'000'000;   // нет stream_session 
 constexpr int64_t k_broken_after_us = 4'000'000;       // соединение потеряно — переподключение
 constexpr int k_max_attempts = 6;
 constexpr std::string_view k_test_source = "test";
+constexpr int64_t k_preview_interval_us = 33'000; // предпросмотр не чаще ~30 к/с
+constexpr double k_preview_dialog_fps = 15.0;
+constexpr double k_preview_live_max_fps = 30.0;
+constexpr int k_preview_max_w = 1280;
+constexpr int k_preview_max_h = 720;
+
+AVPixelFormat to_av_pixfmt(capture::pixel_format_t format) {
+    switch (format) {
+    case capture::pixel_format_t::bgra: return AV_PIX_FMT_BGRA;
+    case capture::pixel_format_t::nv12: return AV_PIX_FMT_NV12;
+    case capture::pixel_format_t::p010: return AV_PIX_FMT_P010LE;
+    }
+    return AV_PIX_FMT_NONE;
+}
 
 int64_t backoff_us(int attempt) {
     return std::min<int64_t>(16'000'000, 1'000'000LL << std::min(attempt, 4));
@@ -262,12 +281,150 @@ struct live_service_t::capture_sink_t {
     std::shared_ptr<live::sender_t> m_sender;
 };
 
+// Буфер локального предпросмотра: переводит кадры захвата (BGRA/NV12/P010) в RGBA8 с уменьшением
+// до k_preview_max_w×k_preview_max_h не чаще ~30 к/с. При выключенном предпросмотре не тратит CPU.
+struct live_service_t::preview_buffer_t {
+    explicit preview_buffer_t(task_queue_t* main) : m_main(main) {}
+    ~preview_buffer_t() {
+        if (m_sws) {
+            sws_freeContext(m_sws);
+        }
+    }
+    preview_buffer_t(const preview_buffer_t&) = delete;
+    preview_buffer_t& operator=(const preview_buffer_t&) = delete;
+
+    void set_enabled(bool enabled) {
+        m_enabled.store(enabled, std::memory_order_relaxed);
+    }
+
+    void detach_main() {
+        m_enabled.store(false, std::memory_order_relaxed);
+        std::lock_guard lock(m_sws_mutex);
+        m_main = nullptr;
+    }
+
+    void clear() {
+        std::lock_guard lock(m_frame_mutex);
+        m_frame.m_width = 0;
+        m_frame.m_height = 0;
+        m_frame.m_source_width = 0;
+        m_frame.m_source_height = 0;
+        m_frame.m_rgba.clear();
+        m_last_push_us.store(0, std::memory_order_relaxed);
+    }
+
+    void push(const capture::video_frame_t& frame, uint64_t expected_epoch) {
+        if (!m_enabled.load(std::memory_order_relaxed)) {
+            return;
+        }
+        if (m_epoch.load(std::memory_order_relaxed) != expected_epoch) {
+            return;
+        }
+        const int64_t now_us = frame.m_capture_us > 0 ? frame.m_capture_us : time::steady_us();
+        const int64_t prev_us = m_last_push_us.load(std::memory_order_relaxed);
+        if (prev_us != 0 && now_us - prev_us < k_preview_interval_us) {
+            return;
+        }
+        if (frame.m_width <= 0 || frame.m_height <= 0) {
+            return;
+        }
+        capture::cpu_view_t view = frame.m_cpu;
+        if (frame.m_storage != capture::frame_storage_t::cpu && (!frame.m_map_cpu || !frame.m_map_cpu(view))) {
+            return;
+        }
+        if (!view.m_planes[0]) {
+            return;
+        }
+        const AVPixelFormat src_fmt = to_av_pixfmt(view.m_format);
+        if (src_fmt == AV_PIX_FMT_NONE) {
+            return;
+        }
+
+        int dst_w = frame.m_width;
+        int dst_h = frame.m_height;
+        if (dst_w > k_preview_max_w || dst_h > k_preview_max_h) {
+            const double scale = std::min(static_cast<double>(k_preview_max_w) / dst_w,
+                                          static_cast<double>(k_preview_max_h) / dst_h);
+            dst_w = std::max(2, static_cast<int>(std::lround(dst_w * scale)) & ~1);
+            dst_h = std::max(2, static_cast<int>(std::lround(dst_h * scale)) & ~1);
+        }
+
+        std::lock_guard sws_lock(m_sws_mutex);
+        if (!m_main || !m_enabled.load(std::memory_order_relaxed) ||
+            m_epoch.load(std::memory_order_relaxed) != expected_epoch) {
+            return;
+        }
+        m_sws = sws_getCachedContext(m_sws, frame.m_width, frame.m_height, src_fmt, dst_w, dst_h, AV_PIX_FMT_RGBA,
+                                     SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
+        if (!m_sws) {
+            return;
+        }
+        if (src_fmt != AV_PIX_FMT_BGRA) {
+            const int* coeffs =
+                sws_getCoefficients(frame.m_color == capture::color_t::bt2020_pq ? SWS_CS_BT2020 : SWS_CS_ITU709);
+            const int src_range = frame.m_full_range ? 1 : 0;
+            sws_setColorspaceDetails(m_sws, coeffs, src_range, coeffs, 1, 0, 1 << 16, 1 << 16);
+        }
+        m_scratch.resize(static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h) * 4);
+        const uint8_t* src_data[4] = {view.m_planes[0], view.m_planes[1], nullptr, nullptr};
+        const int src_stride[4] = {view.m_strides[0], view.m_strides[1], 0, 0};
+        uint8_t* dst_data[4] = {m_scratch.data(), nullptr, nullptr, nullptr};
+        const int dst_stride[4] = {dst_w * 4, 0, 0, 0};
+        sws_scale(m_sws, src_data, src_stride, 0, frame.m_height, dst_data, dst_stride);
+
+        if (m_epoch.load(std::memory_order_relaxed) != expected_epoch) {
+            return;
+        }
+        {
+            std::lock_guard frame_lock(m_frame_mutex);
+            ++m_frame.m_serial;
+            m_frame.m_width = dst_w;
+            m_frame.m_height = dst_h;
+            m_frame.m_source_width = frame.m_width;
+            m_frame.m_source_height = frame.m_height;
+            m_frame.m_rgba.swap(m_scratch);
+        }
+        m_last_push_us.store(now_us, std::memory_order_relaxed);
+        m_main->post([] {});
+    }
+
+    bool take(uint64_t& last_serial, live_preview_frame_t& out) const {
+        std::lock_guard lock(m_frame_mutex);
+        if (m_frame.m_serial == last_serial || m_frame.m_width <= 0 || m_frame.m_height <= 0 || m_frame.m_rgba.empty()) {
+            return false;
+        }
+        last_serial = m_frame.m_serial;
+        out = m_frame;
+        return true;
+    }
+
+    uint64_t next_epoch() {
+        const uint64_t e = m_epoch.fetch_add(1, std::memory_order_relaxed) + 1;
+        clear();
+        return e;
+    }
+
+    std::atomic<bool> m_enabled{false};
+    std::atomic<uint64_t> m_epoch{0};
+    std::atomic<int64_t> m_last_push_us{0};
+
+private:
+    std::mutex m_sws_mutex;
+    task_queue_t* m_main = nullptr;
+    SwsContext* m_sws = nullptr;
+    std::vector<uint8_t> m_scratch;
+
+    mutable std::mutex m_frame_mutex;
+    live_preview_frame_t m_frame;
+};
+
 // ---- сервис ------------------------------------------------------------------------------
 
 live_service_t::live_service_t(room_client_t& room, worker_pool_t& pool, task_queue_t& main, notify_t notify,
                                backend_factory_t backend_factory)
     : m_room(room), m_pool(pool), m_main(main), m_notify(std::move(notify)),
-      m_backend_factory(std::move(backend_factory)), m_hub(std::make_shared<hub_state_t>()) {
+      m_backend_factory(std::move(backend_factory)), m_hub(std::make_shared<hub_state_t>()),
+      m_preview(std::make_shared<preview_buffer_t>(&main)) {
     m_hub->m_offset = m_clock_offset;
     m_hub->m_main = &m_main;
     probe(false);
@@ -287,10 +444,14 @@ void live_service_t::shutdown() {
     if (!std::exchange(*m_alive, false)) {
         return;
     }
+    if (m_preview) {
+        m_preview->detach_main();
+    }
     {
         std::lock_guard lock(m_hub->m_mutex);
         m_hub->m_main = nullptr;
     }
+    stop_dialog_preview(true);
     stop_local("", false);
     for (auto& [id, watch] : m_watches) {
         if (auto feed = watch->m_feed.lock()) {
@@ -390,12 +551,246 @@ int64_t live_service_t::planned_video_bitrate(const live_start_options_t& option
 
 // ---- своя трансляция ----------------------------------------------------------------
 
+void live_service_t::update_capture_rate() {
+    if (!m_capture) {
+        m_capture_fps = 0;
+        return;
+    }
+    const double target = m_demand          ? m_options.m_fps
+                          : m_live_preview  ? std::min(m_options.m_fps, k_preview_live_max_fps)
+                                            : 0.0;
+    const bool waking = m_capture_fps <= 0.0 && target > 0.0;
+    if (target != m_capture_fps) {
+        m_capture_fps = target;
+        m_capture->set_frame_rate(target);
+    }
+    if (waking || m_demand) {
+        m_capture->repeat_last_frame();
+    }
+}
+
+void live_service_t::stop_dialog_preview(bool submit_stop) {
+    ++m_preview_serial;
+    m_preview_source.clear();
+    m_preview_loading = false;
+    m_preview_error.clear();
+    auto capture = std::move(m_preview_capture);
+    if (auto pending = std::exchange(m_preview_start, {})) {
+        pending->m_cancel.cancel();
+        std::lock_guard lock(pending->m_mutex);
+        if (!capture) {
+            capture = std::move(pending->m_session);
+        }
+    }
+    m_preview_test_backend.reset();
+    if (m_state == live_state_t::idle && m_preview) {
+        m_preview->set_enabled(false);
+        m_preview->next_epoch();
+    }
+    if (submit_stop && capture) {
+        m_pool.submit([capture]() mutable {
+            capture->stop();
+            capture.reset();
+        });
+    }
+}
+
+void live_service_t::set_dialog_preview(const std::string& source_id, bool cursor) {
+    if (m_state != live_state_t::idle) {
+        if (m_preview_capture || m_preview_start || !m_preview_source.empty()) {
+            stop_dialog_preview(true);
+        }
+        return;
+    }
+    const bool test = source_id.starts_with(k_test_source);
+    if (source_id.empty() || (!test && (!m_backend || m_caps.m_backend.m_system_picker))) {
+        if (m_preview_capture || m_preview_start || !m_preview_source.empty() || !m_preview_error.empty()) {
+            stop_dialog_preview(true);
+        }
+        return;
+    }
+    if (source_id == m_preview_source && cursor == m_preview_cursor &&
+        (m_preview_capture || m_preview_start || !m_preview_error.empty())) {
+        return;
+    }
+
+    // Прежний захват предпросмотра останавливается перед запуском нового, чтобы не было двух сессий.
+    auto old_capture = std::move(m_preview_capture);
+    if (auto pending = std::exchange(m_preview_start, {})) {
+        pending->m_cancel.cancel();
+        std::lock_guard lock(pending->m_mutex);
+        if (!old_capture) {
+            old_capture = std::move(pending->m_session);
+        }
+    }
+    m_preview_source = source_id;
+    m_preview_cursor = cursor;
+    m_preview_loading = true;
+    m_preview_error.clear();
+    const uint64_t serial = ++m_preview_serial;
+    const uint64_t epoch = m_preview->next_epoch();
+    m_preview->set_enabled(true);
+
+    auto backend = test ? std::shared_ptr<capture::backend_t>(capture::make_test_backend()) : m_backend;
+    if (test) {
+        m_preview_test_backend = backend;
+    } else {
+        m_preview_test_backend.reset();
+    }
+    capture::options_t capture_options;
+    capture_options.m_source_id = source_id;
+    capture_options.m_fps = k_preview_dialog_fps;
+    capture_options.m_cursor = cursor;
+    capture_options.m_audio = capture::audio_mode_t::none;
+    capture_options.m_hdr = false;
+
+    capture::callbacks_t callbacks;
+    callbacks.m_on_video = [preview = m_preview, epoch](const capture::video_frame_t& frame) {
+        preview->push(frame, epoch);
+    };
+    callbacks.m_on_stopped = [this, alive = m_alive, &main = m_main, serial](std::string reason) {
+        main.post([this, alive, serial, reason = std::move(reason)] {
+            if (*alive && serial == m_preview_serial && m_state == live_state_t::idle) {
+                m_preview_loading = false;
+                m_preview_error = reason.empty() ? std::string("Предпросмотр остановлен") : reason;
+                auto cap = std::move(m_preview_capture);
+                if (cap) {
+                    m_pool.submit([cap]() mutable { cap->stop(); });
+                }
+            }
+        });
+    };
+
+    m_preview_start = std::make_shared<capture_start_t>();
+    capture_options.m_cancel = m_preview_start->m_cancel.token();
+    m_pool.submit([this, alive = m_alive, &main = m_main, pending = m_preview_start, serial, backend, capture_options,
+                   callbacks = std::move(callbacks), old_capture = std::move(old_capture)]() mutable {
+        if (old_capture) {
+            old_capture->stop();
+            old_capture.reset();
+        }
+        if (pending->m_cancel.cancelled()) {
+            return;
+        }
+        auto session = backend->start(capture_options, std::move(callbacks));
+        std::shared_ptr<capture::session_t> shared;
+        std::string error;
+        if (session) {
+            shared = std::move(*session);
+        } else {
+            error = session.error().m_message;
+        }
+        {
+            std::lock_guard lock(pending->m_mutex);
+            if (!pending->m_cancel.cancelled()) {
+                pending->m_session = std::move(shared);
+            }
+        }
+        if (shared) {
+            shared->stop();
+            return;
+        }
+        main.post([this, alive, serial, pending, error = std::move(error)]() mutable {
+            if (!*alive || serial != m_preview_serial || m_state != live_state_t::idle) {
+                return;
+            }
+            std::shared_ptr<capture::session_t> shared;
+            {
+                std::lock_guard lock(pending->m_mutex);
+                shared = std::move(pending->m_session);
+            }
+            m_preview_start.reset();
+            m_preview_loading = false;
+            if (!shared) {
+                m_preview_error = error.empty() ? std::string("Не удалось запустить предпросмотр") : error;
+                return;
+            }
+            m_preview_capture = std::move(shared);
+        });
+    });
+}
+
+void live_service_t::set_live_preview(bool active) {
+    if (m_live_preview == active) {
+        return;
+    }
+    m_live_preview = active;
+    if (m_state != live_state_t::idle && m_preview) {
+        m_preview->set_enabled(active);
+        if (!active) {
+            m_preview->clear();
+        }
+        update_capture_rate();
+    }
+}
+
+bool live_service_t::take_preview_frame(uint64_t& last_serial, live_preview_frame_t& out) const {
+    return m_preview && m_preview->take(last_serial, out);
+}
+
 void live_service_t::start(const live_start_options_t& options) {
+    if (m_state != live_state_t::idle) {
+        return;
+    }
+    start_with_cleanup(options, nullptr, nullptr);
+}
+
+void live_service_t::restart(const live_start_options_t& options) {
+    if (m_state == live_state_t::idle) {
+        start_with_cleanup(options, nullptr, nullptr);
+        return;
+    }
+    if (!m_stream_id.empty() && m_room.in_room()) {
+        m_room.stream_stop(m_stream_id);
+    }
+    ++m_start_serial;
+    if (m_start_seq != 0 && m_room.in_room()) {
+        m_cancelled_start_seq = m_start_seq;
+        m_cancelled_start_deadline_us = m_start_deadline_us;
+    }
+    m_start_seq = 0;
+    if (m_sink) {
+        m_sink->set(nullptr);
+    }
+    auto old_capture = std::move(m_capture);
+    if (auto pending = std::exchange(m_capture_start, {})) {
+        pending->m_cancel.cancel();
+        std::lock_guard lock(pending->m_mutex);
+        if (!old_capture) {
+            old_capture = std::move(pending->m_session);
+        }
+    }
+    auto old_sender = std::move(m_sender);
+    m_sink.reset();
+    m_test_backend.reset();
+    m_stream_id.clear();
+    m_state = live_state_t::idle;
+    m_sender_stats = {};
+    m_demand = false;
+    m_capture_fps = 0;
+    start_with_cleanup(options, std::move(old_capture), std::move(old_sender));
+}
+
+void live_service_t::start_with_cleanup(const live_start_options_t& options, std::shared_ptr<capture::session_t> old_capture,
+                                        std::shared_ptr<live::sender_t> old_sender) {
+    const auto dispose_old = [&] {
+        if (old_capture || old_sender) {
+            m_pool.submit([old_capture, old_sender]() mutable {
+                if (old_capture) {
+                    old_capture->stop();
+                }
+                old_capture.reset();
+                old_sender.reset();
+            });
+        }
+    };
     if (m_state != live_state_t::idle || !m_room.in_room() || !m_room.can_stream()) {
+        dispose_old();
         return;
     }
     const bool test = options.m_source_id.starts_with(k_test_source);
     if (!test && !m_backend) {
+        dispose_old();
         m_notify("Захват экрана недоступен", true);
         return;
     }
@@ -403,13 +798,32 @@ void live_service_t::start(const live_start_options_t& options) {
     const bool exclude_own_audio = !test && options.m_audio == capture::audio_mode_t::system &&
                                    !options.m_include_own_audio;
     if (exclude_own_audio && !backend->caps().m_exclude_own_audio) {
+        dispose_old();
         m_notify("Захват системы без звука PshonHub недоступен. Разрешите включать звук PshonHub или выберите другой источник звука.", true);
         return;
     }
+
+    // Забираем захват предпросмотра диалога, чтобы остановить его до старта основного захвата.
+    ++m_preview_serial;
+    m_preview_source.clear();
+    m_preview_loading = false;
+    m_preview_error.clear();
+    auto old_preview = std::move(m_preview_capture);
+    if (auto pending = std::exchange(m_preview_start, {})) {
+        pending->m_cancel.cancel();
+        std::lock_guard lock(pending->m_mutex);
+        if (!old_preview) {
+            old_preview = std::move(pending->m_session);
+        }
+    }
+    m_preview_test_backend.reset();
+
     m_options = options;
     m_state = live_state_t::preparing;
     m_started_us = time::steady_us();
     const uint64_t serial = ++m_start_serial;
+    const uint64_t preview_epoch = m_preview->next_epoch();
+    m_preview->set_enabled(m_live_preview);
     if (test) {
         m_test_backend = backend;
     }
@@ -428,7 +842,8 @@ void live_service_t::start(const live_start_options_t& options) {
     capture_options.m_hdr = options.m_hdr;
 
     capture::callbacks_t callbacks;
-    callbacks.m_on_video = [sink = m_sink](const capture::video_frame_t& frame) {
+    callbacks.m_on_video = [sink = m_sink, preview = m_preview, preview_epoch](const capture::video_frame_t& frame) {
+        preview->push(frame, preview_epoch);
         if (auto sender = sink->get()) {
             sender->push_video(frame);
         }
@@ -450,7 +865,17 @@ void live_service_t::start(const live_start_options_t& options) {
     m_capture_start = std::make_shared<capture_start_t>();
     capture_options.m_cancel = m_capture_start->m_cancel.token();
     m_pool.submit([this, alive = m_alive, &main = m_main, pending = m_capture_start, serial, backend, capture_options,
-                   callbacks = std::move(callbacks), need_encoders]() mutable {
+                   callbacks = std::move(callbacks), need_encoders, old_capture = std::move(old_capture),
+                   old_sender = std::move(old_sender), old_preview = std::move(old_preview)]() mutable {
+        if (old_preview) {
+            old_preview->stop();
+            old_preview.reset();
+        }
+        if (old_capture) {
+            old_capture->stop();
+            old_capture.reset();
+        }
+        old_sender.reset();
         if (pending->m_cancel.cancelled()) {
             return;
         }
@@ -466,7 +891,7 @@ void live_service_t::start(const live_start_options_t& options) {
         std::string error;
         if (session) {
             shared = std::move(*session);
-            shared->set_frame_rate(0); // кадры не нужны, пока нет зрителей с видео
+            shared->set_frame_rate(0); // частота выставляется после привязки с учётом зрителей и предпросмотра
         } else {
             error = session.error().m_message;
         }
@@ -511,6 +936,8 @@ void live_service_t::start(const live_start_options_t& options) {
             m_options.m_include_own_audio = m_options.m_audio == capture::audio_mode_t::system &&
                                             !shared->excludes_own_audio();
             m_capture = std::move(shared);
+            m_capture_fps = 0;
+            update_capture_rate();
             announce();
         });
     });
@@ -584,17 +1011,15 @@ void live_service_t::create_sender() {
             }
             if (needed != m_demand) {
                 m_demand = needed;
-                m_capture->set_frame_rate(needed ? m_options.m_fps : 0);
             }
-            if (needed) {
-                m_capture->repeat_last_frame();
-            }
+            update_capture_rate();
         });
     };
     m_sender = std::make_shared<live::sender_t>(std::move(config), std::move(callbacks));
     m_sender->set_clock_offset(m_clock_offset->load());
     m_sink->set(m_sender);
     m_demand = false;
+    update_capture_rate();
 }
 
 void live_service_t::set_bitrate(int64_t bitrate) {
@@ -648,6 +1073,11 @@ void live_service_t::stop_local(const std::string& reason, bool notify_server) {
     m_state = live_state_t::idle;
     m_sender_stats = {};
     m_demand = false;
+    m_capture_fps = 0;
+    if (m_preview && !m_preview_capture && !m_preview_start) {
+        m_preview->set_enabled(false);
+        m_preview->next_epoch();
+    }
 }
 
 // ---- сообщения сервера --------------------------------------------------------------
@@ -731,9 +1161,8 @@ void live_service_t::on_stream_message(const std::string& type, const json_t& me
             m_sink->set(nullptr);
             auto sender = std::move(m_sender);
             m_pool.submit([sender]() mutable { sender.reset(); });
-            if (m_capture) {
-                m_capture->set_frame_rate(0);
-            }
+            m_demand = false;
+            update_capture_rate();
             announce();
         }
         return;

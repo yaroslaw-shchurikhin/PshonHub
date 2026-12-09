@@ -2665,12 +2665,14 @@ bool main_needs_animation(app_t& app, const main_ui_state_t& state) {
     const auto phase = app.playback().phase();
     const bool loading = app.room().current_item() &&
                          (phase == client::local_phase_t::resolving || phase == client::local_phase_t::loading);
-    // Индикатор загрузки на плитке эфира, который ещё не показывает кадр.
+    // Индикатор загрузки на плитке эфира или предпросмотра своего эфира, пока нет первого кадра.
     const bool tile_loading = state.m_section == room_section_t::streams &&
-                              std::ranges::any_of(app.broadcasts().watches(), [](const auto& w) {
-                                  return w->phase() == client::broadcast_phase_t::starting ||
-                                         w->phase() == client::broadcast_phase_t::connecting;
-                              });
+                              (std::ranges::any_of(app.broadcasts().watches(),
+                                                   [](const auto& w) {
+                                                       return w->phase() == client::broadcast_phase_t::starting ||
+                                                              w->phase() == client::broadcast_phase_t::connecting;
+                                                   }) ||
+                               (app.broadcast_layout().has_own_stream() && !state.m_own_preview_frame.m_valid));
     return loading || tile_loading || live_needs_animation(app) || app.adding() || app.search().m_busy || app.deps().m_installing || app.deps().m_checking ||
            app.background_upload().m_busy || app.backdrop().animating(ImGui::GetTime()) ||
            (state.m_fullscreen && time::steady_ms() < state.m_controls_until_ms + 50) || state.m_click_pause_at_ms != 0 ||

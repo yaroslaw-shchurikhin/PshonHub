@@ -124,6 +124,12 @@ public:
     void add_shared_tile();
     void remove_shared_tile();
     void set_shared_tile_muted(bool muted);
+    // Плитка локального предпросмотра своего эфира: включается и скрывается по кнопке, не влияет на
+    // саму трансляцию и фон комнаты.
+    void add_own_stream_tile();
+    void remove_own_stream_tile();
+    // Окно PiP открыто: пока оно открыто, плеер комнаты не уходит в фон и продолжает отдавать кадры.
+    void set_pip_open(bool open);
     // Комната «в фоне»: в раскладке «Эфиров» есть плитка эфира, а плитки общего видео нет (эфиры только
     // в отдельных окнах комнату в фон не уводят). Плеер комнаты держит элемент
     // на её шкале без видео и звука, участник для комнаты «отошёл» (playback_controller_t::set_background).
@@ -250,6 +256,7 @@ private:
     std::unique_ptr<client::playback_controller_t> m_playback;
     std::unique_ptr<client::broadcast_watches_t> m_broadcasts;
     client::broadcast_layout_t m_layout;
+    bool m_pip_open = false;
     std::optional<bool> m_room_muted_applied; // последнее значение, отправленное плееру комнаты
 #if PH_HAVE_LIVE
     std::unique_ptr<client::live_service_t> m_live;

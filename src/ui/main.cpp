@@ -351,6 +351,7 @@ private:
     }
     void update_video_decoding(bool video_visible, int64_t now_ms);
     void update_tiles(int64_t now_ms);
+    void update_own_preview();
     void release_tiles();
     void save_screenshot(const std::string& path, int width, int height,
                          const std::map<uint64_t, ui::window_requests_t::tile_t>& tiles);
@@ -468,6 +469,10 @@ private:
     ui::main_ui_state_t m_main_state;
     ui::pip_ui_state_t m_pip_state;
     ui::video_target_t m_video;
+    ui::video_target_t m_own_preview;
+    uint64_t m_own_preview_serial = 0;
+    int m_own_preview_src_w = 0;
+    int m_own_preview_src_h = 0;
     ImVec2 m_video_request{0, 0};
     // Плитки эфиров, открытых у себя: текстура по id просмотра и вывод в OpenGL каждого их плеера.
     // Плеер с готовым выводом может перейти к другому просмотру (запас broadcast_watches_t), а
@@ -733,7 +738,12 @@ void application_t::open_pip() {
     SDL_RaiseWindow(m_pip.m_window);
     m_pip_open = true;
     m_main_state.m_in_pip = true;
-    if (s.m_pip_hide_main) {
+    m_app->set_pip_open(true);
+    // В «Эфирах» со стримами на сцене главное окно не скрываем, чтобы стримы продолжали идти рядом с PiP.
+    const bool keep_main =
+        m_main_state.m_section == ui::room_section_t::streams &&
+        (m_app->broadcast_layout().has_broadcast_tiles() || m_app->broadcast_layout().has_own_stream());
+    if (s.m_pip_hide_main && !keep_main) {
         SDL_HideWindow(m_main.m_window);
     }
     m_pip.touch(time::steady_ms());
@@ -749,6 +759,7 @@ void application_t::close_pip() {
     SDL_HideWindow(m_pip.m_window);
     m_pip_open = false;
     m_main_state.m_in_pip = false;
+    m_app->set_pip_open(false);
     SDL_ShowWindow(m_main.m_window);
     SDL_RaiseWindow(m_main.m_window);
     m_main.touch(time::steady_ms());
@@ -1164,6 +1175,53 @@ void application_t::render_detached(uint64_t watch, detached_window_t& dw) {
     }
 }
 
+void application_t::update_own_preview() {
+#if PH_HAVE_LIVE
+    if (auto* live = m_app->live()) {
+        const bool main_vis = m_main.visible();
+        const bool running = live->state() != client::live_state_t::idle;
+        const bool dialog_prev = main_vis && m_main_state.m_live_dialog_visible && m_main_state.m_live_dialog_preview;
+        const bool stage_prev = main_vis && running && m_main_state.m_section == ui::room_section_t::streams &&
+                                m_app->broadcast_layout().has_own_stream();
+        if (!running && dialog_prev && !m_main_state.m_live_source.empty()) {
+            live->set_dialog_preview(m_main_state.m_live_source, m_app->settings().m_live_cursor);
+        } else {
+            live->set_dialog_preview({}, true);
+        }
+        live->set_live_preview(running && (stage_prev || dialog_prev));
+
+        const bool active = (running && (stage_prev || dialog_prev)) ||
+                            (!running && dialog_prev && !m_main_state.m_live_source.empty());
+        if (!active || (!running && live->preview_loading())) {
+            if (m_own_preview.has_frame()) {
+                m_own_preview.clear_frame();
+            }
+            if (!active) {
+                m_own_preview_serial = 0;
+                m_own_preview_src_w = 0;
+                m_own_preview_src_h = 0;
+            }
+        } else {
+            client::live_preview_frame_t next;
+            if (live->take_preview_frame(m_own_preview_serial, next)) {
+                SDL_GL_MakeCurrent(m_main.m_window, m_gl);
+                m_own_preview.upload_rgba(next.m_rgba.data(), next.m_width, next.m_height);
+                m_own_preview_src_w = next.m_source_width;
+                m_own_preview_src_h = next.m_source_height;
+                m_main.m_dirty = true;
+            }
+        }
+    }
+#endif
+    ui::video_frame_t& own = m_main_state.m_own_preview_frame;
+    own.m_texture = m_own_preview.texture();
+    own.m_width = m_own_preview.width();
+    own.m_height = m_own_preview.height();
+    own.m_video_width = m_own_preview_src_w;
+    own.m_video_height = m_own_preview_src_h;
+    own.m_valid = m_own_preview.has_frame();
+}
+
 void application_t::release_tiles() {
     for (auto& [id, target] : m_tile_targets) {
         target.release();
@@ -1430,6 +1488,7 @@ void application_t::frame() {
     // окна в прошлом кадре или событии уже изменили раскладку.
     sync_detached_windows();
     update_tiles(now_ms);
+    update_own_preview();
     ui::video_frame_t video;
     video.m_texture = m_video.texture();
     video.m_width = m_video.width();
@@ -3009,10 +3068,66 @@ void application_t::selftest_live_step(int64_t now_ms) {
         case 5:
             if (elapsed > 1500) {
                 shot("21-live-streaming.png");
-                next("streaming captured, waiting for a viewer");
+                next("streaming captured");
             }
             break;
         case 6:
+            if (m_screenshot_main.empty()) {
+                m_app->add_own_stream_tile();
+                next("opening own preview tile");
+            }
+            break;
+        case 7:
+            if (m_main_state.m_own_preview_frame.m_valid && elapsed > 500) {
+                shot("22-own-preview-tile.png");
+                next("own preview tile captured");
+            } else if (elapsed > 10'000) {
+                fail("own stream preview frame did not arrive");
+            }
+            break;
+        case 8:
+            if (m_screenshot_main.empty()) {
+                // Проверка PiP для общего видео рядом со своим эфиром: главное окно остаётся видимым.
+                m_app->add_shared_tile();
+                open_pip();
+                if (!m_main.visible()) {
+                    fail("main window was hidden when opening PiP alongside own stream");
+                    break;
+                }
+                next("PiP opened without hiding main");
+            }
+            break;
+        case 9:
+            if (elapsed > 500) {
+                shot("22a-shared-pip-in-streams.png");
+                next("shared PiP in streams captured");
+            }
+            break;
+        case 10:
+            if (m_screenshot_main.empty()) {
+                close_pip();
+                m_app->remove_shared_tile();
+                m_main_state.m_live_advanced = true;
+                m_main_state.m_live_open = true;
+                next("opening live params dialog");
+            }
+            break;
+        case 11:
+            if (m_main_state.m_live_dialog_visible && m_main_state.m_own_preview_frame.m_valid && elapsed > 500) {
+                shot("22b-live-dialog-running.png");
+                next("live params dialog captured");
+            } else if (elapsed > 10'000) {
+                fail("live dialog did not open while streaming");
+            }
+            break;
+        case 12:
+            if (m_screenshot_main.empty()) {
+                close_popups();
+                m_app->remove_own_stream_tile();
+                next("waiting for a viewer");
+            }
+            break;
+        case 13:
             if (const auto* s = room.stream(t.m_stream_id); s && !s->m_viewers.empty()) {
                 // Заглушку своего эфира в общем плеере снимаем в разделе «Смотреть вместе».
                 m_main_state.m_section = ui::room_section_t::watch;
@@ -3021,7 +3136,7 @@ void application_t::selftest_live_step(int64_t now_ms) {
                 fail("no viewer within 120 s");
             }
             break;
-        case 7: {
+        case 14: {
             // Зритель показал трансляцию всем: у автора — заглушка вместо своего же потока.
             const auto* item = room.current_item();
             if (item && item->m_source == "live" && m_app->playback().phase() == client::local_phase_t::ready &&
@@ -3039,7 +3154,7 @@ void application_t::selftest_live_step(int64_t now_ms) {
             }
             break;
         }
-        case 8: {
+        case 15: {
             std::error_code ec;
             const bool rejoined = std::filesystem::is_regular_file(t.m_dir / "33-reconnected.png", ec);
             if (const auto* s = room.stream(t.m_stream_id); rejoined && s && s->m_viewers.empty() && elapsed > 1000) {
@@ -3050,7 +3165,7 @@ void application_t::selftest_live_step(int64_t now_ms) {
             }
             break;
         }
-        case 9:
+        case 16:
             if (live->state() == client::live_state_t::idle && room.streams().empty() && elapsed > 500) {
                 t.m_step = 100;
             } else if (elapsed > 10'000) {
@@ -4601,6 +4716,7 @@ void application_t::shutdown() {
     if (m_gl) {
         SDL_GL_MakeCurrent(m_main.m_window, m_gl);
         m_video.release();
+        m_own_preview.release();
         release_tiles();
     }
     if (m_app) {

@@ -64,6 +64,17 @@ struct live_watch_diag_t {
     uint64_t m_latency_restarts = 0;
 };
 
+// Кадр локального предпросмотра своего эфира (до старта или во время эфира): RGBA8, уменьшенный до
+// размера предпросмотра. Без кодирования, сети и звука.
+struct live_preview_frame_t {
+    uint64_t m_serial = 0;
+    int m_width = 0;
+    int m_height = 0;
+    int m_source_width = 0;
+    int m_source_height = 0;
+    std::vector<uint8_t> m_rgba;
+};
+
 // Прямые трансляции в клиенте: захват и отправка своей трансляции, соединения со
 // трансляциями других участников для плеера. Методы — в GUI-потоке; захват, кодирование и
 // сеть работают в своих потоках, блокирующие операции — в пуле.
@@ -96,9 +107,20 @@ public:
     const live_start_options_t& options() const { return m_options; }
     int64_t started_us() const { return m_started_us; }
     void start(const live_start_options_t& options);
+    // Перезапуск уже идущего эфира с новыми параметрами: прежний захват останавливается до старта нового.
+    void restart(const live_start_options_t& options);
     void stop();
     // Битрейт видео во время трансляции (0 — автоматически).
     void set_bitrate(int64_t bitrate);
+    // Предпросмотр источника в диалоге до начала эфира (пустой source_id — остановить предпросмотр).
+    void set_dialog_preview(const std::string& source_id, bool cursor);
+    // Локальный предпросмотр уже идущего эфира (плитка на сцене или открытый диалог): кадры берутся
+    // прямо из захвата без кодирования.
+    void set_live_preview(bool active);
+    // Забрать свежий кадр предпросмотра, если его номер больше last_serial.
+    bool take_preview_frame(uint64_t& last_serial, live_preview_frame_t& out) const;
+    bool preview_loading() const { return m_preview_loading; }
+    const std::string& preview_error() const { return m_preview_error; }
     const live::sender_stats_t& sender_stats() const { return m_sender_stats; }
     std::vector<live_watch_diag_t> watch_diagnostics() const;
     // Сколько запросов просмотра (stream_watch) отправлено серверу с запуска: новая подписка на эфир
@@ -114,7 +136,12 @@ private:
     struct watch_t;
     struct capture_sink_t;
     struct capture_start_t;
+    struct preview_buffer_t;
 
+    void start_with_cleanup(const live_start_options_t& options, std::shared_ptr<capture::session_t> old_capture,
+                            std::shared_ptr<live::sender_t> old_sender);
+    void stop_dialog_preview(bool submit_stop);
+    void update_capture_rate();
     void sync_hub();
     void update_watches(int64_t now_us);
     void request_watch(watch_t& watch, int64_t now_us);
@@ -154,6 +181,8 @@ private:
     live::sender_stats_t m_sender_stats;
     int64_t m_stats_us = 0;
     bool m_demand = false;
+    bool m_live_preview = false;
+    double m_capture_fps = 0;
     int m_announced_w = 0;
     int m_announced_h = 0;
     std::string m_announced_codec;
@@ -162,6 +191,17 @@ private:
     int64_t m_start_deadline_us = 0;
     int64_t m_cancelled_start_seq = 0;
     int64_t m_cancelled_start_deadline_us = 0;
+
+    // Локальный предпросмотр (общий буфер для предпросмотра до старта и во время эфира).
+    std::shared_ptr<preview_buffer_t> m_preview;
+    std::string m_preview_source;
+    bool m_preview_cursor = true;
+    bool m_preview_loading = false;
+    std::string m_preview_error;
+    uint64_t m_preview_serial = 0;
+    std::shared_ptr<capture::session_t> m_preview_capture;
+    std::shared_ptr<capture_start_t> m_preview_start;
+    std::shared_ptr<capture::backend_t> m_preview_test_backend;
 
     std::map<std::string, std::unique_ptr<watch_t>> m_watches;
 };

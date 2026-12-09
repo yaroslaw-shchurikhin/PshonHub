@@ -584,8 +584,13 @@ void app_t::run_search() {
 void app_t::set_volume(double volume) {
     m_settings.m_volume = std::clamp(volume, 0.0, 130.0);
     m_player->set_volume(m_settings.m_volume);
-    if (m_settings.m_muted && volume > 0) {
-        m_settings.m_muted = false;
+    if (volume > 0) {
+        if (m_settings.m_muted) {
+            m_settings.m_muted = false;
+        }
+        if (m_layout.m_shared_muted) {
+            m_layout.m_shared_muted = false;
+        }
     }
     apply_room_audio();
     m_broadcasts->set_volume(m_settings.m_volume, m_settings.m_muted);
@@ -1057,12 +1062,41 @@ void app_t::set_shared_tile_muted(bool muted) {
     apply_room_audio();
 }
 
+void app_t::add_own_stream_tile() {
+#if PH_HAVE_LIVE
+    if (m_live && m_live->state() != client::live_state_t::idle) {
+        m_layout.add_own_stream();
+        update_room_presence(time::steady_us());
+    }
+#endif
+}
+
+void app_t::remove_own_stream_tile() {
+    m_layout.remove_own_stream();
+    update_room_presence(time::steady_us());
+}
+
+void app_t::set_pip_open(bool open) {
+    if (m_pip_open != open) {
+        m_pip_open = open;
+        update_room_presence(time::steady_us());
+    }
+}
+
 void app_t::update_room_presence(int64_t now_us) {
     const bool in_room = m_room->in_room();
     if (!in_room) {
-        // В новой комнате плитки общего видео нет, пока её не добавят.
+        // В новой комнате плиток общего видео и своего эфира нет, пока их не добавят.
         m_layout.remove_shared();
+        m_layout.remove_own_stream();
     }
+#if PH_HAVE_LIVE
+    if (!m_live || m_live->state() == client::live_state_t::idle) {
+        m_layout.remove_own_stream();
+    }
+#else
+    m_layout.remove_own_stream();
+#endif
     m_layout.sync(m_broadcasts->ids());
     std::vector<std::string> streams;
     for (const auto& w : m_broadcasts->watches()) {
@@ -1072,7 +1106,8 @@ void app_t::update_room_presence(int64_t now_us) {
     // Видимость плитки не управляет сеансом комнаты: без плитки при открытых эфирах плеер комнаты
     // только уходит в фон и остаётся на её шкале, поэтому возврат плитки не перезагружает элемент.
     // Эфиры в отдельных окнах смотрят рядом с комнатой: «Смотреть вместе» показывает её видео как обычно.
-    m_playback->set_background(in_room && m_layout.has_broadcast_tiles() && !m_layout.has_shared(), now_us);
+    // Открытое окно PiP показывает плеер комнаты, поэтому при открытом PiP комната не уходит в фон.
+    m_playback->set_background(in_room && m_layout.has_broadcast_tiles() && !m_layout.has_shared() && !m_pip_open, now_us);
     apply_room_audio();
 }
 

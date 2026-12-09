@@ -10,18 +10,21 @@
 
 namespace ph::client {
 
-// Идентичность плитки раздела «Эфиры»: просмотр эфира у себя (id просмотра broadcast_watch_t::id)
-// или общее видео комнаты. Не зависит от места плитки, её размера, режима раскладки и того, главная
-// ли она: по ней хранятся порядок, главная плитка, свободные положение и размер, текстура кадра и
-// состояние ImGui. Общее видео одно, у его плитки m_watch = 0.
+// Идентичность плитки раздела «Эфиры»: просмотр эфира у себя (id просмотра broadcast_watch_t::id),
+// общее видео комнаты или локальный предпросмотр своего эфира. Не зависит от места плитки, её
+// размера, режима раскладки и того, главная ли она: по ней хранятся порядок, главная плитка,
+// свободные положение и размер, текстура кадра и состояние ImGui. У общего видео и своего эфира m_watch = 0.
 struct tile_id_t {
-    enum class kind_t : uint8_t { broadcast, shared };
+    enum class kind_t : uint8_t { broadcast, shared, own_stream };
     kind_t m_kind = kind_t::broadcast;
     uint64_t m_watch = 0;
 
     static constexpr tile_id_t broadcast(uint64_t watch) { return {kind_t::broadcast, watch}; }
     static constexpr tile_id_t shared_video() { return {kind_t::shared, 0}; }
+    static constexpr tile_id_t own_stream() { return {kind_t::own_stream, 0}; }
+    constexpr bool is_broadcast() const { return m_kind == kind_t::broadcast; }
     constexpr bool is_shared() const { return m_kind == kind_t::shared; }
+    constexpr bool is_own() const { return m_kind == kind_t::own_stream; }
     friend constexpr auto operator<=>(const tile_id_t&, const tile_id_t&) = default;
 };
 
@@ -109,6 +112,11 @@ struct broadcast_layout_t {
     void add_shared();
     void remove_shared();
     bool has_shared() const { return contains(tile_id_t::shared_video()); }
+    // Локальный предпросмотр своего эфира на сцене: открывается и скрывается по кнопке, не влияет на
+    // сам эфир, лимит чужих просмотров и фон комнаты.
+    void add_own_stream();
+    void remove_own_stream();
+    bool has_own_stream() const { return contains(tile_id_t::own_stream()); }
     // Звук общего видео выключен плиткой: только пока она в раскладке.
     bool shared_muted() const { return m_shared_muted && has_shared(); }
 

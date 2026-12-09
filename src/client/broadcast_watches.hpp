@@ -34,6 +34,7 @@ public:
     // Почему кадра нет («Подключение…», «Трансляция завершена»); пусто — показывается видео.
     const std::string& state_text() const { return m_state; }
     bool muted() const { return m_muted; } // звук этой плитки выключен у себя
+    double volume() const { return m_volume; } // громкость этого эфира (0..130)
     bool video_enabled() const { return m_video_enabled; }
     // Плеер этого просмотра; nullptr, пока он создаётся в пуле.
     player::player_t* player() const { return m_player.get(); }
@@ -49,6 +50,8 @@ private:
     broadcast_phase_t m_phase = broadcast_phase_t::starting;
     std::string m_state = "Подключение…";
     bool m_muted = false;
+    double m_volume = 100.0;
+    bool m_custom_volume = false;
     bool m_video_enabled = true;
     std::unique_ptr<player::player_t> m_player;
     std::optional<media::playback_request_t> m_request;
@@ -80,7 +83,10 @@ public:
     // Повторить после сбоя: тот же просмотр (тот же id) заново получает поток.
     void retry(uint64_t id);
     void set_muted(uint64_t id, bool muted);
-    // Общая громкость приложения: звук плитки = громкость, если не выключен ни общий звук, ни звук плитки.
+    // Громкость отдельного эфира (0..130). После изменения регулируется независимо от общей громкости.
+    void set_watch_volume(uint64_t id, double volume);
+    // Общая громкость приложения: звук плитки = громкость (если её не меняли отдельно), если не
+    // выключен ни общий звук, ни звук плитки.
     void set_volume(double volume, bool muted);
     // Видео плиток где-то видно. Нет — видео не декодируется, и автор перестаёт его присылать.
     // Без id — у всех просмотров и у новых; с id — у одного (плитка в комнате и отдельное окно видны

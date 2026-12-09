@@ -17,7 +17,7 @@ enum class icon_t {
     play, pause, next, back10, forward10, volume, mute, pip, fullscreen, exit_fullscreen, settings, queue, search,
     users, link, plus, close, trash, copy, refresh, live, lock, crown, chevron_down, expand_main, drag, play_next,
     info, warning, repeat, repeat_one, shuffle, history, sliders, ellipsis, log_out, alert, chevron_right, wide,
-    layout_grid, layout_focus, make_main, film, move, resize, detach, pin, return_to_room,
+    layout_grid, layout_focus, make_main, film, move, resize, detach, pin, return_to_room, eye, eye_off,
     count_
 };
 

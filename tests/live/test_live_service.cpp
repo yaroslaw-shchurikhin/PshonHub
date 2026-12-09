@@ -372,3 +372,55 @@ TEST_CASE("live service: watch errors end requests and missing sessions share a 
         CHECK(f.m_requests.size() == 6);
     }
 }
+
+TEST_CASE("live service: restart stops previous capture before starting new options") {
+    fixture_t f;
+    f.m_live->start({.m_source_id = "fixture", .m_name = "Первый", .m_fps = 30});
+    f.until([&] { return f.m_live->state() == live_state_t::starting; });
+    f.m_transport->deliver({{"type", "stream_started"}, {"stream", "s1"}, {"seq", f.m_requests.back().at("seq")}});
+    REQUIRE(f.m_live->state() == live_state_t::live);
+
+    f.m_live->restart({.m_source_id = "fixture", .m_name = "Второй", .m_fps = 60});
+    f.until([&] { return f.m_live->state() == live_state_t::starting; });
+    CHECK(f.m_backend->m_stops == 1);
+    CHECK(f.m_backend->m_starts == 2);
+    REQUIRE(f.m_requests.size() == 3);
+    CHECK(f.m_requests[1].at("type") == "stream_stop");
+    CHECK(f.m_requests[1].at("stream") == "s1");
+    CHECK(f.m_requests[2].at("type") == "stream_start");
+    CHECK(f.m_requests[2].at("name") == "Второй");
+    CHECK(f.m_requests[2].at("fps") == 60);
+
+    f.m_transport->deliver({{"type", "stream_started"}, {"stream", "s2"}, {"seq", f.m_requests[2].at("seq")}});
+    CHECK(f.m_live->state() == live_state_t::live);
+    CHECK(f.m_live->stream_id() == "s2");
+}
+
+TEST_CASE("live service: dialog preview and live preview produce local RGBA frames without remote viewers") {
+    fixture_t f;
+    f.m_live->set_dialog_preview("test", true);
+    uint64_t serial = 0;
+    live_preview_frame_t frame;
+    bool got = false;
+    f.until([&] { return got || (got = f.m_live->take_preview_frame(serial, frame)); });
+    CHECK(frame.m_width > 0);
+    CHECK(frame.m_height > 0);
+    CHECK(frame.m_rgba.size() == static_cast<size_t>(frame.m_width) * static_cast<size_t>(frame.m_height) * 4);
+    f.m_live->set_dialog_preview({}, true);
+
+    // Во время эфира без зрителей включение локального предпросмотра отдаёт кадры из захвата.
+    f.m_live->set_live_preview(true);
+    f.m_live->start({.m_source_id = "test", .m_name = "Тест", .m_audio = capture::audio_mode_t::none, .m_fps = 30});
+    f.until([&] { return f.m_live->state() == live_state_t::starting; });
+    f.m_transport->deliver({{"type", "stream_started"}, {"stream", "s1"}, {"seq", f.m_requests.back().at("seq")}});
+    REQUIRE(f.m_live->state() == live_state_t::live);
+
+    const uint64_t before = serial;
+    got = false;
+    f.until([&] { return got || (got = f.m_live->take_preview_frame(serial, frame)); });
+    CHECK(serial > before);
+    CHECK(frame.m_source_width == 1280);
+    CHECK(frame.m_source_height == 720);
+    f.m_live->set_live_preview(false);
+    f.m_live->stop();
+}
