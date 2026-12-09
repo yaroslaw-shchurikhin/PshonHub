@@ -19,8 +19,14 @@ thumbnail_cache_t::thumbnail_cache_t(net::http_client_t& http, worker_pool_t& po
     : m_http(http), m_pool(pool), m_main(main), m_proxy(std::move(proxy)) {}
 
 thumbnail_cache_t::~thumbnail_cache_t() {
-    *m_alive = false;
+    cancel();
     clear();
+}
+
+void thumbnail_cache_t::cancel() {
+    *m_alive = false;
+    m_cancel.cancel();
+    m_waiting.clear();
 }
 
 void thumbnail_cache_t::clear() {
@@ -76,7 +82,11 @@ void thumbnail_cache_t::start(const std::string& url) {
     request.m_timeout = std::chrono::seconds(20);
     auto* pool = &m_pool;
     auto* main = &m_main;
-    m_http.get_async(std::move(request), {}, [this, url, pool, main, alive = m_alive](result_t<net::http_response_t> r) {
+    const auto token = m_cancel.token();
+    m_http.get_async(std::move(request), token, [this, url, pool, main, alive = m_alive, token](result_t<net::http_response_t> r) {
+        if (token.cancelled()) {
+            return;
+        }
         // Декодирование — в пуле, не в сетевом потоке и не в GUI-потоке.
         pool->submit([this, url, main, alive, r = std::move(r)]() mutable {
             std::vector<unsigned char> rgba;

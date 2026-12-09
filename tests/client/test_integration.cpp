@@ -1005,3 +1005,106 @@ TEST_CASE("sponsor segment is skipped for the whole room when enabled") {
     pump_until(main, [] { return false; }, std::chrono::milliseconds(400), tick);
     CHECK(solo.m_room.room().m_playback.m_timeline.m_position < 40);
 }
+
+TEST_CASE("public rooms are loaded after connect and reconnect") {
+    task_queue_t main;
+    io_thread_t server_io;
+    io_thread_t client_io;
+    server::server_config_t config;
+    config.m_listen_address = "127.0.0.1";
+    config.m_port = 0;
+    std::unique_ptr<server::ws_server_t> server;
+    uint16_t port = 0;
+    server_io.run_sync([&] {
+        server = std::make_unique<server::ws_server_t>(server_io.io(), config);
+        port = server->start();
+    });
+    REQUIRE(port != 0);
+    const std::string url = "ws://127.0.0.1:" + std::to_string(port) + "/ws";
+
+    fake_socks_server_t socks(client_io.io());
+    const net::socks_proxy_t proxy{"127.0.0.1", socks.port(), {}, {}};
+
+    // Хозяин создаёт публичную комнату.
+    client::room_client_t host{{}};
+    host.connect(url, [&](client::transport_t::callbacks_t cb) {
+        return client::make_ws_transport(client_io.io(), main, url, std::nullopt, std::move(cb));
+    }, "Host");
+    client::create_room_options_t options;
+    options.m_name = "Прачечная";
+    options.m_visibility = protocol::visibility_t::public_room;
+    host.create_room(options);
+    REQUIRE(pump_until(main, [&] { return host.in_room(); }, std::chrono::seconds(5),
+                       [&] { host.tick(time::steady_us()); }));
+
+    // 1. Запрос list_rooms() сразу после connect() (до welcome) откладывается и выполняется после рукопожатия.
+    std::vector<protocol::room_summary_t> deferred_rooms;
+    int deferred_lists = 0;
+    client::room_client_t::callbacks_t cb1;
+    cb1.m_on_room_list = [&](std::vector<protocol::room_summary_t> rooms) {
+        deferred_rooms = std::move(rooms);
+        ++deferred_lists;
+    };
+    client::room_client_t guest1(std::move(cb1));
+    guest1.connect(url, [&](client::transport_t::callbacks_t cb) {
+        return client::make_ws_transport(client_io.io(), main, url, std::nullopt, std::move(cb));
+    }, "Guest1");
+    guest1.list_rooms();
+    REQUIRE(pump_until(main, [&] { return deferred_lists == 1; }, std::chrono::seconds(5),
+                       [&] {
+                           const int64_t now = time::steady_us();
+                           host.tick(now);
+                           guest1.tick(now);
+                       }));
+    REQUIRE(deferred_rooms.size() == 1);
+    CHECK(deferred_rooms.front().m_name == "Прачечная");
+
+    // 2. Через m_on_connected список приходит и при входе, и после обрыва/переподключения — без дублей.
+    std::vector<protocol::room_summary_t> lobby_rooms;
+    int lobby_lists = 0;
+    int connects = 0;
+    client::room_client_t* guest2_ptr = nullptr;
+    client::room_client_t::callbacks_t cb2;
+    cb2.m_on_connected = [&] {
+        ++connects;
+        if (!guest2_ptr->in_room()) {
+            guest2_ptr->list_rooms();
+        }
+    };
+    cb2.m_on_room_list = [&](std::vector<protocol::room_summary_t> rooms) {
+        lobby_rooms = std::move(rooms);
+        ++lobby_lists;
+    };
+    client::room_client_t guest2(std::move(cb2));
+    guest2_ptr = &guest2;
+    guest2.connect(url, [&](client::transport_t::callbacks_t cb) {
+        return client::make_ws_transport(client_io.io(), main, url, proxy, std::move(cb));
+    }, "Guest2");
+    guest2.list_rooms(); // повторный запрос до welcome не должен породить два ответа
+    const auto tick_all = [&] {
+        const int64_t now = time::steady_us();
+        host.tick(now);
+        guest1.tick(now);
+        guest2.tick(now);
+    };
+    REQUIRE(pump_until(main, [&] { return lobby_lists >= 1; }, std::chrono::seconds(5), tick_all));
+    pump_until(main, [] { return false; }, std::chrono::milliseconds(150), tick_all);
+    CHECK(connects == 1);
+    CHECK(lobby_lists == 1);
+    REQUIRE(lobby_rooms.size() == 1);
+    CHECK(lobby_rooms.front().m_name == "Прачечная");
+
+    // Обрыв и переподключение в лобби: список обновляется автоматически.
+    socks.drop_all();
+    REQUIRE(pump_until(main, [&] { return guest2.state() == client::connection_state_t::reconnecting; },
+                       std::chrono::seconds(5), tick_all));
+    REQUIRE(pump_until(main, [&] { return connects == 2 && lobby_lists == 2; }, std::chrono::seconds(10), tick_all));
+    REQUIRE(lobby_rooms.size() == 1);
+    CHECK(lobby_rooms.front().m_name == "Прачечная");
+
+    guest2.disconnect();
+    guest1.disconnect();
+    host.disconnect();
+    main.drain();
+    server_io.run_sync([&] { server.reset(); });
+}

@@ -1338,6 +1338,10 @@ void live_service_t::request_watch(watch_t& watch, int64_t now_us) {
 
 void live_service_t::drop_receiver(watch_t& watch) {
     if (auto receiver = std::move(watch.m_receiver)) {
+        // Немедленно закрываем пайп: libmpv мог читать из него перед остановкой плеера.
+        if (auto pipe = receiver->pipe()) {
+            pipe->close();
+        }
         m_pool.submit([receiver]() mutable { receiver.reset(); });
     }
 }

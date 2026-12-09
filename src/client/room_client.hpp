@@ -49,6 +49,7 @@ public:
     struct callbacks_t {
         std::function<void(std::string code, std::string message)> m_on_error;
         std::function<void()> m_on_changed;                 // любое изменение состояния
+        std::function<void()> m_on_connected;               // получен welcome (первый вход и переподключение)
         std::function<void()> m_on_joined;
         std::function<void(std::string reason)> m_on_left;
         std::function<void(std::vector<protocol::room_summary_t>)> m_on_room_list;
@@ -194,6 +195,7 @@ private:
     std::string m_token;
     protocol::room_snapshot_t m_room;
     std::optional<protocol::json_t> m_pending_room_request; // выполнить после welcome
+    bool m_pending_list_rooms = false;                      // запросить список комнат после welcome
     reload_request_t m_reload;
     std::vector<protocol::stream_info_t> m_streams;
     std::string m_last_close_reason;

@@ -15,6 +15,8 @@ namespace fs = std::filesystem;
 
 namespace {
 
+constexpr int k_settings_version = 2;
+
 template <typename T>
 void read(const json& j, const char* key, T& out) {
     const auto it = j.find(key);
@@ -65,7 +67,7 @@ std::string serialize(const settings_t& s) {
                           {"token", r.m_token}});
     }
     json j = {
-        {"version", 1},
+        {"version", k_settings_version},
         {"display_name", s.m_display_name},
         {"theme", s.m_theme == theme_t::light ? "light" : "dark"},
         {"ui_scale", s.m_ui_scale},
@@ -80,6 +82,8 @@ std::string serialize(const settings_t& s) {
         {"subtitle_language", s.m_subtitle_language},
         {"library_folders", s.m_library_folders},
         {"youtube_auth_browser", s.m_youtube_auth_browser},
+        {"chat_enabled", s.m_chat_enabled},
+        {"chat_delay_s", s.m_chat_delay_s},
         {"proxy_enabled", s.m_proxy_enabled},
         {"proxy_url", s.m_proxy_url},
         {"proxy_for_source", s.m_proxy_for_source},
@@ -114,6 +118,8 @@ std::string serialize(const settings_t& s) {
         {"broadcast_places", places},
         {"update_check_automatically", s.m_update_check_automatically},
         {"update_download_automatically", s.m_update_download_automatically},
+        {"notify_room_activity", s.m_notify_room_activity},
+        {"notify_in_fullscreen", s.m_notify_in_fullscreen},
     };
     return j.dump(2);
 }
@@ -124,10 +130,14 @@ settings_t deserialize(std::string_view text) {
     if (j.is_discarded() || !j.is_object()) {
         return s;
     }
+    int version = 1;
+    read(j, "version", version);
     read(j, "display_name", s.m_display_name);
     std::string theme;
     read(j, "theme", theme);
     s.m_theme = theme == "light" ? theme_t::light : theme_t::dark;
+    read(j, "notify_room_activity", s.m_notify_room_activity);
+    read(j, "notify_in_fullscreen", s.m_notify_in_fullscreen);
     read(j, "ui_scale", s.m_ui_scale);
     s.m_ui_scale = std::clamp(s.m_ui_scale, 0.0f, 4.0f);
     read(j, "server_url", s.m_server_url);
@@ -162,6 +172,11 @@ settings_t deserialize(std::string_view text) {
                                                      "opera", "vivaldi", "whale", "zen"};
     if (std::ranges::find(k_browsers, s.m_youtube_auth_browser) == std::end(k_browsers)) {
         s.m_youtube_auth_browser.clear();
+    }
+    read(j, "chat_enabled", s.m_chat_enabled);
+    read(j, "chat_delay_s", s.m_chat_delay_s);
+    if (s.m_chat_delay_s < 0 || s.m_chat_delay_s > 60) {
+        s.m_chat_delay_s = 0;
     }
     read(j, "proxy_enabled", s.m_proxy_enabled);
     read(j, "proxy_url", s.m_proxy_url);
@@ -229,7 +244,11 @@ settings_t deserialize(std::string_view text) {
     read(j, "pip_opacity", s.m_pip_opacity);
     s.m_pip_opacity = std::clamp(s.m_pip_opacity, 0.2f, 1.0f);
     read(j, "pip_always_on_top", s.m_pip_always_on_top);
-    read(j, "pip_hide_main", s.m_pip_hide_main);
+    // В версии 1 pip_hide_main по умолчанию был true и сохранялся в файл автоматически;
+    // с версии 2 основное окно в PiP остаётся видимым, пока пользователь не включит скрытие явно.
+    if (version >= 2) {
+        read(j, "pip_hide_main", s.m_pip_hide_main);
+    }
     read(j, "global_hotkeys", s.m_global_hotkeys);
     read(j, "ytdlp_path", s.m_ytdlp_path);
     read(j, "js_runtime_path", s.m_js_runtime_path);

@@ -24,6 +24,14 @@ void configure_pip_window(SDL_Window* window, bool always_on_top) {
     SDL_SetWindowAlwaysOnTop(window, always_on_top);
 }
 
+void set_pip_aspect_ratio(SDL_Window* window, float aspect) {
+    SDL_SetWindowAspectRatio(window, aspect, aspect);
+}
+
+window_cursor_t probe_window_cursor(SDL_Window*) {
+    return {cursor_state_t::unsupported, 0.0f, 0.0f};
+}
+
 bool set_window_on_top(SDL_Window* window, bool on_top) {
     if (!window_caps().m_always_on_top) {
         return false;

@@ -32,6 +32,23 @@ std::string platform_name();
 // полноэкранных приложений и на всех рабочих столах.
 void configure_pip_window(SDL_Window* window, bool always_on_top);
 
+// Фиксирует пропорции окна PiP. На macOS используется windowWillResize:toSize: вместо
+// NSWindow.contentAspectRatio, чтобы окно можно было тянуть не только за углы, но и за стороны.
+void set_pip_aspect_ratio(SDL_Window* window, float aspect);
+
+enum class cursor_state_t { unsupported, outside, inside };
+
+struct window_cursor_t {
+    cursor_state_t m_state = cursor_state_t::unsupported;
+    float m_x = 0.0f;
+    float m_y = 0.0f;
+};
+
+// Проверяет, находится ли курсор непосредственно над окном (не перекрыт другим окном),
+// и возвращает его координаты в логических точках окна. Нужно для PiP, когда приложение
+// не в фокусе или SDL потерял событие входа курсора.
+window_cursor_t probe_window_cursor(SDL_Window* window);
+
 // Отдельное окно эфира поверх остальных окон — только это окно (у каждого окна эфира своя настройка).
 // false — система не позволила (Wayland) или вызов не удался; окно остаётся как было.
 bool set_window_on_top(SDL_Window* window, bool on_top);

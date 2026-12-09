@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cfloat>
 #include <chrono>
 #include <cmath>
 #include <format>
@@ -94,7 +95,7 @@ void fit_window_to_aspect(SDL_Window* window, float aspect) {
     const double grow = std::max({1.0, min_w / new_w, min_h / new_h});
     const int nw = static_cast<int>(std::lround(new_w * grow));
     const int nh = static_cast<int>(std::lround(new_h * grow));
-    SDL_SetWindowAspectRatio(window, aspect, aspect);
+    platform::set_pip_aspect_ratio(window, aspect);
     SDL_SetWindowSize(window, nw, nh);
     if (!has_usable || !platform::window_caps().m_positioning) {
         return;
@@ -326,6 +327,7 @@ private:
     player::gl_video_output_t* tile_output(uint64_t watch) const;
     void open_pip();
     void close_pip();
+    void release_pip_mouse_buttons(SDL_MouseButtonFlags os_buttons_mask);
     void apply_pip_window();
     void apply_hotkeys();
     void restore_main_geometry();
@@ -465,9 +467,12 @@ private:
     window_t m_main;
     window_t m_pip;
     bool m_pip_open = false;
+    platform::window_cursor_t m_pip_probe;
     std::unique_ptr<ui::app_t> m_app;
     ui::main_ui_state_t m_main_state;
     ui::pip_ui_state_t m_pip_state;
+    uint64_t m_chat_revision = 0;
+    size_t m_chat_visible = 0;
     ui::video_target_t m_video;
     ui::video_target_t m_own_preview;
     uint64_t m_own_preview_serial = 0;
@@ -552,13 +557,10 @@ bool application_t::init() {
 
     m_data = platform::data_dir();
     m_resources = platform::resource_dir();
-    log::add_sink([file = std::make_shared<std::ofstream>(m_data / "pshonhub.log", std::ios::trunc)](const log::record_t& r) {
-        // Время UTC: по нему жалобу «пропал звук около часа ночи» можно сопоставить с журналом сервера.
-        const std::chrono::sys_time<std::chrono::milliseconds> at{std::chrono::milliseconds(r.m_time_ms)};
-        *file << std::format("{:%Y-%m-%d %H:%M:%S}Z ", at) << "[" << log::level_name(r.m_level) << "] " << r.m_channel
-              << ": " << r.m_text << "\n";
-        file->flush();
-    });
+    constexpr size_t k_keep_log_runs = 10;
+    if (auto run_log = log::open_run_log(m_data / "logs", "pshonhub", k_keep_log_runs); run_log.m_sink) {
+        log::add_sink(std::move(run_log.m_sink));
+    }
     log::info(k_log, "PshonHub {} on {}, data: {}", PH_APP_VERSION, platform::platform_name(), path_to_utf8(m_data));
 
     ui::app_t::paths_t paths{m_data, m_resources, m_data / "settings.json"};
@@ -743,19 +745,72 @@ void application_t::open_pip() {
     const bool keep_main =
         m_main_state.m_section == ui::room_section_t::streams &&
         (m_app->broadcast_layout().has_broadcast_tiles() || m_app->broadcast_layout().has_own_stream());
+    const int64_t now_ms = time::steady_ms();
     if (s.m_pip_hide_main && !keep_main) {
         SDL_HideWindow(m_main.m_window);
+    } else {
+        m_main.touch(now_ms);
     }
-    m_pip.touch(time::steady_ms());
+    m_pip_probe = {};
+    m_pip_state.m_hovered = false;
+    m_pip_state.m_controls_visible = false;
+    m_pip_state.m_controls_until_ms = 0;
+    m_pip_state.m_last_mouse = {-1, -1};
+    m_pip_state.m_controls_rect = {0, 0, 0, 0};
+    m_pip_state.m_top_rect = {0, 0, 0, 0};
+    m_pip_state.m_seek = {};
+    release_pip_mouse_buttons(0);
+    m_pip.touch(now_ms);
     m_video.clear_frame();
 }
 
+void application_t::release_pip_mouse_buttons(SDL_MouseButtonFlags os_buttons_mask) {
+    if (!m_pip.m_window || !m_pip.m_imgui) {
+        return;
+    }
+    ImGuiContext* prev = ImGui::GetCurrentContext();
+    ImGui::SetCurrentContext(m_pip.m_imgui);
+    const ImGuiIO& io = ImGui::GetIO();
+    struct button_map_t {
+        int m_imgui;
+        Uint8 m_sdl;
+        SDL_MouseButtonFlags m_mask;
+    };
+    static constexpr button_map_t k_buttons[] = {
+        {0, SDL_BUTTON_LEFT, SDL_BUTTON_LMASK},
+        {1, SDL_BUTTON_RIGHT, SDL_BUTTON_RMASK},
+        {2, SDL_BUTTON_MIDDLE, SDL_BUTTON_MMASK},
+        {3, SDL_BUTTON_X1, SDL_BUTTON_X1MASK},
+        {4, SDL_BUTTON_X2, SDL_BUTTON_X2MASK},
+    };
+    for (const auto& b : k_buttons) {
+        if (io.MouseDown[b.m_imgui] && (os_buttons_mask & b.m_mask) == 0) {
+            SDL_Event up{};
+            up.type = SDL_EVENT_MOUSE_BUTTON_UP;
+            up.button.windowID = m_pip.id();
+            up.button.button = b.m_sdl;
+            ImGui_ImplSDL3_ProcessEvent(&up);
+            m_pip.m_dirty = true;
+        }
+    }
+    ImGui::SetCurrentContext(prev);
+}
 
 void application_t::close_pip() {
     if (!m_pip_open) {
         return;
     }
     save_geometry();
+    release_pip_mouse_buttons(0);
+    if (m_pip.m_imgui) {
+        ImGuiContext* prev = ImGui::GetCurrentContext();
+        ImGui::SetCurrentContext(m_pip.m_imgui);
+        ImGui::GetIO().AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+        ImGui::SetCurrentContext(prev);
+    }
+    SDL_CaptureMouse(false);
+    m_pip_state = {};
+    m_pip_probe = {};
     SDL_HideWindow(m_pip.m_window);
     m_pip_open = false;
     m_main_state.m_in_pip = false;
@@ -795,6 +850,10 @@ void application_t::handle_requests(const ui::window_requests_t& r) {
     if (r.m_toggle_fullscreen) {
         const bool fs = (SDL_GetWindowFlags(m_main.m_window) & SDL_WINDOW_FULLSCREEN) != 0;
         SDL_SetWindowFullscreen(m_main.m_window, !fs);
+    } else if (r.m_exit_fullscreen) {
+        if ((SDL_GetWindowFlags(m_main.m_window) & SDL_WINDOW_FULLSCREEN) != 0) {
+            SDL_SetWindowFullscreen(m_main.m_window, false);
+        }
     }
     if (r.m_theme_changed) {
         std::vector<window_t*> windows{&m_main, &m_pip};
@@ -872,10 +931,28 @@ void application_t::process_event(const SDL_Event& e) {
         }
         return;
     }
-    // У отдельного окна эфира свой полноэкранный режим: интерфейс главного окна он не меняет.
-    if ((e.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN || e.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN) &&
-        target == &m_main) {
-        m_main_state.m_fullscreen = e.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN;
+    // Полноэкранный режим: у главного окна и у отдельных окон эфиров он свой.
+    if (e.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN || e.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN) {
+        const bool fs = e.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN;
+        if (target == &m_main) {
+            m_main_state.m_fullscreen = fs;
+            if (!fs) {
+                m_main_state.m_fullscreen_watch.reset();
+            } else if (!m_main_state.m_fullscreen_watch && m_main_state.m_section == ui::room_section_t::streams) {
+                const auto candidate = m_app->broadcast_layout().default_fullscreen_watch(m_main_state.m_hovered_watch);
+                if (candidate && m_app->broadcasts().find(*candidate)) {
+                    m_main_state.m_fullscreen_watch = candidate;
+                }
+            }
+        } else {
+            for (auto& [watch, dw] : m_detached) {
+                if (&dw.m_win == target) {
+                    dw.m_state.m_fullscreen = fs;
+                    dw.m_state.m_on_top = platform::window_on_top(dw.m_win.m_window);
+                    break;
+                }
+            }
+        }
     }
     if (e.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED || e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED) {
         ImGuiContext* prev = ImGui::GetCurrentContext();
@@ -1124,10 +1201,12 @@ void application_t::close_detached_window(uint64_t watch, std::string_view reaso
         return;
     }
     detached_window_t& dw = it->second;
-    SDL_Rect place{};
-    SDL_GetWindowPosition(dw.m_win.m_window, &place.x, &place.y);
-    SDL_GetWindowSize(dw.m_win.m_window, &place.w, &place.h);
-    m_detached_places[watch] = place;
+    if ((SDL_GetWindowFlags(dw.m_win.m_window) & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MINIMIZED)) == 0) {
+        SDL_Rect place{};
+        SDL_GetWindowPosition(dw.m_win.m_window, &place.x, &place.y);
+        SDL_GetWindowSize(dw.m_win.m_window, &place.w, &place.h);
+        m_detached_places[watch] = place;
+    }
     SDL_GL_MakeCurrent(m_main.m_window, m_gl);
     destroy_imgui(dw.m_win);
     ImGui::SetCurrentContext(m_main.m_imgui);
@@ -1170,6 +1249,14 @@ void application_t::render_detached(uint64_t watch, detached_window_t& dw) {
     } else {
         dw.m_request = tiles.begin()->second;
     }
+    if (requests.m_toggle_fullscreen) {
+        const bool fs = (SDL_GetWindowFlags(dw.m_win.m_window) & SDL_WINDOW_FULLSCREEN) != 0;
+        SDL_SetWindowFullscreen(dw.m_win.m_window, !fs);
+    } else if (requests.m_exit_fullscreen) {
+        if ((SDL_GetWindowFlags(dw.m_win.m_window) & SDL_WINDOW_FULLSCREEN) != 0) {
+            SDL_SetWindowFullscreen(dw.m_win.m_window, false);
+        }
+    }
     if (requests.m_set_on_top) {
         set_detached_on_top(dw, *requests.m_set_on_top);
     }
@@ -1181,7 +1268,8 @@ void application_t::update_own_preview() {
         const bool main_vis = m_main.visible();
         const bool running = live->state() != client::live_state_t::idle;
         const bool dialog_prev = main_vis && m_main_state.m_live_dialog_visible && m_main_state.m_live_dialog_preview;
-        const bool stage_prev = main_vis && running && m_main_state.m_section == ui::room_section_t::streams &&
+        const bool stage_prev = main_vis && running && !m_main_state.m_fullscreen &&
+                                m_main_state.m_section == ui::room_section_t::streams &&
                                 m_app->broadcast_layout().has_own_stream();
         if (!running && dialog_prev && !m_main_state.m_live_source.empty()) {
             live->set_dialog_preview(m_main_state.m_live_source, m_app->settings().m_live_cursor);
@@ -1264,6 +1352,10 @@ int application_t::compute_timeout_ms() {
     if (m_pip_open && m_pip_state.m_controls_visible) {
         timeout = std::min<int64_t>(timeout, std::max<int64_t>(16, m_pip_state.m_controls_until_ms - now_ms));
     }
+    // Если окно PiP открыто без фокуса или ОС потеряла события движения мыши, опрашиваем курсор.
+    if (m_pip_open && m_pip.visible() && !m_selftest) {
+        timeout = std::min<int64_t>(timeout, 100);
+    }
     // Время на экране обновляется дважды в секунду, если кадров видео нет (например, аудио).
     if (m_app->playback().room_playing()) {
         timeout = std::min<int64_t>(timeout, 500);
@@ -1341,6 +1433,14 @@ bool application_t::fixture_shot_ready(const std::string& path,
 
 void application_t::render_window(window_t& w, bool pip, const ui::video_frame_t& video) {
     begin_window_frame(w);
+    if (pip && !m_selftest) {
+        ImGuiIO& io = ImGui::GetIO();
+        if (m_pip_probe.m_state == platform::cursor_state_t::inside) {
+            io.AddMousePosEvent(m_pip_probe.m_x, m_pip_probe.m_y);
+        } else if (m_pip_probe.m_state == platform::cursor_state_t::outside && !ImGui::IsAnyMouseDown()) {
+            io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+        }
+    }
     if (!pip && m_selftest_pointer) {
         ImGuiIO& io = ImGui::GetIO();
         io.AddMousePosEvent(m_selftest_pointer->m_pos.x, m_selftest_pointer->m_pos.y);
@@ -1424,6 +1524,13 @@ void application_t::frame() {
         }
     }
     m_app->tick(now_us);
+    const uint64_t chat_rev = m_app->chat().revision();
+    const size_t chat_vis = m_app->chat().visible_count(now_ms);
+    if (chat_rev != m_chat_revision || chat_vis != m_chat_visible) {
+        m_chat_revision = chat_rev;
+        m_chat_visible = chat_vis;
+        m_main.m_dirty = true;
+    }
     if (m_selftest) {
         if (m_selftest->m_live_role.empty()) {
             selftest_step(now_ms);
@@ -1500,6 +1607,22 @@ void application_t::frame() {
     const bool animate_main = ui::main_needs_animation(*m_app, m_main_state);
     if (m_main.visible() && (m_main.due(now_ms) || animate_main || m_app->playback().room_playing())) {
         render_window(m_main, false, video);
+    }
+    if (m_pip_open && m_pip.visible() && !m_selftest) {
+        const auto probe = platform::probe_window_cursor(m_pip.m_window);
+        if (probe.m_state != platform::cursor_state_t::unsupported) {
+            release_pip_mouse_buttons(SDL_GetGlobalMouseState(nullptr, nullptr));
+            if (probe.m_state == platform::cursor_state_t::inside) {
+                if (m_pip_probe.m_state != platform::cursor_state_t::inside || probe.m_x != m_pip_probe.m_x ||
+                    probe.m_y != m_pip_probe.m_y) {
+                    m_pip.touch(now_ms);
+                }
+            } else if (m_pip_probe.m_state == platform::cursor_state_t::inside || m_pip_state.m_hovered ||
+                       m_pip_state.m_controls_visible) {
+                m_pip.touch(now_ms);
+            }
+            m_pip_probe = probe;
+        }
     }
     if (m_pip_open && m_pip.visible() &&
         (m_pip.m_dirty || m_pip.m_redraw_until_ms > now_ms || m_pip_state.m_controls_visible)) {
@@ -1721,6 +1844,10 @@ void application_t::selftest_step(int64_t now_ms) {
     case 5:
         if (m_screenshot_main.empty() && !m_pip_open) {
             open_pip();
+            if (!m_app->settings().m_pip_hide_main && !m_main.visible()) {
+                fail("main window was hidden when opening PiP");
+                break;
+            }
             t.m_step_at_ms = now_ms;
             log::info("selftest", "PiP opened");
         }
@@ -1733,6 +1860,9 @@ void application_t::selftest_step(int64_t now_ms) {
             m_pip_state.m_controls_until_ms = now_ms + 3000;
             m_pip_state.m_controls_visible = true;
             shot(true, "02-pip.png");
+            if (m_main.visible()) {
+                shot(false, "02a-main-in-pip.png");
+            }
             const double pos = st.position_now(time::steady_us());
             if (st.m_load_generation != t.m_generation) {
                 fail("stream was reloaded when switching to PiP");
@@ -1745,7 +1875,7 @@ void application_t::selftest_step(int64_t now_ms) {
         break;
     case 6:
         m_pip_state.m_force_controls = false;
-        if (elapsed > 600) {
+        if (elapsed > 600 && m_screenshot_main.empty() && m_screenshot_pip.empty()) {
             close_pip();
             next("PiP closed");
         }
@@ -1933,7 +2063,13 @@ void application_t::selftest_step(int64_t now_ms) {
                 break;
             }
             shot(false, "09-history.png");
-            next("history captured");
+            t.m_revision = m_app->room().room().m_playback.m_revision;
+            t.m_generation = st.m_load_generation;
+            log::info("selftest", "step 23: history captured");
+            t.m_report.push_back("history captured");
+            t.m_step = 62;
+            t.m_step_at_ms = now_ms;
+            m_main.m_dirty = true;
         }
         break;
     case 24:
@@ -2274,6 +2410,72 @@ void application_t::selftest_step(int64_t now_ms) {
         log::info("selftest", "{}", t.m_failed ? "RESULT: FAILED" : "RESULT: OK");
         m_exit_code = t.m_failed ? 1 : 0;
         m_running = false;
+        break;
+    case 62:
+        if (!m_screenshot_main.empty()) {
+            break;
+        }
+        if (!m_app->chat().active()) {
+            m_app->chat().set_test_feed(
+                std::vector<media::chat_message_t>{
+                    {"c1", "Streamer", "u1", 0xFF4444u, {media::chat_badge_t::broadcaster},
+                     "Привет всем на эфире!", false, ""},
+                    {"c2", "ModBlue", "u2", 0x0011AAu, {media::chat_badge_t::moderator},
+                     "Тёмно-синий ник должен хорошо читаться на тёмном фоне.", false, ""},
+                    {"c3", "Viewer", "u3", 0x33DD88u, {media::chat_badge_t::subscriber},
+                     "Очень длинное сообщение зрителя, которое должно аккуратно переноситься по ширине боковой "
+                     "панели без обрезки и наложения.",
+                     false, ""},
+                    {"c4", "Donor", "u4", 0xFFCC00u, {media::chat_badge_t::vip},
+                     "Спасибо за классный стрим!", true, "Super Chat · 100 ₽"},
+                    {"c5", "MutedUser", "u5", std::nullopt, {}, "это сообщение удалено", false, ""},
+                    {"c6", "Guest", "u6", std::nullopt, {}, "А здесь эмоут текстом: KEKW", false, ""},
+                },
+                client::chat_view_state_t::connected, "Twitch", {"c5"});
+            m_main_state.m_tab = ui::sidebar_tab_t::chat;
+            t.m_step_at_ms = now_ms;
+            m_main.m_dirty = true;
+            break;
+        }
+        if (elapsed > 500) {
+            if (!m_app->chat().active() || m_main_state.m_tab != ui::sidebar_tab_t::chat) {
+                fail("chat tab did not appear or was not selected");
+                break;
+            }
+            if (m_app->room().room().m_playback.m_revision != t.m_revision || st.m_load_generation != t.m_generation) {
+                fail("chat tab changed room playback");
+                break;
+            }
+            shot(false, "28-chat-tab.png");
+            next("chat tab captured");
+        }
+        break;
+    case 63:
+        if (!m_screenshot_main.empty()) {
+            break;
+        }
+        if (m_app->chat().active()) {
+            m_app->chat().set_test_feed(std::nullopt, client::chat_view_state_t::off);
+            t.m_step_at_ms = now_ms;
+            m_main.m_dirty = true;
+            break;
+        }
+        if (elapsed > 300) {
+            if (m_main_state.m_tab != ui::sidebar_tab_t::queue) {
+                fail("sidebar did not fall back to queue after chat closed");
+                break;
+            }
+            if (m_app->room().room().m_playback.m_revision != t.m_revision || st.m_load_generation != t.m_generation) {
+                fail("hiding chat tab changed room playback");
+                break;
+            }
+            shot(false, "29-chat-hidden.png");
+            log::info("selftest", "step 63: chat hidden captured");
+            t.m_report.push_back("chat hidden captured");
+            t.m_step = 24;
+            t.m_step_at_ms = now_ms;
+            m_main.m_dirty = true;
+        }
         break;
     case 61: {
         if (m_app->room().room().m_playback.m_revision != t.m_revision || st.m_load_generation != t.m_generation ||
@@ -4682,6 +4884,7 @@ void application_t::selftest_multi_step(int64_t now_ms) {
 }
 
 void application_t::shutdown() {
+    log::info(k_log, "shutting down");
     SDL_RemoveEventWatch(event_watch, this);
     g_pip_state = nullptr;
     if (m_app) {
@@ -4698,6 +4901,7 @@ void application_t::shutdown() {
         save_geometry();
         m_app->save_settings();
         m_app->install_update_on_exit();
+        m_app->prepare_shutdown();
     }
     if (m_hotkeys) {
         m_hotkeys->disable();
@@ -4737,6 +4941,7 @@ void application_t::shutdown() {
         SDL_DestroyWindow(m_main.m_window);
     }
     SDL_Quit();
+    log::info(k_log, "shutdown complete");
 }
 
 } // namespace

@@ -282,3 +282,60 @@ TEST_CASE("http client streams bodies above the buffered limit and rejects them 
     CHECK(response.error().m_code == errc_t::limit_exceeded);
     io.run_sync([&] { acceptor.close(); });
 }
+
+TEST_CASE("http bridge stop closes active tunnels") {
+    io_thread_t io;
+    tcp::acceptor silent_target(io.io(), tcp::endpoint(asio::ip::address_v4::loopback(), 0));
+    std::shared_ptr<tcp::socket> held;
+    asio::co_spawn(
+        io.io(),
+        [&]() -> asio::awaitable<void> {
+            auto [ec, socket] = co_await silent_target.async_accept(use_nothrow);
+            if (!ec) {
+                held = std::make_shared<tcp::socket>(std::move(socket));
+            }
+        },
+        asio::detached);
+
+    fake_socks_server_t socks(io.io());
+    net::socks_proxy_t proxy;
+    proxy.m_port = socks.port();
+    net::http_socks_bridge_t bridge(io.io(), proxy, "tok123");
+    const uint16_t port = bridge.start();
+    REQUIRE(port != 0);
+
+    namespace b64 = boost::beast::detail::base64;
+    std::string auth(b64::encoded_size(10), '\0');
+    auth.resize(b64::encode(auth.data(), "ph:tok123", 9));
+
+    auto client = run_coro(io.io(), net::tcp_connect("127.0.0.1", port, std::nullopt, std::chrono::seconds(5)));
+    REQUIRE(client);
+    const std::string head = "CONNECT 127.0.0.1:" + std::to_string(silent_target.local_endpoint().port()) +
+                             " HTTP/1.1\r\nProxy-Authorization: Basic " + auth + "\r\n\r\n";
+    const std::string established = "HTTP/1.1 200 Connection established\r\n\r\n";
+    CHECK(roundtrip(io.io(), *client, head, established.size()) == established);
+
+    // Чтение из туннеля блокируется (удалённая сторона молчит), пока bridge.stop() не закроет туннель.
+    const auto t0 = std::chrono::steady_clock::now();
+    std::promise<boost::system::error_code> read_done;
+    auto read_future = read_done.get_future();
+    std::array<char, 64> buf{};
+    asio::post(io.io(), [&] {
+        client->async_read_some(asio::buffer(buf),
+                                [&](const boost::system::error_code& ec, size_t) { read_done.set_value(ec); });
+    });
+    bridge.stop();
+    REQUIRE(read_future.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    CHECK(read_future.get());
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2));
+
+    io.run_sync([&] {
+        boost::system::error_code ec;
+        client->close(ec);
+        if (held) {
+            held->close(ec);
+            held.reset();
+        }
+        silent_target.close(ec);
+    });
+}

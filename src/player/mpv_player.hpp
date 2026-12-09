@@ -8,6 +8,7 @@
 #include <mutex>
 #include <string>
 #include <utility>
+#include <vector>
 
 struct mpv_handle;
 struct mpv_render_context;
@@ -72,6 +73,7 @@ public:
 
     // Сборка EDL-адреса из раздельных потоков (видео + аудио). Открыто для тестов.
     static std::string build_url(const media::playback_request_t& request);
+    static std::string build_stream_lavf_options(int64_t http_chunk_size);
 
 private:
     void command(std::initializer_list<const char*> args);
@@ -79,12 +81,15 @@ private:
     void set_flag(const char* name, bool value);
     void set_double(const char* name, double value);
     void note_network_error(const std::string& text);
+    void cancel_pipes();
     static int open_pipe(void* self, char* uri, mpv_stream_cb_info* info);
 
     // Потоки внутри процесса (playback_request_t::m_pipe) по номеру загрузки: mpv открывает их
     // по адресу phpipe://<номер> из своего потока демультиплексора.
     std::mutex m_pipes_mutex;
     std::map<uint64_t, std::shared_ptr<media::byte_pipe_t>> m_pipes;
+    // Уже открытые mpv пайпы — держим слабые ссылки, чтобы прервать чтение до mpv_render_context_free.
+    std::vector<std::weak_ptr<media::byte_pipe_t>> m_open_pipes;
 
     mpv_handle* m_mpv = nullptr;
     mpv_render_context* m_render = nullptr;
@@ -95,6 +100,7 @@ private:
     player_status_t m_status;
     std::vector<player_event_t> m_events;
     bool m_load_pending = false;
+    bool m_has_curl_max_request_size = false;
     bool m_last_error_forbidden = false;
     std::string m_last_error_log;
     // Серия сетевых ошибок во время воспроизведения (см. stream_failing).

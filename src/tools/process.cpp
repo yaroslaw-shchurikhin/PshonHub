@@ -40,22 +40,30 @@ struct hide_console_t {
 #endif
 
 void read_all(asio::readable_pipe& pipe, std::string& out, std::array<char, 16384>& buffer, size_t limit,
-              bool& overflow, const std::function<void()>& on_overflow) {
+              bool& overflow, const std::function<void()>& on_overflow, bool& self_done, const bool& other_done,
+              asio::steady_timer& drain_timer) {
     // limit передан по значению — захватываем копию, остальное живёт до конца io.run().
-    pipe.async_read_some(asio::buffer(buffer), [&pipe, &out, &buffer, limit, &overflow, &on_overflow](
-                                                   const boost::system::error_code& ec, size_t n) {
-        if (n > 0) {
-            if (out.size() + n > limit) {
-                overflow = true;
-                on_overflow();
-                return;
+    pipe.async_read_some(
+        asio::buffer(buffer), [&pipe, &out, &buffer, limit, &overflow, &on_overflow, &self_done, &other_done,
+                               &drain_timer](const boost::system::error_code& ec, size_t n) {
+            if (n > 0) {
+                if (out.size() + n > limit) {
+                    overflow = true;
+                    self_done = true;
+                    on_overflow();
+                    return;
+                }
+                out.append(buffer.data(), n);
             }
-            out.append(buffer.data(), n);
-        }
-        if (!ec) {
-            read_all(pipe, out, buffer, limit, overflow, on_overflow);
-        }
-    });
+            if (!ec) {
+                read_all(pipe, out, buffer, limit, overflow, on_overflow, self_done, other_done, drain_timer);
+            } else {
+                self_done = true;
+                if (other_done) {
+                    drain_timer.cancel();
+                }
+            }
+        });
 }
 
 } // namespace
@@ -95,16 +103,30 @@ result_t<process_result_t> run_process(const std::filesystem::path& executable, 
     bool overflow = false;
     bool timed_out = false;
     bool cancelled = false;
+    bool out_done = false;
+    bool err_done = false;
     std::array<char, 16384> out_buffer{};
     std::array<char, 16384> err_buffer{};
+    asio::steady_timer timer(io);
+    asio::steady_timer drain_timer(io);
+    const auto close_pipes = [&] {
+        boost::system::error_code ec;
+        out_pipe.close(ec);
+        err_pipe.close(ec);
+    };
     const std::function<void()> kill = [&] {
         boost::system::error_code ec;
         proc->terminate(ec);
+        // Закрываем пайпы сразу: дочерний процесс (например, yt-dlp) мог породить внука (deno),
+        // унаследовавшего дескрипторы — без закрытия async_read_some зависнет навечно.
+        close_pipes();
+        timer.cancel();
+        drain_timer.cancel();
     };
-    read_all(out_pipe, result.m_stdout, out_buffer, options.m_max_output, overflow, kill);
-    read_all(err_pipe, result.m_stderr, err_buffer, 1024 * 1024, overflow, kill);
+    read_all(out_pipe, result.m_stdout, out_buffer, options.m_max_output, overflow, kill, out_done, err_done,
+             drain_timer);
+    read_all(err_pipe, result.m_stderr, err_buffer, 1024 * 1024, overflow, kill, err_done, out_done, drain_timer);
 
-    asio::steady_timer timer(io);
     timer.expires_after(options.m_timeout);
     timer.async_wait([&](const boost::system::error_code& ec) {
         if (!ec) {
@@ -125,6 +147,20 @@ result_t<process_result_t> run_process(const std::filesystem::path& executable, 
     proc->async_wait([&](const boost::system::error_code& ec, int code) {
         exit_code = ec ? -1 : code;
         timer.cancel();
+        if (cancelled || timed_out || overflow) {
+            close_pipes();
+            drain_timer.cancel();
+            return;
+        }
+        if (!out_done || !err_done) {
+            // Если внук оставил пайпы открытыми после выхода дочернего процесса, не ждём его вечно.
+            drain_timer.expires_after(std::chrono::milliseconds(200));
+            drain_timer.async_wait([&](const boost::system::error_code& drain_ec) {
+                if (!drain_ec) {
+                    close_pipes();
+                }
+            });
+        }
     });
     io.run();
     subscription.reset();

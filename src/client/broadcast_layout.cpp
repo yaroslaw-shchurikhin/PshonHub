@@ -152,6 +152,45 @@ bool broadcast_layout_t::has_broadcast_tiles() const {
     return std::ranges::any_of(m_order, [](const tile_id_t& t) { return t.is_broadcast(); });
 }
 
+std::optional<uint64_t> broadcast_layout_t::default_fullscreen_watch(std::optional<uint64_t> hovered) const {
+    const auto has_broadcast = [&](uint64_t watch) { return contains(tile_id_t::broadcast(watch)); };
+    if (hovered && has_broadcast(*hovered)) {
+        return *hovered;
+    }
+    if (m_mode == broadcast_layout_mode_t::focus) {
+        if (const auto main = main_tile()) {
+            if (main->is_broadcast()) {
+                return main->m_watch;
+            }
+            if (main->is_shared()) {
+                return std::nullopt;
+            }
+        }
+    }
+    if (m_mode == broadcast_layout_mode_t::free) {
+        std::optional<uint64_t> best;
+        uint32_t best_z = 0;
+        for (const tile_id_t& id : m_order) {
+            if (!id.is_broadcast()) {
+                continue;
+            }
+            const auto* p = free_place(id);
+            const uint32_t z = p ? p->m_z : 0;
+            if (!best || z >= best_z) {
+                best = id.m_watch;
+                best_z = z;
+            }
+        }
+        return best;
+    }
+    for (const tile_id_t& id : m_order) {
+        if (id.is_broadcast()) {
+            return id.m_watch;
+        }
+    }
+    return std::nullopt;
+}
+
 void broadcast_layout_t::make_main(tile_id_t tile) {
     const auto it = std::ranges::find(m_order, tile);
     if (it == m_order.end()) {

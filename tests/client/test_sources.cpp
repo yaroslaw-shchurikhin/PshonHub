@@ -637,3 +637,96 @@ TEST_CASE("chapters from yt-dlp info are validated and sorted") {
     CHECK(parse_chapters(json::parse(R"({"chapters":[{"start_time":0,"end_time":10,"title":"x"}]})"), 10).empty());
     CHECK(parse_chapters(json::parse(R"({"chapters":"x"})"), 10).empty());
 }
+
+TEST_CASE("http_chunk_size is taken for direct streams, clamped, and wired to lavf") {
+    const auto make_info = [](json formats) {
+        return json{{"title", "Long video"}, {"duration", 360000}, {"live_status", "not_live"}, {"formats", std::move(formats)}};
+    };
+
+    // Берётся минимальный положительный размер чанка среди выбранных прямых потоков.
+    auto req = build_playback_request(
+        make_info(json::array({
+            {{"format_id", "244"},
+             {"url", "https://cdn/244"},
+             {"protocol", "https"},
+             {"vcodec", "vp9"},
+             {"acodec", "none"},
+             {"height", 480},
+             {"fps", 30},
+             {"tbr", 40},
+             {"downloader_options", {{"http_chunk_size", 10485760}}}},
+            {{"format_id", "140"},
+             {"url", "https://cdn/140"},
+             {"protocol", "https"},
+             {"vcodec", "none"},
+             {"acodec", "mp4a.40.2"},
+             {"abr", 128},
+             {"downloader_options", {{"http_chunk_size", 4194304}}}},
+        })),
+        {});
+    REQUIRE(req);
+    CHECK(req->m_http_chunk_size == 4194304);
+
+    // Ограничение диапазона [64 KiB, 64 MiB] и пропуск неположительных/отсутствующих значений.
+    req = build_playback_request(
+        make_info(json::array({
+            {{"format_id", "244"},
+             {"url", "https://cdn/244"},
+             {"protocol", "https"},
+             {"vcodec", "vp9"},
+             {"acodec", "none"},
+             {"height", 480},
+             {"fps", 30},
+             {"tbr", 40},
+             {"downloader_options", {{"http_chunk_size", 1024}}}},
+            {{"format_id", "140"},
+             {"url", "https://cdn/140"},
+             {"protocol", "https"},
+             {"vcodec", "none"},
+             {"acodec", "mp4a.40.2"},
+             {"abr", 128},
+             {"downloader_options", {{"http_chunk_size", 0}}}},
+        })),
+        {});
+    REQUIRE(req);
+    CHECK(req->m_http_chunk_size == 65536);
+
+    req = build_playback_request(
+        make_info(json::array({
+            {{"format_id", "18"},
+             {"url", "https://cdn/18"},
+             {"protocol", "http"},
+             {"vcodec", "avc1"},
+             {"acodec", "mp4a"},
+             {"height", 360},
+             {"fps", 30},
+             {"tbr", 500},
+             {"downloader_options", {{"http_chunk_size", 1e12}}}},
+        })),
+        {});
+    REQUIRE(req);
+    CHECK(req->m_http_chunk_size == 67108864);
+
+    // Для HLS размер чанка игнорируется.
+    req = build_playback_request(
+        make_info(json::array({
+            {{"format_id", "606"},
+             {"url", "https://cdn/606.m3u8"},
+             {"protocol", "m3u8_native"},
+             {"vcodec", "vp09"},
+             {"acodec", "mp4a"},
+             {"height", 480},
+             {"fps", 30},
+             {"tbr", 500},
+             {"downloader_options", {{"http_chunk_size", 10485760}}}},
+        })),
+        {});
+    REQUIRE(req);
+    CHECK(req->m_http_chunk_size == 0);
+
+    // Опции stream-lavf-o для mpv.
+    const std::string base = player::mpv_player_t::build_stream_lavf_options(0);
+    CHECK(base.find("request_size=") == std::string::npos);
+    CHECK(base.find("reconnect=1") != std::string::npos);
+    CHECK(player::mpv_player_t::build_stream_lavf_options(10485760) == base + ",request_size=10485760");
+}

@@ -1,17 +1,20 @@
 #include "net/http_client.hpp"
 #include "test_support.hpp"
 #include "tools/dependencies.hpp"
+#include "tools/process.hpp"
 #include "tools/zip_extract.hpp"
 
 #include <doctest/doctest.h>
 #include <zlib.h>
 
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace ph;
@@ -235,3 +238,34 @@ TEST_CASE("installing yt-dlp from the official release replaces the managed dire
     MESSAGE("yt-dlp " << status.m_version << " at " << status.m_path.string());
     fs::remove_all(managed);
 }
+
+#if !defined(_WIN32)
+TEST_CASE("run_process does not hang on grandchild holding inherited pipes") {
+    tools::process_options_t options;
+    options.m_timeout = std::chrono::seconds(10);
+    const auto t0 = std::chrono::steady_clock::now();
+    auto res = tools::run_process("/bin/sh", {"-c", "(sleep 5) >/dev/null 2>&1 & printf ok; sleep 5 &"}, options);
+    const auto elapsed = std::chrono::steady_clock::now() - t0;
+    REQUIRE(res);
+    CHECK(res->m_exit_code == 0);
+    CHECK(res->m_stdout == "ok");
+    CHECK(elapsed < std::chrono::seconds(2));
+}
+
+TEST_CASE("run_process cancellation does not hang when grandchild inherits pipes") {
+    cancel_source_t cancel;
+    tools::process_options_t options;
+    options.m_timeout = std::chrono::seconds(10);
+    options.m_cancel = cancel.token();
+    std::jthread killer([&cancel] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        cancel.cancel();
+    });
+    const auto t0 = std::chrono::steady_clock::now();
+    auto res = tools::run_process("/bin/sh", {"-c", "sleep 5 & sleep 5"}, options);
+    const auto elapsed = std::chrono::steady_clock::now() - t0;
+    REQUIRE_FALSE(res);
+    CHECK(res.error().m_code == errc_t::cancelled);
+    CHECK(elapsed < std::chrono::seconds(2));
+}
+#endif

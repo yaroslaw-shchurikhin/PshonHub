@@ -958,3 +958,43 @@ TEST_CASE("broadcast layout: own stream preview tile coexists with broadcasts an
     CHECK_FALSE(layout.has_own_stream());
     CHECK(layout.main_tile() == tile_id_t::broadcast(1));
 }
+
+TEST_CASE("broadcast layout: default fullscreen watch selects hovered, main, topmost, or first broadcast") {
+    using client::tile_id_t;
+    const client::tile_metrics_t metrics{.m_gap = 12, .m_header = 44, .m_min_w = 200, .m_min_h = 116, .m_grab = 36};
+    client::broadcast_layout_t layout;
+    CHECK_FALSE(layout.default_fullscreen_watch().has_value());
+
+    layout.add_shared();
+    layout.add_own_stream();
+    CHECK_FALSE(layout.default_fullscreen_watch().has_value());
+
+    layout.sync(std::vector<uint64_t>{10, 20});
+    CHECK(layout.default_fullscreen_watch() == 10);
+    CHECK(layout.default_fullscreen_watch(20) == 20);
+
+    // Главный кадр: выбранная плитка, если это эфир; при главном общем видео — nullopt; при главном своём — первый эфир.
+    layout.make_main(tile_id_t::broadcast(20));
+    CHECK(layout.default_fullscreen_watch() == 20);
+    CHECK(layout.default_fullscreen_watch(10) == 10);
+    layout.make_main(tile_id_t::shared_video());
+    CHECK_FALSE(layout.default_fullscreen_watch().has_value());
+    CHECK(layout.default_fullscreen_watch(10) == 10);
+    layout.make_main(tile_id_t::own_stream());
+    CHECK(layout.default_fullscreen_watch() == 20);
+
+    // Свободная раскладка: верхний (поднятый) эфир.
+    layout.m_mode = client::broadcast_layout_mode_t::free;
+    layout.ensure_free_places(1000, 600, metrics);
+    layout.raise(tile_id_t::broadcast(10));
+    CHECK(layout.default_fullscreen_watch() == 10);
+    layout.raise(tile_id_t::broadcast(20));
+    CHECK(layout.default_fullscreen_watch() == 20);
+    CHECK(layout.default_fullscreen_watch(10) == 10);
+
+    // Отсоединённый эфир не выбирается даже при переданном hovered.
+    CHECK(layout.detach(tile_id_t::broadcast(20)));
+    CHECK(layout.default_fullscreen_watch(20) == 10);
+    CHECK(layout.detach(tile_id_t::broadcast(10)));
+    CHECK_FALSE(layout.default_fullscreen_watch(10).has_value());
+}

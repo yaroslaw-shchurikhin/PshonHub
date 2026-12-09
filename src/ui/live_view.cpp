@@ -247,9 +247,9 @@ namespace {
 constexpr const char* k_streams_list = "Эфиры комнаты###streams_list";
 
 #if PH_HAVE_LIVE
-// Список «В эфире» поверх сцены: эфиры комнаты, что из них открыто у себя, и их действия. Каждое
-// действие — по id эфира через app_t::run_stream_action; «Показать всем» меняет очередь всей комнаты.
-void draw_streams_list(app_t& app) {
+// Единая карточка эфира для хаба на пустой сцене и оверлей-панели «Все эфиры».
+void draw_stream_card(app_t& app, const protocol::stream_info_t& s, const std::optional<std::string>& room_stream,
+                      float width, bool in_drawer) {
     auto& room = app.room();
     const palette_t& p = palette();
     auto* live = app.live();
@@ -257,97 +257,215 @@ void draw_streams_list(app_t& app) {
         return;
     }
     using client::stream_action_t;
-    const float width = ImGui::GetContentRegionAvail().x;
+    const bool own = s.m_owner == room.member_id();
+    const auto* watch = app.broadcasts().find_stream(s.m_id);
+    const bool on_stage = (own && app.broadcast_layout().has_own_stream()) ||
+                          (watch && !app.broadcast_layout().detached(client::tile_id_t::broadcast(watch->id())));
+    const bool detached = watch && app.broadcast_layout().detached(client::tile_id_t::broadcast(watch->id()));
+    const bool shown_all = room_stream && *room_stream == s.m_id;
+
+    const float pad = scaled(tok::space_md);
     const float gap = scaled(tok::space_sm);
-    ImGui::PushTextWrapPos(0);
-    const auto& streams = room.streams();
-    push_role(text_role_t::body_strong);
-    ImGui::TextUnformatted("Эфиры комнаты");
-    ImGui::PopFont();
-    if (streams.empty()) {
-        text_meta("Сейчас никто не транслирует");
-    }
-    const auto* current = room.current_item();
-    const auto room_stream = current ? protocol::parse_live_locator(current->m_locator) : std::nullopt;
-    for (const auto& s : streams) {
-        ImGui::PushID(s.m_id.c_str());
-        const ImVec2 row = ImGui::GetCursorScreenPos();
-        ImGui::GetWindowDrawList()->AddRectFilled(row, ImVec2(row.x + width, row.y + scaled(tok::line)), color(p.m_border));
-        ImGui::Dummy(ImVec2(0, scaled(tok::space_xs)));
-        const bool own = s.m_owner == room.member_id();
+    const float btn_h = scaled(tok::stream_card_btn_h);
+    const float menu_sz = scaled(tok::stream_card_btn_h);
+    const ImVec4 card_bg = in_drawer ? p.m_elevated : panel_color();
+    const ImVec4 card_border = (on_stage || detached) ? p.m_accent : p.m_border;
+
+    ImGui::PushID(s.m_id.c_str());
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, card_bg);
+    ImGui::PushStyleColor(ImGuiCol_Border, card_border);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, scaled(tok::radius_lg));
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, scaled(tok::line));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad, pad));
+
+    const ImGuiChildFlags cflags = ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_NavFlattened;
+    if (ImGui::BeginChild("##stream_card", ImVec2(width, 0), cflags, ImGuiWindowFlags_NoScrollbar)) {
+        const float inner_w = ImGui::GetContentRegionAvail().x;
+        const auto show_all_st = app.stream_action_state(stream_action_t::show_to_all, s.m_id);
+        const auto stop_st = app.stream_action_state(stream_action_t::stop, s.m_id);
+        const bool has_menu = show_all_st.m_visible || stop_st.m_visible;
+
+        // Шапка: красная точка, название и меню вторичных действий «⋯».
+        const float title_max = std::max(scaled(tok::row_text_min_w),
+                                         inner_w - scaled(tok::dot_r) * 2 - gap - (has_menu ? menu_sz + gap : 0.0f));
         push_role(text_role_t::body_strong);
         status_dot(color(p.m_danger));
         ImGui::SameLine(0, gap);
-        text_ellipsis(s.m_name, ImGui::GetContentRegionAvail().x);
+        text_ellipsis(s.m_name, title_max);
         ImGui::PopFont();
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() - ImGui::GetStyle().ItemSpacing.y + scaled(tok::space_hair));
-        std::string status = std::format("{} · {}", own ? std::string("ваш эфир") : member_name(app, s.m_owner),
-                                         viewers_text(s.m_viewers.size()));
-        // Что уже открыто у себя: на сцене или в отдельном окне.
-        std::string where;
-        if (own && app.broadcast_layout().has_own_stream()) {
-            where = "Открыт предпросмотр на сцене";
-        } else if (app.stream_action_state(stream_action_t::stop_watching, s.m_id).m_visible) {
-            const auto* watch = app.broadcasts().find_stream(s.m_id);
-            where = watch && app.broadcast_layout().detached(client::tile_id_t::broadcast(watch->id()))
-                        ? "Открыт у вас в отдельном окне"
-                        : "Открыт у вас на сцене";
+
+        if (has_menu) {
+            ImGui::SameLine(0, gap);
+            ImGui::SetCursorPosX(pad + inner_w - menu_sz);
+            if (menu_button("##card_menu", "Ещё действия",
+                            {.m_size = tok::stream_card_btn_h, .m_icon = tok::icon_sm})) {
+                if (show_all_st.m_visible) {
+                    if (ImGui::MenuItem("Показать всем", nullptr, shown_all, show_all_st.m_enabled)) {
+                        app.run_stream_action(stream_action_t::show_to_all, s.m_id);
+                    }
+                    if (show_all_st.m_reason && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                        ImGui::SetTooltip("%s", show_all_st.m_reason);
+                    }
+                }
+                if (stop_st.m_visible) {
+                    if (ImGui::MenuItem("Остановить эфир", nullptr, false, stop_st.m_enabled)) {
+                        app.run_stream_action(stream_action_t::stop, s.m_id);
+                    }
+                    if (stop_st.m_reason && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                        ImGui::SetTooltip("%s", stop_st.m_reason);
+                    }
+                }
+                ImGui::EndPopup();
+            }
         }
-        if (room_stream == s.m_id) {
-            where += where.empty() ? "Показывается всем" : " · показывается всем";
+
+        // Метаданные: автор, зрители и параметры потока.
+        std::string info = std::format("{} · {}", own ? std::string("ваш эфир") : member_name(app, s.m_owner),
+                                       viewers_text(s.m_viewers.size()));
+        if (const std::string meta = stream_meta(s); !meta.empty()) {
+            info += " · " + meta;
         }
-        text_meta(status);
-        if (!where.empty()) {
-            ImGui::SetCursorPosY(ImGui::GetCursorPosY() - ImGui::GetStyle().ItemSpacing.y + scaled(tok::space_hair));
-            push_role(text_role_t::meta);
-            ImGui::TextUnformatted(where.c_str());
+        push_role(text_role_t::meta);
+        ImGui::PushStyleColor(ImGuiCol_Text, p.m_text_dim);
+        text_ellipsis(info, inner_w);
+        ImGui::PopStyleColor();
+        ImGui::PopFont();
+
+        // Компактные бейджи состояния.
+        std::vector<std::pair<std::string, bool>> badges;
+        if (on_stage) {
+            badges.emplace_back(own ? "Предпросмотр на сцене" : "На сцене", true);
+        } else if (detached) {
+            badges.emplace_back("В отдельном окне", true);
+        }
+        if (shown_all) {
+            badges.emplace_back("Показывается всем", false);
+        }
+        if (!badges.empty()) {
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            push_role(text_role_t::tab);
+            const float bh = ImGui::GetTextLineHeight() + scaled(tok::space_xs);
+            for (size_t i = 0; i < badges.size(); ++i) {
+                if (i > 0) {
+                    ImGui::SameLine(0, scaled(tok::space_xs));
+                }
+                const auto& [label, is_accent] = badges[i];
+                const float bw = ImGui::CalcTextSize(label.c_str()).x + scaled(tok::space_sm) * 2;
+                const ImVec2 bmin = ImGui::GetCursorScreenPos();
+                const ImVec2 bmax(bmin.x + bw, bmin.y + bh);
+                dl->AddRectFilled(bmin, bmax, color(is_accent ? p.m_accent : p.m_border, is_accent ? 0.16f : 0.45f),
+                                  scaled(tok::radius_sm));
+                dl->AddText(ImVec2(bmin.x + scaled(tok::space_sm), bmin.y + scaled(tok::space_hair)),
+                            color(is_accent ? p.m_accent : p.m_text_dim), label.c_str());
+                ImGui::Dummy(ImVec2(bw, bh));
+            }
             ImGui::PopFont();
         }
-        if (const std::string meta = stream_meta(s); !meta.empty()) {
-            ImGui::SetCursorPosY(ImGui::GetCursorPosY() - ImGui::GetStyle().ItemSpacing.y + scaled(tok::space_hair));
-            text_meta(meta);
-        }
-        // Кнопки в ряд, перенос — если ряд не помещается. Каждое действие — по id этого эфира.
-        float x = 0;
-        const auto row_button = [&](const char* label, const char* tooltip, bool enabled, auto&& on_click) {
-            const float w = ImGui::CalcTextSize(label).x + ImGui::GetStyle().FramePadding.x * 2;
-            if (x > 0 && x + gap + w <= width) {
-                ImGui::SameLine(0, gap);
-                x += gap + w;
-            } else {
-                x = w;
-            }
-            ImGui::BeginDisabled(!enabled);
-            if (ImGui::Button(label)) {
-                on_click();
-            }
-            ImGui::EndDisabled();
-            if (tooltip) {
-                ImGui::SetItemTooltip("%s", tooltip);
-            }
-        };
-        const auto action_button = [&](stream_action_t action, const char* label, const char* tooltip) {
-            const auto st = app.stream_action_state(action, s.m_id);
-            if (!st.m_visible) {
-                return;
-            }
-            row_button(label, st.m_reason ? st.m_reason : tooltip, st.m_enabled,
-                       [&] { app.run_stream_action(action, s.m_id); });
-        };
+
+        ImGui::Dummy(ImVec2(0, scaled(tok::space_xs)));
+
+        // Нижний ряд основных действий.
         if (own && live->state() != client::live_state_t::idle) {
             const bool shown = app.broadcast_layout().has_own_stream();
-            row_button(shown ? "Скрыть предпросмотр" : "Показать у себя",
-                       shown ? "Убрать предпросмотр своего эфира со сцены. Эфир продолжится"
-                             : "Показать локальный предпросмотр своего эфира на сцене",
-                       true, [&] { shown ? app.remove_own_stream_tile() : app.add_own_stream_tile(); });
+            const float primary_w = inner_w;
+            if (ImGui::Button(shown ? "Скрыть предпросмотр" : "Показать предпросмотр", ImVec2(primary_w, btn_h))) {
+                shown ? app.remove_own_stream_tile() : app.add_own_stream_tile();
+            }
+        } else if (on_stage && watch) {
+            const float detach_w = btn_h;
+            const float main_w = std::max(scaled(tok::button_w), inner_w - detach_w - gap);
+            if (ImGui::Button("Не смотреть", ImVec2(main_w, btn_h))) {
+                app.run_stream_action(stream_action_t::stop_watching, s.m_id);
+            }
+            ImGui::SameLine(0, gap);
+            if (icon_button("##detach", icon_t::detach,
+                            {.m_size = tok::stream_card_btn_h, .m_icon = tok::icon_sm,
+                             .m_tooltip = "Вынести в отдельное окно"})) {
+                app.detach_broadcast(watch->id());
+            }
+        } else if (detached && watch) {
+            const float close_w = ImGui::CalcTextSize("Закрыть").x + scaled(tok::space_md) * 2;
+            const float main_w = std::max(scaled(tok::button_w), inner_w - close_w - gap);
+            if (accent_button("Вернуть на сцену", ImVec2(main_w, btn_h))) {
+                app.return_broadcast(watch->id());
+            }
+            ImGui::SameLine(0, gap);
+            if (ImGui::Button("Закрыть", ImVec2(close_w, btn_h))) {
+                app.run_stream_action(stream_action_t::stop_watching, s.m_id);
+            }
+        } else {
+            const auto watch_st = app.stream_action_state(stream_action_t::watch_here, s.m_id);
+            if (watch_st.m_visible) {
+                const float detach_w = btn_h;
+                const float main_w = std::max(scaled(tok::button_w), inner_w - detach_w - gap);
+                if (accent_button("Смотреть", ImVec2(main_w, btn_h), watch_st.m_enabled)) {
+                    app.run_stream_action(stream_action_t::watch_here, s.m_id);
+                }
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                    ImGui::SetTooltip("%s", watch_st.m_reason
+                                                ? watch_st.m_reason
+                                                : "Открыть на сцене (до двух эфиров). Комната продолжает без вас");
+                }
+                ImGui::SameLine(0, gap);
+                if (icon_button("##open_detached", icon_t::detach,
+                                {.m_size = tok::stream_card_btn_h, .m_icon = tok::icon_sm,
+                                 .m_tooltip = "Открыть в отдельном окне",
+                                 .m_disabled_tooltip = watch_st.m_reason,
+                                 .m_disabled = !watch_st.m_enabled})) {
+                    app.open_stream_detached(s.m_id);
+                }
+            }
         }
-        action_button(stream_action_t::watch_here, "Смотреть у себя",
-                      "Открыть на сцене этого раздела (до двух эфиров). Комната продолжает без вас");
-        action_button(stream_action_t::stop_watching, "Не смотреть", "Закрыть этот эфир у себя");
-        action_button(stream_action_t::show_to_all, "Показать всем", "Добавить в очередь комнаты и включить у всех");
-        action_button(stream_action_t::stop, "Остановить", "Остановить чужую трансляцию (владелец комнаты)");
-        ImGui::Dummy(ImVec2(0, scaled(tok::space_xs)));
-        ImGui::PopID();
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleVar(3);
+    ImGui::PopStyleColor(2);
+    ImGui::PopID();
+}
+
+// Оверлей-панель «Все эфиры» поверх сцены справа: не меняет размер плиток и текстур плееров (ADR 0029).
+void draw_streams_list(app_t& app) {
+    auto& room = app.room();
+    const palette_t& p = palette();
+    auto* live = app.live();
+    if (!live) {
+        return;
+    }
+    const float width = ImGui::GetContentRegionAvail().x;
+    const auto& streams = room.streams();
+
+    // Шапка панели с кнопкой закрытия (заголовок выровнен по вертикальному центру кнопки).
+    const float close_sz = scaled(tok::stream_card_btn_h);
+    const float header_y = ImGui::GetCursorPosY();
+    const float title_off = std::floor((close_sz - ImGui::GetTextLineHeight()) * 0.5f);
+    ImGui::SetCursorPosY(header_y + title_off);
+    push_role(text_role_t::body_strong);
+    ImGui::TextUnformatted("Все эфиры комнаты");
+    ImGui::PopFont();
+    ImGui::SameLine(0, scaled(tok::space_sm));
+    ImGui::SetCursorPosY(header_y + title_off);
+    text_meta(std::format("{}", streams.size()));
+    ImGui::SameLine(0, 0);
+    ImGui::SetCursorPos(ImVec2(ImGui::GetStyle().WindowPadding.x + width - close_sz, header_y));
+    if (icon_button("##close_streams_drawer", icon_t::close,
+                    {.m_size = tok::stream_card_btn_h, .m_icon = tok::icon_sm, .m_tooltip = "Закрыть (Esc)"})) {
+        ImGui::CloseCurrentPopup();
+    }
+
+    const ImVec2 sep = ImGui::GetCursorScreenPos();
+    ImGui::GetWindowDrawList()->AddRectFilled(sep, ImVec2(sep.x + width, sep.y + scaled(tok::line)), color(p.m_border));
+    ImGui::Dummy(ImVec2(0, scaled(tok::space_sm)));
+
+    ImGui::PushTextWrapPos(0);
+    if (streams.empty()) {
+        text_meta("Сейчас никто не транслирует");
+    } else {
+        const auto* current = room.current_item();
+        const auto room_stream = current ? protocol::parse_live_locator(current->m_locator) : std::nullopt;
+        for (const auto& s : streams) {
+            draw_stream_card(app, s, room_stream, width, true);
+            ImGui::Dummy(ImVec2(0, scaled(tok::space_xs)));
+        }
     }
 
     if (live->state() == client::live_state_t::live && app.settings().m_show_diagnostics &&
@@ -464,7 +582,7 @@ void draw_streams_toolbar(app_t& app, main_ui_state_t& state, float width) {
         o.m_tooltip = "Эфиры комнаты: смотреть у себя, показать всем";
         return o;
     };
-    const auto streams_label = [&](bool full) { return full ? std::format("В эфире · {}", count) : std::format("{}", count); };
+    const auto streams_label = [&](bool full) { return full ? std::format("Все эфиры · {}", count) : std::format("{}", count); };
     const bool shared = layout.has_shared();
     icon_text_button_options_t shared_opts{.m_icon = icon_t::film,
                                            .m_tooltip = shared ? "Убрать общее видео со своей сцены. Комната продолжает"
@@ -593,16 +711,18 @@ void draw_streams_toolbar(app_t& app, main_ui_state_t& state, float width) {
     }
     ImGui::PopFont();
 
-    // Список «В эфире» — поверх сцены, по правому краю ряда: сцена и её кадры не сдвигаются.
+    // Оверлей-панель «Все эфиры» — справа поверх сцены на всю её высоту: плитки и текстуры не сдвигаются.
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
-    const float margin = scaled(tok::dialog_margin);
+    const float margin = scaled(tok::space_sm);
     const float list_w = std::min(scaled(tok::streams_list_w), viewport->WorkSize.x - margin * 2);
-    const float list_max_h = std::max(btn * 3, viewport->WorkPos.y + viewport->WorkSize.y - list_top - margin);
+    const float list_h = std::max(btn * 4, viewport->WorkPos.y + viewport->WorkSize.y - list_top - margin);
     ImGui::SetNextWindowPos(ImVec2(origin_screen.x + width, list_top), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
-    ImGui::SetNextWindowSizeConstraints(ImVec2(list_w, 0), ImVec2(list_w, list_max_h));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(list_w, std::min(list_h, btn * 5)), ImVec2(list_w, list_h));
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, palette().m_panel);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(scaled(tok::space_md), scaled(tok::space_md)));
     const bool list_open = ImGui::BeginPopup(k_streams_list);
     ImGui::PopStyleVar();
+    ImGui::PopStyleColor();
     state.m_streams_list_visible = list_open;
     if (list_open) {
 #if PH_HAVE_LIVE
@@ -620,76 +740,139 @@ void draw_streams_toolbar(app_t& app, main_ui_state_t& state, float width) {
 
 void draw_streams_stage_empty(app_t& app, main_ui_state_t& state, ImVec2 min, ImVec2 max) {
     auto& room = app.room();
-    const ImVec2 center((min.x + max.x) * 0.5f, (min.y + max.y) * 0.5f);
-    std::string text;
-    const char* button = nullptr;
-    bool accent = false;
-    room_section_t go_to = state.m_section;
-    bool open_live = false;
-    bool open_list = false;
-    bool show_own = false;
-    const auto* current = room.current_item();
-    const auto room_stream = current ? protocol::parse_live_locator(current->m_locator) : std::nullopt;
-    const bool any_foreign = std::ranges::any_of(room.streams(), [&](const auto& s) { return s.m_owner != room.member_id(); });
-    if (!app.broadcast_layout().m_detached.empty()) {
-        // Эфиры у себя есть, но все — в отдельных окнах; комната в «Смотреть вместе» идёт как обычно.
-        text = "Ваши эфиры открыты в отдельных окнах. Вернуть эфир сюда — кнопкой в его окне";
-    } else if (room_stream && room.stream(*room_stream)) {
-        text = std::format("Комната смотрит эфир «{}»", current->m_title);
-        button = "Смотреть вместе";
-        go_to = room_section_t::watch;
-    } else if (any_foreign) {
-        text = "Откройте эфир в списке «В эфире», чтобы смотреть его у себя. Комната продолжит без вас";
-        button = "Открыть список";
-        open_list = true;
-    } else if (!room.streams().empty()) {
-        text = "Ваш эфир идёт. Его видят те, кто открыл его у себя, или все, если показать его комнате";
-#if PH_HAVE_LIVE
-        if (app.live() && app.live()->state() != client::live_state_t::idle) {
-            button = "Показать свой эфир";
-            show_own = true;
+    const palette_t& p = palette();
+    const float pad = scaled(tok::space_lg);
+    const float gap = scaled(tok::space_md);
+    const float stage_w = std::max(1.0f, max.x - min.x);
+    const float stage_h = std::max(1.0f, max.y - min.y);
+
+    ImGui::SetCursorScreenPos(min);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad, pad));
+    if (ImGui::BeginChild("##streams_hub", ImVec2(stage_w, stage_h),
+                          ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_NavFlattened,
+                          ImGuiWindowFlags_NoBackground)) {
+        const float avail_w = ImGui::GetContentRegionAvail().x;
+        const auto* current = room.current_item();
+        const auto room_stream = current ? protocol::parse_live_locator(current->m_locator) : std::nullopt;
+
+        // Верхняя плашка текущего видео комнаты (если что-то выбрано в «Смотреть вместе»).
+        if (current) {
+            const bool playing = !room.room().m_playback.m_timeline.m_paused;
+            const std::string title = current->m_title.empty() ? current->m_locator : current->m_title;
+            const float btn_h = scaled(tok::stream_card_btn_h);
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, panel_color());
+            ImGui::PushStyleColor(ImGuiCol_Border, p.m_border);
+            ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, scaled(tok::radius_lg));
+            ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, scaled(tok::line));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(scaled(tok::space_md), scaled(tok::space_sm) + scaled(tok::space_hair)));
+            if (ImGui::BeginChild("##hub_room_banner", ImVec2(avail_w, 0),
+                                  ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_NavFlattened,
+                                  ImGuiWindowFlags_NoScrollbar)) {
+                const float bw = ImGui::GetContentRegionAvail().x;
+                const float go_w = ImGui::CalcTextSize("Перейти").x + scaled(tok::space_md) * 2;
+                const float add_w = ImGui::CalcTextSize("На сцену").x + scaled(tok::space_md) * 2;
+                const float actions_w = go_w + scaled(tok::space_sm) + add_w;
+                const float icon_box = scaled(tok::stream_card_btn_h);
+                const float text_max = std::max(scaled(tok::row_text_min_w), bw - icon_box - actions_w - gap * 2);
+
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                const ImVec2 ib_min = ImGui::GetCursorScreenPos();
+                const ImVec2 ib_max(ib_min.x + icon_box, ib_min.y + icon_box);
+                dl->AddRectFilled(ib_min, ib_max, color(playing ? p.m_accent : p.m_border, playing ? 0.16f : 0.4f),
+                                  scaled(tok::radius_md));
+                const float isz = scaled(tok::icon_sm);
+                draw_icon(dl, playing ? icon_t::play : icon_t::pause,
+                          ImVec2(ib_min.x + (icon_box - isz) * 0.5f, ib_min.y + (icon_box - isz) * 0.5f), isz,
+                          color(playing ? p.m_accent : p.m_text_dim));
+                ImGui::Dummy(ImVec2(icon_box, icon_box));
+
+                ImGui::SameLine(0, scaled(tok::space_md));
+                ImGui::BeginGroup();
+                text_meta(playing ? "Сейчас в «Смотреть вместе» · играет" : "Сейчас в «Смотреть вместе» · на паузе");
+                push_role(text_role_t::body_strong);
+                text_ellipsis(title, text_max);
+                ImGui::PopFont();
+                ImGui::EndGroup();
+
+                ImGui::SameLine(0, gap);
+                ImGui::SetCursorPosX(ImGui::GetStyle().WindowPadding.x + bw - actions_w);
+                if (ImGui::Button("Перейти", ImVec2(go_w, btn_h))) {
+                    state.m_section = room_section_t::watch;
+                }
+                ImGui::SameLine(0, scaled(tok::space_sm));
+                if (ImGui::Button("На сцену", ImVec2(add_w, btn_h))) {
+                    app.add_shared_tile();
+                }
+            }
+            ImGui::EndChild();
+            ImGui::PopStyleVar(3);
+            ImGui::PopStyleColor(2);
+            ImGui::Dummy(ImVec2(0, scaled(tok::space_md)));
         }
-#endif
-    } else {
-        text = "Сейчас никто не транслирует";
+
+        const auto& streams = room.streams();
+        if (!streams.empty()) {
+            push_role(text_role_t::section);
+            ImGui::TextUnformatted("Сейчас в эфире");
+            ImGui::PopFont();
+            ImGui::SameLine(0, scaled(tok::space_sm));
+            text_meta(std::format("{} · выберите эфир, чтобы открыть на сцене", streams.size()));
+            ImGui::Dummy(ImVec2(0, scaled(tok::space_xs)));
+
+            // Адаптивная сетка карточек (1–3 колонки по ширине сцены).
+            const int cols = std::clamp(static_cast<int>((avail_w + gap) / (scaled(tok::stream_card_min_w) + gap)), 1, 3);
+            const float card_w = std::floor((avail_w - gap * static_cast<float>(cols - 1)) / static_cast<float>(cols));
 #if PH_HAVE_LIVE
-        if (room.can_stream() && app.live() && app.live()->state() == client::live_state_t::idle) {
-            button = "Начать свой эфир";
-            accent = true;
-            open_live = true;
-        }
+            for (size_t i = 0; i < streams.size(); ++i) {
+                if (i % static_cast<size_t>(cols) != 0) {
+                    ImGui::SameLine(0, gap);
+                } else if (i > 0) {
+                    ImGui::Dummy(ImVec2(0, scaled(tok::space_xs)));
+                }
+                draw_stream_card(app, streams[i], room_stream, card_w, false);
+            }
+#else
+            text_dim("Эта сборка PshonHub собрана без трансляций.");
 #endif
-    }
-    const float wrap = std::min(max.x - min.x - scaled(tok::space_3xl), scaled(tok::placeholder_wrap));
-    const ImVec2 ts = ImGui::CalcTextSize(text.c_str(), nullptr, false, wrap);
-    const float button_h = button ? ImGui::GetFrameHeight() + scaled(tok::space_md) : 0.0f;
-    const float top = center.y - (ts.y + button_h) * 0.5f;
-    ImGui::SetCursorScreenPos(ImVec2(center.x - ts.x * 0.5f, top));
-    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrap);
-    ImGui::PushStyleColor(ImGuiCol_Text, palette().m_text_dim);
-    ImGui::TextWrapped("%s", text.c_str());
-    ImGui::PopStyleColor();
-    ImGui::PopTextWrapPos();
-    if (button) {
-        const float w = std::max(scaled(tok::button_w), ImGui::CalcTextSize(button).x + ImGui::GetStyle().FramePadding.x * 2);
-        ImGui::SetCursorScreenPos(ImVec2(center.x - w * 0.5f, top + ts.y + scaled(tok::space_md)));
-        const bool clicked = accent ? accent_button(button, ImVec2(w, 0)) : ImGui::Button(button, ImVec2(w, 0));
-        if (clicked) {
-            // Только навигация, предпросмотр, диалог или список: эфир и воспроизведение комнаты не меняются.
-            if (show_own) {
-                app.add_own_stream_tile();
-            } else {
-                state.m_section = go_to;
-                state.m_live_open = open_live;
-                state.m_streams_list_open = open_list;
+        } else {
+            // Эфиров нет — аккуратная заглушка по центру оставшегося места.
+            const float rest_h = ImGui::GetContentRegionAvail().y;
+            const std::string text = "Сейчас никто не транслирует";
+            const bool can_start =
+#if PH_HAVE_LIVE
+                room.can_stream() && app.live() && app.live()->state() == client::live_state_t::idle;
+#else
+                false;
+#endif
+            const float button_h = can_start ? ImGui::GetFrameHeight() + scaled(tok::space_md) : 0.0f;
+            const float block_h = ImGui::GetTextLineHeight() + button_h;
+            if (rest_h > block_h) {
+                ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (rest_h - block_h) * 0.45f);
+            }
+            const float tw = ImGui::CalcTextSize(text.c_str()).x;
+            ImGui::SetCursorPosX(pad + std::max(0.0f, (avail_w - tw) * 0.5f));
+            ImGui::PushStyleColor(ImGuiCol_Text, p.m_text_dim);
+            ImGui::TextUnformatted(text.c_str());
+            ImGui::PopStyleColor();
+            if (can_start) {
+                ImGui::Dummy(ImVec2(0, scaled(tok::space_sm)));
+                const char* label = "Начать свой эфир";
+                const float bw = std::max(scaled(tok::button_w),
+                                          ImGui::CalcTextSize(label).x + ImGui::GetStyle().FramePadding.x * 2);
+                ImGui::SetCursorPosX(pad + std::max(0.0f, (avail_w - bw) * 0.5f));
+                if (accent_button(label, ImVec2(bw, 0))) {
+                    state.m_live_open = true;
+                }
             }
         }
     }
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
 }
 
 namespace {
 
-enum class tile_action_t { none, toggle_main, remove, detach, toggle_pip, hide_own, toggle_on_top, return_to_room };
+enum class tile_action_t { none, toggle_main, remove, detach, fullscreen, toggle_pip, hide_own, toggle_on_top, return_to_room };
 
 struct rect_t {
     ImVec2 m_min;
@@ -779,6 +962,8 @@ public:
 
     // false — кадр «щелчка-пробуждения»: кнопки в этом кадре не выводятся.
     bool interactive() const { return m_interactive; }
+    bool controls_hovered() const { return m_controls_hovered || m_held; }
+    void wake() { m_state.m_awake_until_ms = std::max(m_state.m_awake_until_ms, m_now_ms + idle_ms()); }
     // После каждого элемента управления: наведение, нажатие и клавиатурный фокус держат управление видимым.
     void track_item() {
         m_controls_hovered = m_controls_hovered || ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled);
@@ -1228,6 +1413,46 @@ void toggle_main(app_t& app, client::tile_id_t id, bool is_main) {
     }
 }
 
+void toggle_watch_sound(app_t& app, const client::broadcast_watch_t& watch) {
+    if (watch.muted()) {
+        app.broadcasts().set_muted(watch.id(), false);
+    } else if (app.settings().m_muted) {
+        app.toggle_mute();
+    } else {
+        app.broadcasts().set_muted(watch.id(), true);
+    }
+}
+
+void adjust_watch_volume(app_t& app, const client::broadcast_watch_t& watch, double delta) {
+    constexpr double k_max_vol = 130.0;
+    app.broadcasts().set_watch_volume(watch.id(), std::clamp(watch.volume() + delta, 0.0, k_max_vol));
+}
+
+void handle_broadcast_shortcuts(app_t& app, const client::broadcast_watch_t& watch, bool fullscreen,
+                                video_overlay_t& overlay, window_requests_t& requests) {
+    if (ImGui::GetIO().WantTextInput || ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
+        return;
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_F, false)) {
+        requests.m_toggle_fullscreen = true;
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) && fullscreen) {
+        requests.m_toggle_fullscreen = true;
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_M, false)) {
+        toggle_watch_sound(app, watch);
+        overlay.wake();
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_UpArrow)) {
+        adjust_watch_volume(app, watch, 5.0);
+        overlay.wake();
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_DownArrow)) {
+        adjust_watch_volume(app, watch, -5.0);
+        overlay.wake();
+    }
+}
+
 } // namespace
 
 client::tile_metrics_t broadcast_tile_metrics() {
@@ -1244,6 +1469,7 @@ void draw_broadcast_stage(app_t& app, main_ui_state_t& state, const video_frame_
                           window_requests_t& requests) {
     const palette_t& p = palette();
     auto& layout = app.broadcast_layout();
+    state.m_hovered_watch.reset();
     const client::tile_metrics_t metrics = broadcast_tile_metrics();
     const bool free = layout.m_mode == client::broadcast_layout_mode_t::free;
     const int64_t now_ms = time::steady_ms();
@@ -1328,6 +1554,9 @@ void draw_broadcast_stage(app_t& app, main_ui_state_t& state, const video_frame_
         }
 
         const bool is_main = tile.m_main && layout.m_mode == client::broadcast_layout_mode_t::focus;
+        if (watch && ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)) {
+            state.m_hovered_watch = watch->id();
+        }
         const float rounding = scaled(tok::radius_md);
         const rect_t picture = draw_picture({.m_fill = free, .m_rounding = rounding});
         if (free) {
@@ -1357,6 +1586,8 @@ void draw_broadcast_stage(app_t& app, main_ui_state_t& state, const video_frame_
             buttons.push_back({"Открыть в отдельном окне###tile_detach", icon_t::detach,
                                "Открыть эфир в отдельном окне. Просмотр продолжается без переподключения",
                                tile_action_t::detach});
+            buttons.push_back({"Во весь экран###tile_fullscreen", icon_t::fullscreen,
+                               "Во весь экран (двойной щелчок или F)", tile_action_t::fullscreen});
         } else if (is_own) {
             buttons.push_back({"Скрыть предпросмотр###tile_hide_own", icon_t::close,
                                "Скрыть предпросмотр своего эфира со сцены. Эфир продолжится", tile_action_t::hide_own});
@@ -1386,15 +1617,15 @@ void draw_broadcast_stage(app_t& app, main_ui_state_t& state, const video_frame_
             }
         }
         overlay.finish(requests);
+        const bool dbl_fullscreen =
+            watch && !state.m_tile_drag &&
+            ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) &&
+            ImGui::IsMouseHoveringRect(picture.m_min, picture.m_max, false) &&
+            ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) &&
+            !overlay.controls_hovered() && !ImGui::IsAnyItemHovered() && !ImGui::IsAnyItemActive();
         if (result.m_toggle_sound) {
             if (watch) {
-                if (watch->muted()) {
-                    app.broadcasts().set_muted(watch->id(), false);
-                } else if (app.settings().m_muted) {
-                    app.toggle_mute();
-                } else {
-                    app.broadcasts().set_muted(watch->id(), true);
-                }
+                toggle_watch_sound(app, *watch);
             } else if (is_shared) {
                 if (app.room_muted()) {
                     app.toggle_mute();
@@ -1420,9 +1651,19 @@ void draw_broadcast_stage(app_t& app, main_ui_state_t& state, const video_frame_
                 app.detach_broadcast(watch->id());
             }
             break;
+        case tile_action_t::fullscreen:
+            if (watch) {
+                state.m_fullscreen_watch = watch->id();
+                requests.m_toggle_fullscreen = true;
+            }
+            break;
         case tile_action_t::toggle_on_top:
         case tile_action_t::return_to_room:
         case tile_action_t::none: break;
+        }
+        if (dbl_fullscreen && result.m_action != tile_action_t::fullscreen) {
+            state.m_fullscreen_watch = watch->id();
+            requests.m_toggle_fullscreen = true;
         }
         if (result.m_grabbed || resize_grabbed) {
             drag = main_ui_state_t::tile_drag_t{.m_tile = tile.m_id,
@@ -1478,6 +1719,60 @@ void draw_broadcast_stage(app_t& app, main_ui_state_t& state, const video_frame_
     ImGui::Dummy(size);
 }
 
+void draw_broadcast_fullscreen(app_t& app, main_ui_state_t& state, uint64_t watch_id, window_requests_t& requests) {
+    const ImVec2 size = ImGui::GetContentRegionAvail();
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, palette().m_video_bg);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::BeginChild("##broadcast_fullscreen", size, ImGuiChildFlags_NavFlattened,
+                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor();
+    if (const auto* watch = app.broadcasts().find(watch_id)) {
+        const ImVec2 min = ImGui::GetWindowPos();
+        const rect_t box{min, ImVec2(min.x + size.x, min.y + size.y)};
+        const auto it = state.m_tile_frames.find(watch_id);
+        draw_watch_picture(app, it == state.m_tile_frames.end() ? nullptr : &it->second, *watch, box,
+                           {.m_fill = true, .m_rounding = 0.0f}, requests);
+        const tile_info_t info = broadcast_info(app, *watch);
+        auto& overlay_state = state.m_tile_overlays[client::tile_id_t::broadcast(watch_id)];
+        ImGui::PushID(static_cast<int>(watch->id()));
+        video_overlay_t overlay(overlay_state, box, time::steady_ms());
+        draw_video_label(box, info.m_title, info.m_muted, false,
+                         overlay_state.m_alpha > 0.0f ? info.m_tooltip : std::string{});
+        const overlay_volume_t vol{watch->volume(), app.settings().m_muted || watch->muted(), info.m_subject};
+        const overlay_button_t buttons[] = {
+            {"Выйти из полноэкранного режима###tile_fullscreen", icon_t::exit_fullscreen,
+             "Выйти из полноэкранного режима (F, Esc)", tile_action_t::fullscreen},
+        };
+        const auto result = draw_overlay_controls(overlay, box, buttons, false, false, vol);
+        handle_broadcast_shortcuts(app, *watch, true, overlay, requests);
+        overlay.finish(requests);
+        const bool dbl_exit =
+            ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) &&
+            ImGui::IsMouseHoveringRect(box.m_min, box.m_max, false) &&
+            ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) &&
+            !overlay.controls_hovered() && !ImGui::IsAnyItemHovered() && !ImGui::IsAnyItemActive();
+        if (overlay_state.m_alpha <= 0.0f && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId) &&
+            ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows)) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_None);
+        }
+        if (result.m_toggle_sound) {
+            toggle_watch_sound(app, *watch);
+        }
+        if (result.m_volume) {
+            app.broadcasts().set_watch_volume(watch->id(), *result.m_volume);
+        }
+        if (result.m_action == tile_action_t::fullscreen || dbl_exit) {
+            requests.m_toggle_fullscreen = true;
+        }
+        ImGui::SetCursorScreenPos(box.m_min);
+        ImGui::Dummy(size);
+        ImGui::PopID();
+    }
+    ImGui::EndChild();
+}
+
 void draw_detached_window(app_t& app, detached_ui_state_t& state, window_requests_t& requests) {
     set_backdrop_active(false); // признак общий для окон: главное окно выставляет его заново в своём кадре
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
@@ -1499,34 +1794,50 @@ void draw_detached_window(app_t& app, detached_ui_state_t& state, window_request
         ImGui::PushID(static_cast<int>(watch->id()));
         const rect_t box{viewport->Pos, ImVec2(viewport->Pos.x + viewport->Size.x, viewport->Pos.y + viewport->Size.y)};
         const rect_t picture = draw_watch_picture(app, &state.m_frame, *watch, box, {.m_fill = true}, requests);
-        draw_video_label(picture, info.m_title, info.m_muted, false, info.m_tooltip);
+        if (!state.m_fullscreen) {
+            draw_video_label(picture, info.m_title, info.m_muted, false, info.m_tooltip);
+        }
         video_overlay_t overlay(state.m_overlay, box, time::steady_ms());
+        if (state.m_fullscreen) {
+            draw_video_label(box, info.m_title, info.m_muted, false,
+                             state.m_overlay.m_alpha > 0.0f ? info.m_tooltip : std::string{});
+        }
         overlay_button_t pin{state.m_on_top ? "Не держать поверх остальных###tile_on_top" : "Поверх остальных###tile_on_top",
                              icon_t::pin,
                              state.m_on_top ? "Окно поверх остальных. Нажмите, чтобы снять" : "Показать это окно поверх остальных",
                              tile_action_t::toggle_on_top};
         pin.m_active = state.m_on_top;
-        pin.m_disabled = state.m_on_top_unsupported.empty() ? nullptr : state.m_on_top_unsupported.c_str();
+        pin.m_disabled = !state.m_on_top_unsupported.empty() ? state.m_on_top_unsupported.c_str()
+                         : state.m_fullscreen               ? "Недоступно в полноэкранном режиме"
+                                                            : nullptr;
         const overlay_volume_t vol{watch->volume(), app.settings().m_muted || watch->muted(), info.m_subject};
         const overlay_button_t buttons[] = {
             pin,
             {"Вернуть в комнату###tile_return", icon_t::return_to_room, "Вернуть эфир на сцену «Эфиров», на прежнее место",
              tile_action_t::return_to_room},
+            {state.m_fullscreen ? "Выйти из полноэкранного режима###tile_fullscreen" : "Во весь экран###tile_fullscreen",
+             state.m_fullscreen ? icon_t::exit_fullscreen : icon_t::fullscreen,
+             state.m_fullscreen ? "Выйти из полноэкранного режима (F, Esc)" : "Во весь экран (двойной щелчок или F)",
+             tile_action_t::fullscreen},
         };
         const auto result = draw_overlay_controls(overlay, box, buttons, false, false, vol);
+        handle_broadcast_shortcuts(app, *watch, state.m_fullscreen, overlay, requests);
         overlay.finish(requests);
+        const bool dbl_fullscreen =
+            ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) &&
+            ImGui::IsMouseHoveringRect(box.m_min, box.m_max, false) &&
+            ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) &&
+            !overlay.controls_hovered() && !ImGui::IsAnyItemHovered() && !ImGui::IsAnyItemActive();
+        if (state.m_fullscreen && state.m_overlay.m_alpha <= 0.0f && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId) &&
+            ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows)) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_None);
+        }
         ImGui::SetCursorScreenPos(box.m_min);
         ImGui::Dummy(viewport->Size);
         ImGui::PopID();
         // Действия — после кадра: возврат меняет только раскладку, окно закрывает оконный слой.
         if (result.m_toggle_sound) {
-            if (watch->muted()) {
-                app.broadcasts().set_muted(watch->id(), false);
-            } else if (app.settings().m_muted) {
-                app.toggle_mute();
-            } else {
-                app.broadcasts().set_muted(watch->id(), true);
-            }
+            toggle_watch_sound(app, *watch);
         }
         if (result.m_volume) {
             app.broadcasts().set_watch_volume(watch->id(), *result.m_volume);
@@ -1534,7 +1845,11 @@ void draw_detached_window(app_t& app, detached_ui_state_t& state, window_request
         switch (result.m_action) {
         case tile_action_t::toggle_on_top: requests.m_set_on_top = !state.m_on_top; break;
         case tile_action_t::return_to_room: app.return_broadcast(state.m_watch); break;
+        case tile_action_t::fullscreen: requests.m_toggle_fullscreen = true; break;
         default: break;
+        }
+        if (dbl_fullscreen && result.m_action != tile_action_t::fullscreen) {
+            requests.m_toggle_fullscreen = true;
         }
     }
     ImGui::End();

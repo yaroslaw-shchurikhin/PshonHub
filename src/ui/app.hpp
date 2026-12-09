@@ -3,15 +3,18 @@
 #include "client/asset_service.hpp"
 #include "client/broadcast_layout.hpp"
 #include "client/broadcast_watches.hpp"
+#include "client/chat_service.hpp"
 #if PH_HAVE_LIVE
 #include "client/live_service.hpp"
 #endif
 #include "client/media_service.hpp"
 #include "client/playback_controller.hpp"
+#include "client/room_activity.hpp"
 #include "client/room_client.hpp"
 #include "client/stream_actions.hpp"
 #include "client/watch_history.hpp"
 #include "config/settings.hpp"
+#include "core/cancel.hpp"
 #include "core/task_queue.hpp"
 #include "core/worker_pool.hpp"
 #include "net/http_bridge.hpp"
@@ -37,12 +40,36 @@
 
 namespace ph::ui {
 
-enum class toast_level_t { info, success, warning, error };
+enum class toast_level_t { info, success, warning, error, live };
+
+enum class toast_action_kind_t {
+    none,
+    watch_stream,      // перейти в «Эфиры» и открыть эфир на сцене
+    detach_stream,     // открыть эфир в отдельном окне, не меняя вкладку
+    open_streams_list, // перейти в «Эфиры» и открыть панель «Все эфиры»
+    go_to_watch,       // перейти в «Смотреть вместе»
+    add_shared_tile,   // добавить плитку «Общее видео» на сцену «Эфиров»
+};
+
+struct toast_action_t {
+    std::string m_label;
+    toast_action_kind_t m_kind = toast_action_kind_t::none;
+    std::string m_target; // id эфира для действий над эфиром
+    bool m_primary = false;
+};
 
 struct toast_t {
+    uint64_t m_id = 0;
     std::string m_text;
+    std::string m_subtitle;
+    std::string m_compact_text; // одна строка для полноэкранного режима
+    std::string m_dedup_key;    // если задан — заменяет предыдущий тост с тем же ключом
     toast_level_t m_level = toast_level_t::info;
-    int64_t m_until_ms = 0;
+    bool m_activity = false;    // событийное уведомление (учитывает настройки)
+    std::vector<toast_action_t> m_actions;
+    int64_t m_duration_ms = 4500;
+    int64_t m_remaining_ms = 4500;
+    bool m_hovered = false;
 };
 
 struct search_state_t {
@@ -86,6 +113,7 @@ public:
     app_t(paths_t paths, std::function<void()> wakeup, bool null_audio = false);
     ~app_t();
 
+    void prepare_shutdown();
     void tick(int64_t now_us);
     int64_t next_wakeup_ms(int64_t now_us) const;
 
@@ -97,6 +125,8 @@ public:
     client::playback_controller_t& playback() { return *m_playback; }
     player::mpv_player_t& player() { return *m_player; }
     client::media_service_t& media() { return *m_media; }
+    client::chat_service_t& chat() { return *m_chat; }
+    const client::chat_service_t& chat() const { return *m_chat; }
 #if PH_HAVE_LIVE
     client::live_service_t* live() { return m_live.get(); }
 #endif
@@ -145,6 +175,8 @@ public:
     bool detach_broadcast(uint64_t watch);
     bool return_broadcast(uint64_t watch);
     void close_detached(uint64_t watch);
+    // Открыть чужой эфир сразу в отдельном окне (или вынести уже открытый), не меняя вкладку.
+    bool open_stream_detached(const std::string& stream_id);
     thumbnail_cache_t& thumbnails() { return *m_thumbnails; }
     const paths_t& paths() const { return m_paths; }
 
@@ -157,6 +189,7 @@ public:
     void resume_recent(const config::recent_room_t& recent);
     std::string invite_link() const;
     const std::vector<protocol::room_summary_t>& public_rooms() const { return m_public_rooms; }
+    bool public_rooms_loaded() const { return m_public_rooms_loaded; }
     bool connecting_for_join() const { return m_pending_join.has_value(); }
 
     // Очередь и поиск
@@ -198,9 +231,14 @@ public:
     void upload_background_url(const std::string& url);
     void apply_background(const protocol::background_t& background);
 
-    // Уведомления
+    // Уведомления и индикация активности комнаты
     void notify(std::string text, toast_level_t level = toast_level_t::info);
+    void notify_toast(toast_t toast);
+    void dismiss_toast(uint64_t id);
     std::deque<toast_t>& toasts() { return m_toasts; }
+    const client::room_activity_t& activity() const { return m_activity; }
+    void set_activity_context(const client::room_activity_context_t& ctx);
+    void note_local_watch_action();
 
     std::string mpv_version() const;
 
@@ -222,6 +260,7 @@ private:
     // Плеер комнаты следует за раскладкой и просмотрами: в фоне ли он, какие эфиры уступает плиткам,
     // выключен ли его звук. Вызывается после каждого изменения и на каждом шаге.
     void update_room_presence(int64_t now_us);
+    void update_room_activity(int64_t now_ms);
     void restore_broadcast_layout();
     void apply_room_audio();
     void add_instantly(const std::string& input, media_item_t placeholder, std::string_view mode);
@@ -249,6 +288,8 @@ private:
     std::unique_ptr<tools::dependency_manager_t> m_deps;
     std::shared_ptr<tools::ytdlp_t> m_ytdlp;
     media::source_registry_t m_registry;
+    media::chat_registry_t m_chats;
+    std::unique_ptr<client::chat_service_t> m_chat;
     std::unique_ptr<player::mpv_player_t> m_player;
     player::mpv_config_t m_mpv_config;
     std::unique_ptr<client::media_service_t> m_media;
@@ -275,9 +316,14 @@ private:
     };
     std::optional<pending_join_t> m_pending_join;
     std::vector<protocol::room_summary_t> m_public_rooms;
+    bool m_public_rooms_loaded = false;
     search_state_t m_search;
     deps_state_t m_deps_state;
     std::deque<toast_t> m_toasts;
+    uint64_t m_next_toast_id = 1;
+    int64_t m_last_toast_tick_ms = 0;
+    client::room_activity_t m_activity;
+    client::room_activity_context_t m_activity_ctx;
     struct pending_add_t {
         uint64_t m_id = 0;
         std::shared_ptr<cancel_source_t> m_cancel;
@@ -302,6 +348,8 @@ private:
     void save_history();
     uint64_t m_next_add = 1;
     std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
+    cancel_source_t m_shutdown_cancel;
+    bool m_shutdown_prepared = false;
 
     struct update_proxy_t {
         std::mutex m_mutex;

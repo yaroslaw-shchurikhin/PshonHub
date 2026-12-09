@@ -45,15 +45,17 @@ void draw_pip_window(app_t& app, pip_ui_state_t& state, const video_frame_t& fra
     // Показ элементов управления при движении мыши внутри окна.
     const ImGuiIO& io = ImGui::GetIO();
     const int64_t now_ms = time::steady_ms();
-    // ChildWindows обязателен: над нижней панелью (дочернее окно) родитель иначе «не под мышью»,
-    // и панель пряталась бы и появлялась через кадр.
-    const bool inside = state.m_force_controls || (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
-                        io.MousePos.x >= min.x && io.MousePos.y >= min.y && io.MousePos.x < max.x && io.MousePos.y < max.y);
-    if (inside && (io.MousePos.x != state.m_last_mouse.x || io.MousePos.y != state.m_last_mouse.y)) {
+    // Положение курсора проверяется напрямую по границам окна: IsWindowHovered() может вернуть false
+    // в первом кадре после изменения размера, при «чужом» зажатии кнопки или несинхронизированном hover.
+    const bool inside = state.m_force_controls ||
+                        (ImGui::IsMousePosValid(&io.MousePos) && io.MousePos.x >= min.x && io.MousePos.y >= min.y &&
+                         io.MousePos.x < max.x && io.MousePos.y < max.y);
+    const bool moved = io.MousePos.x != state.m_last_mouse.x || io.MousePos.y != state.m_last_mouse.y;
+    if (inside && (!state.m_hovered || moved)) {
         state.m_controls_until_ms = now_ms + k_hide_after_ms;
     }
     state.m_last_mouse = io.MousePos;
-    const bool show = state.m_force_controls || (inside && (now_ms < state.m_controls_until_ms || ImGui::IsAnyItemActive()));
+    const bool show = state.m_force_controls || ImGui::IsAnyItemActive() || (inside && now_ms < state.m_controls_until_ms);
     state.m_controls_visible = show;
     state.m_hovered = inside;
 

@@ -194,6 +194,21 @@ sequenceDiagram
   раздела — `main_ui_state_t::m_watch` (`ui::watch_layout_t`): только состояние интерфейса этого
   клиента. Плеер, поток, позиция и комната не меняются; раздел «Эфиры» эту раскладку не читает.
 
+## Чат эфиров
+
+Решение — [ADR 0032](adr/0032-stream-chat.md). Чат площадки только для чтения, через сервер не идёт.
+
+- **Слои:** `src/media/chat.hpp` (`chat_provider_t`, `chat_session_t`, `chat_registry_t`) →
+  провайдеры `src/sources/{twitch,youtube,kick}/*_chat.{hpp,cpp}`, зарегистрированные в
+  `app::register_chats` → `client::chat_service_t` (`src/client/chat_service.{hpp,cpp}`) →
+  вкладка «Чат» (`draw_chat_tab` в `src/ui/main_view.cpp`).
+- **Потоки:** сетевые сессии работают асинхронно на `net_thread_t` (`io_context` и `http_client_t`,
+  никогда `get_blocking`) и передают сообщения, удаления и смену состояния в GUI-поток через
+  `task_queue_t`. Устаревшие события отсекаются по поколению сессии.
+- **Задержка:** `app_t::tick` передаёт в `chat_service_t::set_delay_ms` сумму ручной добавки из
+  настроек (0–60 с) и отставания плеера от живого края при перемотке (ADR 0031). До созревания
+  очередного сообщения цикл ожидания получает точный таймаут через `chat_service_t::next_wakeup_ms`.
+
 ## Вывод видео и PiP
 
 mpv рендерит кадр через Render API в FBO с текстурой, а окна рисуют эту текстуру средствами ImGui.

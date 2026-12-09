@@ -74,6 +74,8 @@ inline constexpr float icon_stroke = 2.0f;    // в единицах сетки
 inline constexpr float icon_digits = 9.0f;    // «10» в иконках перемотки, в единицах сетки
 inline constexpr float icon = 20.0f;
 inline constexpr float icon_sm = 16.0f;
+inline constexpr float icon_xs = 12.0f; // мини-иконка состояния на вкладках и карточках
+inline constexpr float chat_badge = 14.0f;
 
 // Элементы управления
 inline constexpr float control_h = 36.0f;     // кнопки, поля, кнопки-иконки
@@ -112,7 +114,9 @@ inline constexpr float tile_free_min_video_h = 72.0f; // свободная ра
 inline constexpr float tile_grab_min = 48.0f;  // видимая часть верхней полосы, за которую плитку можно взять
 inline constexpr float tile_resize_handle = 28.0f; // ручка размера в углу кадра плитки (иконка 16)
 inline constexpr float thumb_strip_w = 144.0f; // миниатюра под главным кадром (16:9 → 81), уже — если не помещаются
-inline constexpr float streams_list_w = 380.0f; // список «В эфире» поверх сцены
+inline constexpr float streams_list_w = 400.0f; // оверлей-панель «Все эфиры» поверх сцены
+inline constexpr float stream_card_min_w = 296.0f; // карточка эфира в хабе на пустой сцене
+inline constexpr float stream_card_btn_h = 32.0f;  // кнопка действия внутри карточки эфира
 // Отдельное окно эфира (точки окна ОС): ширина по умолчанию, минимум (кнопки полосы управления и кадр)
 // и отступ от края рабочей области экрана при первом открытии.
 inline constexpr float detached_w = 640.0f;
@@ -148,6 +152,10 @@ inline constexpr float preview_h = 144.0f;
 
 // Уведомления
 inline constexpr float toast_w = 360.0f;
+inline constexpr float toast_compact_max_w = 460.0f;
+inline constexpr float toast_btn_h = 28.0f;
+inline constexpr float toast_close = 24.0f;
+inline constexpr float toast_bar_h = 2.0f;
 inline constexpr float toast_bottom = 24.0f;
 
 // Полоса перемотки
@@ -200,6 +208,8 @@ const fonts_t& fonts();
 ImU32 color(const ImVec4& c, float alpha = 1.0f);
 // Непрозрачное смешение цветов палитры (t = 0 — a, t = 1 — b).
 ImVec4 mix(const ImVec4& a, const ImVec4& b, float t);
+// Приводит цвет ника с площадки к читаемому на фоне текущей темы.
+ImVec4 readable_name_color(uint32_t rgb, const palette_t& p);
 float scaled(float value);
 
 // Фон комнаты активен: панели становятся полупрозрачными (только для текущего кадра окна).

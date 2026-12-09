@@ -3,6 +3,7 @@
 #include "core/log.hpp"
 #include "core/paths.hpp"
 
+#include <SDL3/SDL_properties.h>
 #include <SDL3/SDL_stdinc.h>
 #include <SDL3/SDL_system.h>
 #include <SDL3/SDL_video.h>
@@ -14,6 +15,37 @@ namespace ph::platform {
 void configure_pip_window(SDL_Window* window, bool always_on_top) {
     // На Windows SDL_SetWindowAlwaysOnTop (HWND_TOPMOST) достаточно.
     SDL_SetWindowAlwaysOnTop(window, always_on_top);
+}
+
+void set_pip_aspect_ratio(SDL_Window* window, float aspect) {
+    SDL_SetWindowAspectRatio(window, aspect, aspect);
+}
+
+window_cursor_t probe_window_cursor(SDL_Window* window) {
+    if (!window) {
+        return {cursor_state_t::outside, 0.0f, 0.0f};
+    }
+    const SDL_PropertiesID props = SDL_GetWindowProperties(window);
+    HWND hwnd = static_cast<HWND>(SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+    POINT pt{};
+    if (!hwnd || !GetCursorPos(&pt)) {
+        return {cursor_state_t::outside, 0.0f, 0.0f};
+    }
+    HWND under = WindowFromPoint(pt);
+    if (!under || GetAncestor(under, GA_ROOT) != hwnd) {
+        return {cursor_state_t::outside, 0.0f, 0.0f};
+    }
+    RECT client{};
+    if (!GetClientRect(hwnd, &client) || !ScreenToClient(hwnd, &pt) || pt.x < 0 || pt.y < 0 || pt.x >= client.right ||
+        pt.y >= client.bottom) {
+        return {cursor_state_t::outside, 0.0f, 0.0f};
+    }
+    int win_w = 0;
+    int win_h = 0;
+    SDL_GetWindowSize(window, &win_w, &win_h);
+    const float sx = client.right > 0 && win_w > 0 ? static_cast<float>(win_w) / static_cast<float>(client.right) : 1.0f;
+    const float sy = client.bottom > 0 && win_h > 0 ? static_cast<float>(win_h) / static_cast<float>(client.bottom) : 1.0f;
+    return {cursor_state_t::inside, static_cast<float>(pt.x) * sx, static_cast<float>(pt.y) * sy};
 }
 
 bool set_window_on_top(SDL_Window* window, bool on_top) {

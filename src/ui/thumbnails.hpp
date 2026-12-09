@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/cancel.hpp"
 #include "core/task_queue.hpp"
 #include "core/worker_pool.hpp"
 #include "net/http_client.hpp"
@@ -30,6 +31,7 @@ public:
 
     // Возвращает готовую миниатюру или nullptr (загрузка запускается при первом обращении).
     const thumbnail_t* get(const std::string& url);
+    void cancel();
     void clear();
 
 private:
@@ -53,6 +55,7 @@ private:
     std::list<std::string> m_lru;
     std::list<std::string> m_waiting;
     int m_in_flight = 0;
+    cancel_source_t m_cancel;
     std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
 };
 

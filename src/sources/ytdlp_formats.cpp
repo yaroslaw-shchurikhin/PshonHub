@@ -26,9 +26,31 @@ double json_number(const json& j, std::string_view key) {
 
 namespace {
 
+constexpr int64_t k_min_http_chunk_size = 64 * 1024;
+constexpr int64_t k_max_http_chunk_size = 64 * 1024 * 1024;
+
 bool json_bool(const json& j, std::string_view key) {
     const auto it = j.find(key);
     return it != j.end() && it->is_boolean() && it->get<bool>();
+}
+
+int64_t parse_http_chunk_size(const json& f) {
+    const auto opts = f.find("downloader_options");
+    if (opts == f.end() || !opts->is_object()) {
+        return 0;
+    }
+    const auto it = opts->find("http_chunk_size");
+    if (it == opts->end() || !it->is_number()) {
+        return 0;
+    }
+    const double v = it->get<double>();
+    if (!std::isfinite(v) || v <= 0) {
+        return 0;
+    }
+    if (v >= static_cast<double>(k_max_http_chunk_size)) {
+        return k_max_http_chunk_size;
+    }
+    return std::max<int64_t>(static_cast<int64_t>(v), k_min_http_chunk_size);
 }
 
 struct format_t {
@@ -45,6 +67,7 @@ struct format_t {
     double m_tbr = 0;
     double m_abr = 0;
     int m_language_preference = 0;
+    int64_t m_http_chunk_size = 0;
 
     bool has_video() const { return m_vcodec != "none"; }
     bool has_audio() const { return m_acodec != "none"; }
@@ -81,6 +104,9 @@ std::vector<format_t> collect_formats(const json& info) {
         fmt.m_tbr = json_number(f, "tbr");
         fmt.m_abr = json_number(f, "abr");
         fmt.m_language_preference = static_cast<int>(json_number(f, "language_preference"));
+        if (fmt.m_protocol == "https" || fmt.m_protocol == "http") {
+            fmt.m_http_chunk_size = parse_http_chunk_size(f);
+        }
         out.push_back(std::move(fmt));
     };
     if (const auto it = info.find("formats"); it != info.end() && it->is_array() && !it->empty()) {
@@ -364,20 +390,32 @@ result_t<playback_request_t> build_playback_request(const json& info, const play
         request.m_selected_audio = best_audio ? best_audio->m_language : std::string();
     }
 
+    const auto note_chunk = [&](const format_t& f) {
+        if (f.m_http_chunk_size > 0 &&
+            (request.m_http_chunk_size == 0 || f.m_http_chunk_size < request.m_http_chunk_size)) {
+            request.m_http_chunk_size = f.m_http_chunk_size;
+        }
+    };
+
     const format_t* video = nullptr;
     if (best_video_only && best_audio &&
         (!best_combined || best_video_only->m_height >= best_combined->m_height)) {
         video = best_video_only;
         request.m_streams.push_back({video->m_url, stream_kind_t::video});
         request.m_streams.push_back({best_audio->m_url, stream_kind_t::audio});
+        note_chunk(*video);
+        note_chunk(*best_audio);
     } else if (best_combined) {
         video = best_combined;
         request.m_streams.push_back({video->m_url, stream_kind_t::combined});
+        note_chunk(*video);
     } else if (smallest_video && smallest_video->has_audio()) {
         video = smallest_video;
         request.m_streams.push_back({video->m_url, stream_kind_t::combined});
+        note_chunk(*video);
     } else if (best_audio) {
         request.m_streams.push_back({best_audio->m_url, stream_kind_t::combined});
+        note_chunk(*best_audio);
         request.m_http_headers = headers_of(*best_audio, request.m_user_agent);
     } else {
         return make_error(errc_t::not_found, "не удалось подобрать поток");

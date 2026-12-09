@@ -2,9 +2,11 @@
 
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <format>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -32,6 +34,16 @@ void write(level_t level, std::string_view channel, std::string text);
 std::vector<record_t> recent(size_t max_count);
 
 sink_t stderr_sink();
+
+struct run_log_t {
+    std::filesystem::path m_path;
+    sink_t m_sink;
+};
+
+// Создаёт файл журнала текущего запуска (<prefix>-YYYY-MM-DD_HH-MM-SSZ.log) в dir и удаляет
+// более старые журналы того же префикса, оставляя не больше keep_runs последних запусков.
+run_log_t open_run_log(const std::filesystem::path& dir, std::string_view prefix, size_t keep_runs,
+                       std::optional<int64_t> now_ms = std::nullopt);
 
 const char* level_name(level_t level);
 

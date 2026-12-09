@@ -330,7 +330,7 @@ void draw_public_rooms(app_t& app, main_ui_state_t& state, float width) {
         app.room().list_rooms();
     }
     if (app.public_rooms().empty()) {
-        text_dim("Пока никого. Создайте свою комнату!");
+        text_dim(app.public_rooms_loaded() ? "Пока никого. Создайте свою комнату!" : "Загрузка…");
     }
     const palette_t& p = palette();
     for (const auto& room : app.public_rooms()) {
@@ -572,15 +572,60 @@ struct section_tab_t {
     std::string m_label;
     std::string m_tooltip;
     bool m_live_dot = false; // кто-то в эфире
+    std::optional<icon_t> m_icon;
+    ImVec4 m_icon_color{};
+    bool m_unseen = false;
+    ImVec4 m_unseen_color{};
 };
 
 std::vector<section_tab_t> section_tabs(app_t& app) {
-    const size_t n = app.room().streams().size();
-    std::vector<section_tab_t> tabs;
-    tabs.push_back({room_section_t::watch, "Смотреть вместе", "Общий плеер, очередь и участники"});
-    tabs.push_back({room_section_t::streams, n > 0 ? std::format("Эфиры {}", n) : std::string("Эфиры"),
-                    n > 0 ? std::format("Эфиры участников · в эфире {}", n) : std::string("Эфиры участников"), n > 0});
-    return tabs;
+    const palette_t& p = palette();
+    const auto& room = app.room();
+    const auto& streams = room.streams();
+    const size_t n = streams.size();
+    const auto& act = app.activity();
+
+    // Вкладка «Смотреть вместе»: показывает, играет ли сейчас общее видео и есть ли непросмотренный старт.
+    section_tab_t watch_tab;
+    watch_tab.m_section = room_section_t::watch;
+    watch_tab.m_label = "Смотреть вместе";
+    watch_tab.m_unseen = act.unseen_watch();
+    watch_tab.m_unseen_color = p.m_accent;
+    if (const auto* item = room.current_item()) {
+        const bool playing = !room.room().m_playback.m_timeline.m_paused;
+        watch_tab.m_icon = playing ? icon_t::play : icon_t::pause;
+        watch_tab.m_icon_color = watch_tab.m_unseen ? p.m_accent : (playing ? p.m_success : p.m_text_dim);
+        const std::string title = item->m_title.empty() ? item->m_locator : item->m_title;
+        watch_tab.m_tooltip = std::format("{}: «{}»", playing ? "Сейчас играет" : "На паузе", title);
+    } else {
+        watch_tab.m_tooltip = "Общий плеер, очередь и участники";
+    }
+
+    // Вкладка «Эфиры»: красная точка, счётчик и список активных авторов в подсказке.
+    section_tab_t streams_tab;
+    streams_tab.m_section = room_section_t::streams;
+    streams_tab.m_label = n > 0 ? std::format("Эфиры {}", n) : std::string("Эфиры");
+    streams_tab.m_live_dot = n > 0;
+    streams_tab.m_unseen = act.unseen_streams() && n > 0;
+    streams_tab.m_unseen_color = p.m_danger;
+    if (n > 0) {
+        std::string tip = std::format("В эфире {}:", n);
+        const size_t shown = std::min<size_t>(n, 3);
+        for (size_t i = 0; i < shown; ++i) {
+            const auto& s = streams[i];
+            const auto* m = room.member(s.m_owner);
+            const std::string author = m && !m->m_name.empty() ? m->m_name : std::string("Участник");
+            tip += std::format("\n• {} — {}", author, s.m_name);
+        }
+        if (n > shown) {
+            tip += std::format("\nи ещё {}", n - shown);
+        }
+        streams_tab.m_tooltip = std::move(tip);
+    } else {
+        streams_tab.m_tooltip = "Эфиры участников";
+    }
+
+    return {std::move(watch_tab), std::move(streams_tab)};
 }
 
 float section_tab_w(const section_tab_t& tab) {
@@ -590,6 +635,12 @@ float section_tab_w(const section_tab_t& tab) {
     ImGui::PopFont();
     if (tab.m_live_dot) {
         w += scaled(tok::dot_r) * 2 + scaled(tok::space_sm);
+    }
+    if (tab.m_icon) {
+        w += scaled(tok::icon_xs) + scaled(tok::space_xs);
+    }
+    if (tab.m_unseen && !tab.m_live_dot) {
+        w += scaled(tok::dot_badge_r) * 2 + scaled(tok::space_xs);
     }
     return std::floor(w);
 }
@@ -608,6 +659,8 @@ void draw_section_tabs(main_ui_state_t& state, const std::vector<section_tab_t>&
     const palette_t& p = palette();
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const float r = scaled(tok::dot_r);
+    const float br = scaled(tok::dot_badge_r);
+    const float icon_sz = scaled(tok::icon_xs);
     for (size_t i = 0; i < tabs.size(); ++i) {
         const auto& t = tabs[i];
         if (i > 0) {
@@ -623,15 +676,34 @@ void draw_section_tabs(main_ui_state_t& state, const std::vector<section_tab_t>&
         ImGui::SetItemTooltip("%s", t.m_tooltip.c_str());
         const bool selected = state.m_section == t.m_section;
         const bool hovered = ImGui::IsItemHovered();
-        const ImU32 fg = color(selected || hovered ? p.m_text : p.m_text_dim);
+        const bool show_unseen = t.m_unseen && !selected;
+        if (show_unseen) {
+            const float inset = scaled(tok::space_xs);
+            dl->AddRectFilled(ImVec2(min.x, min.y + inset), ImVec2(max.x, max.y - inset), color(t.m_unseen_color, 0.14f),
+                              scaled(tok::radius_md));
+        }
+        const ImU32 fg = color(selected || hovered || show_unseen ? p.m_text : p.m_text_dim);
         push_role(selected ? text_role_t::body_strong : text_role_t::body);
         const float dot_w = t.m_live_dot ? r * 2 + scaled(tok::space_sm) : 0.0f;
-        float x = std::floor(min.x + (w - dot_w - text_w(t.m_label)) * 0.5f);
+        const float ic_w = t.m_icon ? icon_sz + scaled(tok::space_xs) : 0.0f;
+        const float badge_w = (show_unseen && !t.m_live_dot) ? br * 2 + scaled(tok::space_xs) : 0.0f;
+        const float tw = text_w(t.m_label);
+        float x = std::floor(min.x + (w - dot_w - ic_w - tw - badge_w) * 0.5f);
         if (t.m_live_dot) {
             dl->AddCircleFilled(ImVec2(x + r, min.y + height * 0.5f), r, color(p.m_danger), 12);
             x += dot_w;
         }
+        if (t.m_icon) {
+            draw_icon(dl, *t.m_icon, ImVec2(x, std::floor(min.y + (height - icon_sz) * 0.5f)), icon_sz,
+                      color(t.m_icon_color));
+            x += ic_w;
+        }
         dl->AddText(ImVec2(x, std::floor(min.y + (height - ImGui::GetTextLineHeight()) * 0.5f)), fg, t.m_label.c_str());
+        x += tw;
+        if (show_unseen && !t.m_live_dot) {
+            x += scaled(tok::space_xs);
+            dl->AddCircleFilled(ImVec2(x + br, min.y + height * 0.5f), br, color(t.m_unseen_color), 12);
+        }
         ImGui::PopFont();
         if (selected) {
             dl->AddRectFilled(ImVec2(min.x, max.y - scaled(tok::marker)), max, color(p.m_accent), scaled(tok::marker) * 0.5f);
@@ -1043,6 +1115,7 @@ void draw_controls(app_t& app, main_ui_state_t& state, window_requests_t& reques
     main_btn.m_size = tok::control_primary;
     ImGui::SetCursorPosY(row_y);
     if (icon_button("##playpause", playing ? icon_t::pause : icon_t::play, main_btn)) {
+        app.note_local_watch_action();
         pb.toggle_pause();
     }
     const auto next_button = [&](float spacing) {
@@ -1151,6 +1224,9 @@ void draw_controls(app_t& app, main_ui_state_t& state, window_requests_t& reques
     ImGui::SetCursorPosY(btn_y);
     if (icon_button("##fullscreen", state.m_fullscreen ? icon_t::exit_fullscreen : icon_t::fullscreen,
                     opts(state.m_fullscreen ? "Выйти из полноэкранного режима (F, Esc)" : "Во весь экран (F)", false))) {
+        if (!state.m_fullscreen) {
+            state.m_fullscreen_watch.reset();
+        }
         requests.m_toggle_fullscreen = true;
     }
     ImGui::SetCursorPosY(row_y + row_h);
@@ -1226,6 +1302,9 @@ void draw_video_area(app_t& app, main_ui_state_t& state, const video_frame_t& fr
     ImGui::InvisibleButton("##video_click", ImVec2(size.x, std::max(1.0f, size.y - (state.m_fullscreen ? fs_controls : 0))));
     const int64_t click_ms = time::steady_ms();
     if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+        if (!state.m_fullscreen) {
+            state.m_fullscreen_watch.reset();
+        }
         requests.m_toggle_fullscreen = true;
         state.m_click_pause_at_ms = 0;
     } else if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
@@ -1233,6 +1312,7 @@ void draw_video_area(app_t& app, main_ui_state_t& state, const video_frame_t& fr
     }
     if (state.m_click_pause_at_ms != 0 && click_ms >= state.m_click_pause_at_ms) {
         state.m_click_pause_at_ms = 0;
+        app.note_local_watch_action();
         app.playback().toggle_pause();
     }
 
@@ -1482,6 +1562,7 @@ void draw_queue_tab(app_t& app, main_ui_state_t& state) {
         const float drag_threshold = ImGui::GetIO().MouseDragThreshold;
         const bool dragged = ImGui::GetIO().MouseDragMaxDistanceSqr[ImGuiMouseButton_Left] >= drag_threshold * drag_threshold;
         if (released && !dragged && can_start) {
+            app.note_local_watch_action();
             room.queue_play(item.m_id);
         }
         if (hovered) {
@@ -1511,6 +1592,7 @@ void draw_queue_tab(app_t& app, main_ui_state_t& state) {
         }
         if (menu_button("##row_menu", "Действия с видео")) {
             if (ImGui::MenuItem("Смотреть сейчас", nullptr, false, can_start)) {
+                app.note_local_watch_action();
                 room.queue_play(item.m_id);
             }
             // «Следующим» — сразу после текущего: индекс считается уже без перемещаемого элемента.
@@ -2196,6 +2278,212 @@ void draw_room_settings(app_t& app, main_ui_state_t& state, window_requests_t& r
     ImGui::EndPopup();
 }
 
+// Вкладка «Чат»: лента сообщений прямого эфира (только чтение).
+void draw_chat_tab(app_t& app, main_ui_state_t& state) {
+    const palette_t& p = palette();
+    const auto& chat = app.chat();
+    const float width = ImGui::GetContentRegionAvail().x;
+    const auto chat_state = chat.state();
+
+    if (chat_state == client::chat_view_state_t::connecting) {
+        ImGui::PushTextWrapPos(0);
+        text_meta(chat.state_text().empty() ? "Подключение к чату…" : chat.state_text());
+        ImGui::PopTextWrapPos();
+    } else if (chat_state == client::chat_view_state_t::failed) {
+        ImGui::PushTextWrapPos(0);
+        ImGui::PushStyleColor(ImGuiCol_Text, p.m_warning);
+        ImGui::TextUnformatted(chat.state_text().empty() ? "Чат недоступен" : chat.state_text().c_str());
+        ImGui::PopStyleColor();
+        ImGui::PopTextWrapPos();
+    } else if (chat_state == client::chat_view_state_t::ended) {
+        text_meta(chat.state_text().empty() ? "Эфир завершён" : chat.state_text());
+    }
+
+    push_role(text_role_t::meta);
+    const float footer_text_h = ImGui::GetTextLineHeight();
+    ImGui::PopFont();
+    const float footer_h = footer_text_h + scaled(tok::space_sm);
+
+    const uint64_t rev = chat.revision();
+    const int64_t now_ms = time::steady_ms();
+    const size_t vis = chat.visible_count(now_ms);
+    const bool has_unread =
+        !state.m_chat_follow && (rev != state.m_chat_seen_revision || vis != state.m_chat_seen_visible);
+    const float unread_h = has_unread ? scaled(tok::control_h) + scaled(tok::space_sm) : 0.0f;
+
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    const float list_h = std::max(1.0f, ImGui::GetContentRegionAvail().y - footer_h - unread_h);
+    ImGui::BeginChild("##chat_list", ImVec2(0, list_h), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
+    ImGui::PopStyleVar();
+
+    if (ImGui::GetScrollMaxY() > 0.0f) {
+        if (ImGui::GetScrollY() < ImGui::GetScrollMaxY() - 2.0f) {
+            state.m_chat_follow = false;
+        } else {
+            state.m_chat_follow = true;
+        }
+    }
+
+    const auto& entries = chat.entries();
+    const size_t clamped_vis = std::min(vis, entries.size());
+    constexpr size_t k_max_visible_rows = 300;
+    const size_t start = clamped_vis > k_max_visible_rows ? clamped_vis - k_max_visible_rows : 0;
+
+    if (clamped_vis == 0 && chat_state == client::chat_view_state_t::connected) {
+        const std::string_view empty_label = "Сообщений пока нет";
+        push_role(text_role_t::meta);
+        const ImVec2 sz = ImGui::CalcTextSize(empty_label.data(), empty_label.data() + empty_label.size());
+        const ImVec2 avail = ImGui::GetContentRegionAvail();
+        ImGui::SetCursorPos(ImVec2(std::max(0.0f, (avail.x - sz.x) * 0.5f), std::max(0.0f, (avail.y - sz.y) * 0.5f)));
+        text_dim(empty_label);
+        ImGui::PopFont();
+    }
+
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float list_w = ImGui::GetContentRegionAvail().x;
+    const float badge_sz = scaled(tok::chat_badge);
+    const float msg_gap = scaled(tok::space_xs);
+
+    for (size_t i = start; i < clamped_vis; ++i) {
+        const auto& entry = entries[i];
+        ImGui::PushID(static_cast<int>(entry.m_seq));
+        if (entry.m_deleted) {
+            text_meta("сообщение удалено");
+            ImGui::Dummy(ImVec2(0, msg_gap));
+            ImGui::PopID();
+            continue;
+        }
+        const auto& msg = entry.m_message;
+        const bool hl = msg.m_highlight;
+        const float pad = hl ? scaled(tok::space_sm) : 0.0f;
+        ImDrawListSplitter split;
+        ImVec2 card_min{};
+        if (hl) {
+            split.Split(dl, 2);
+            split.SetCurrentChannel(dl, 1);
+            card_min = ImGui::GetCursorScreenPos();
+            ImGui::SetCursorScreenPos(ImVec2(card_min.x + pad, card_min.y + pad));
+            ImGui::BeginGroup();
+        }
+
+        const float inner_w = std::max(1.0f, list_w - pad * 2.0f);
+        const float wrap_local_x = ImGui::GetCursorPosX() + inner_w;
+        const float wrap_right = ImGui::GetCursorScreenPos().x + inner_w;
+
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
+        if (hl && !msg.m_highlight_label.empty()) {
+            ImGui::PushTextWrapPos(wrap_local_x);
+            text_meta(msg.m_highlight_label);
+            ImGui::PopTextWrapPos();
+            ImGui::Dummy(ImVec2(0, scaled(tok::space_hair)));
+        }
+
+        const float line_h = ImGui::GetTextLineHeight();
+        int shown_badges = 0;
+        for (const auto b : msg.m_badges) {
+            if (shown_badges >= 2) {
+                break;
+            }
+            std::optional<icon_t> icon;
+            ImU32 col = 0;
+            switch (b) {
+            case media::chat_badge_t::broadcaster:
+                icon = icon_t::live;
+                col = color(p.m_danger);
+                break;
+            case media::chat_badge_t::moderator:
+                icon = icon_t::shield;
+                col = color(p.m_success);
+                break;
+            case media::chat_badge_t::vip:
+            case media::chat_badge_t::founder:
+                icon = icon_t::star;
+                col = color(p.m_warning);
+                break;
+            case media::chat_badge_t::subscriber:
+            case media::chat_badge_t::member:
+                icon = icon_t::star;
+                col = color(p.m_text_dim);
+                break;
+            case media::chat_badge_t::verified: break;
+            }
+            if (!icon) {
+                continue;
+            }
+            const ImVec2 ipos = ImGui::GetCursorScreenPos();
+            draw_icon(dl, *icon, ImVec2(ipos.x, ipos.y + (line_h - badge_sz) * 0.5f), badge_sz, col);
+            ImGui::Dummy(ImVec2(badge_sz, line_h));
+            ImGui::SameLine(0, scaled(tok::space_xs));
+            ++shown_badges;
+        }
+
+        push_role(text_role_t::body_strong);
+        const ImVec4 author_col = msg.m_color ? readable_name_color(*msg.m_color, p) : p.m_text;
+        ImGui::PushStyleColor(ImGuiCol_Text, author_col);
+        const std::string prefix = msg.m_text.empty() ? msg.m_author : msg.m_author + ": ";
+        ImGui::TextUnformatted(prefix.c_str(), prefix.c_str() + prefix.size());
+        ImGui::PopStyleColor();
+        ImGui::PopFont();
+
+        if (!msg.m_text.empty()) {
+            const float after_author_x = ImGui::GetItemRectMax().x;
+            const float first_line_w = std::max(0.0f, wrap_right - after_author_x);
+            const char* begin = msg.m_text.data();
+            const char* end = begin + msg.m_text.size();
+            const char* cut =
+                first_line_w > 0.0f
+                    ? ImGui::GetFont()->CalcWordWrapPosition(ImGui::GetFontSize(), begin, end, first_line_w)
+                    : begin;
+            if (cut > begin) {
+                ImGui::SameLine(0, 0);
+                ImGui::TextUnformatted(begin, cut);
+                while (cut < end && *cut == ' ') {
+                    ++cut;
+                }
+            }
+            if (cut < end) {
+                ImGui::PushTextWrapPos(wrap_local_x);
+                ImGui::TextUnformatted(cut, end);
+                ImGui::PopTextWrapPos();
+            }
+        }
+        ImGui::PopStyleVar();
+
+        if (hl) {
+            ImGui::EndGroup();
+            const ImVec2 card_max(card_min.x + list_w, ImGui::GetItemRectMax().y + pad);
+            split.SetCurrentChannel(dl, 0);
+            dl->AddRectFilled(card_min, card_max, color(p.m_elevated), scaled(tok::radius_sm));
+            split.Merge(dl);
+            ImGui::SetCursorScreenPos(ImVec2(card_min.x, card_max.y));
+        }
+        ImGui::Dummy(ImVec2(0, msg_gap));
+        ImGui::PopID();
+    }
+
+    if (state.m_chat_follow &&
+        (ImGui::IsWindowAppearing() || rev != state.m_chat_seen_revision || vis != state.m_chat_seen_visible)) {
+        ImGui::SetScrollHereY(1.0f);
+        state.m_chat_seen_revision = rev;
+        state.m_chat_seen_visible = vis;
+    }
+    ImGui::EndChild();
+
+    if (has_unread) {
+        const icon_text_button_options_t btn_opts{.m_icon = icon_t::chevron_down};
+        const float bw = icon_text_button_width("Новые сообщения", btn_opts);
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, (width - bw) * 0.5f));
+        if (icon_text_button("##chat_new", "Новые сообщения", btn_opts)) {
+            state.m_chat_follow = true;
+            state.m_chat_seen_revision = 0;
+        }
+    }
+
+    ImGui::Dummy(ImVec2(0, scaled(tok::space_xs)));
+    const std::string_view provider = chat.provider_name();
+    text_meta(provider.empty() ? std::string("Только чтение") : std::format("Только чтение · {}", provider));
+}
+
 struct tab_def_t {
     sidebar_tab_t m_tab;
     icon_t m_icon;
@@ -2214,6 +2502,16 @@ void draw_tab_strip(app_t& app, main_ui_state_t& state, float width) {
         {sidebar_tab_t::history, icon_t::history, "История", "История просмотра"},
         {sidebar_tab_t::members, icon_t::users, "Участники", std::format("Участники · {}", app.room().room().m_members.size())},
     };
+    if (app.chat().active()) {
+        const auto cst = app.chat().state();
+        std::string tip = "Чат эфира";
+        if (cst == client::chat_view_state_t::failed) {
+            tip = "Чат эфира · недоступен";
+        } else if (cst == client::chat_view_state_t::ended) {
+            tip = "Чат эфира · эфир завершён";
+        }
+        tabs.push_back({sidebar_tab_t::chat, icon_t::chat, "Чат", std::move(tip)});
+    }
     const float pad_x = scaled(tok::space_sm);
     const float pad_y = scaled(tok::space_sm);
     const float gap = scaled(tok::space_hair);
@@ -2305,15 +2603,18 @@ void draw_tab_strip(app_t& app, main_ui_state_t& state, float width) {
 }
 
 void draw_sidebar(app_t& app, main_ui_state_t& state, ImVec2 size) {
+    if (state.m_tab == sidebar_tab_t::chat && !app.chat().active()) {
+        state.m_tab = sidebar_tab_t::queue;
+    }
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     ImGui::BeginChild("##sidebar", size, ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     ImGui::PopStyleVar();
     draw_tab_strip(app, state, size.x);
     const float pad = scaled(tok::space_md);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad, pad));
-    // Очередь, поиск и история прокручивают свои списки; участники — всю область.
+    // Очередь, поиск, история и чат прокручивают свои списки; участники — всю область.
     const bool own_list = state.m_tab == sidebar_tab_t::queue || state.m_tab == sidebar_tab_t::search ||
-                          state.m_tab == sidebar_tab_t::history;
+                          state.m_tab == sidebar_tab_t::history || state.m_tab == sidebar_tab_t::chat;
     ImGui::BeginChild("##sidebar_body", ImVec2(0, 0), ImGuiChildFlags_AlwaysUseWindowPadding,
                       ImGuiWindowFlags_NoBackground | (own_list ? ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse : 0));
     ImGui::PopStyleVar();
@@ -2322,6 +2623,7 @@ void draw_sidebar(app_t& app, main_ui_state_t& state, ImVec2 size) {
     case sidebar_tab_t::search: draw_search_tab(app, state); break;
     case sidebar_tab_t::history: draw_history_tab(app); break;
     case sidebar_tab_t::members: draw_members_tab(app, state); break;
+    case sidebar_tab_t::chat: draw_chat_tab(app, state); break;
     }
     ImGui::EndChild();
     ImGui::EndChild();
@@ -2355,29 +2657,206 @@ void draw_status_bar(app_t& app) {
     ImGui::PopFont();
 }
 
-void draw_toasts(app_t& app) {
+void run_toast_action(app_t& app, main_ui_state_t& state, window_requests_t& requests, const toast_action_t& action) {
+    switch (action.m_kind) {
+    case toast_action_kind_t::none: break;
+    case toast_action_kind_t::watch_stream:
+        if (app.run_stream_action(client::stream_action_t::watch_here, action.m_target)) {
+            state.m_section = room_section_t::streams;
+            if (state.m_fullscreen) {
+                requests.m_exit_fullscreen = true;
+            }
+        }
+        break;
+    case toast_action_kind_t::detach_stream:
+        app.open_stream_detached(action.m_target);
+        break;
+    case toast_action_kind_t::open_streams_list:
+        state.m_section = room_section_t::streams;
+        state.m_streams_list_open = true;
+        if (state.m_fullscreen) {
+            requests.m_exit_fullscreen = true;
+        }
+        break;
+    case toast_action_kind_t::go_to_watch:
+        state.m_section = room_section_t::watch;
+        if (state.m_fullscreen) {
+            requests.m_exit_fullscreen = true;
+        }
+        break;
+    case toast_action_kind_t::add_shared_tile:
+        state.m_section = room_section_t::streams;
+        app.add_shared_tile();
+        if (state.m_fullscreen) {
+            requests.m_exit_fullscreen = true;
+        }
+        break;
+    }
+}
+
+void draw_toasts(app_t& app, main_ui_state_t& state, window_requests_t& requests) {
+    if (app.toasts().empty()) {
+        return;
+    }
     const palette_t& p = palette();
-    const ImVec2 display = ImGui::GetIO().DisplaySize;
-    float y = display.y - scaled(tok::toast_bottom);
-    ImDrawList* dl = ImGui::GetForegroundDrawList();
-    const float pad_x = scaled(tok::space_lg);
-    const float pad_y = scaled(tok::space_md);
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    const float margin_x = scaled(tok::space_lg);
+    float y = vp->Pos.y + vp->Size.y - scaled(tok::toast_bottom);
+    const float pad_x = scaled(tok::space_md);
+    const float pad_y = scaled(tok::space_sm) + scaled(tok::space_hair);
+    const float gap = scaled(tok::space_sm);
+    const float close_sz = scaled(tok::toast_close);
+    const float btn_h = scaled(tok::toast_btn_h);
+
+    std::vector<uint64_t> to_dismiss;
+    std::optional<toast_action_t> pending_action;
+
+    constexpr ImGuiWindowFlags k_toast_flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                                               ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar |
+                                               ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+                                               ImGuiWindowFlags_AlwaysAutoResize;
+
     for (auto it = app.toasts().rbegin(); it != app.toasts().rend(); ++it) {
-        const float wrap = scaled(tok::toast_w);
-        const ImVec2 ts = ImGui::CalcTextSize(it->m_text.c_str(), nullptr, false, wrap);
-        const ImVec2 size(ts.x + pad_x * 2, ts.y + pad_y * 2);
-        const ImVec2 a(display.x - size.x - scaled(tok::space_lg), y - size.y);
-        const ImVec4 accent = it->m_level == toast_level_t::error     ? p.m_danger
-                            : it->m_level == toast_level_t::warning   ? p.m_warning
-                            : it->m_level == toast_level_t::success   ? p.m_success
-                                                                       : p.m_accent;
-        dl->AddRectFilled(a, ImVec2(a.x + size.x, a.y + size.y), color(p.m_elevated), scaled(tok::radius_md));
-        dl->AddRect(a, ImVec2(a.x + size.x, a.y + size.y), color(p.m_border), scaled(tok::radius_md));
-        dl->AddRectFilled(a, ImVec2(a.x + scaled(tok::marker), a.y + size.y), color(accent), scaled(tok::radius_md),
-                          ImDrawFlags_RoundTopLeft | ImDrawFlags_RoundBottomLeft);
-        dl->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(a.x + pad_x, a.y + pad_y), color(p.m_text), it->m_text.c_str(),
-                    nullptr, wrap);
-        y = a.y - scaled(tok::space_sm);
+        toast_t& t = *it;
+        if (state.m_fullscreen && t.m_activity && !app.settings().m_notify_in_fullscreen) {
+            continue;
+        }
+        const ImVec4 accent = (t.m_level == toast_level_t::error || t.m_level == toast_level_t::live) ? p.m_danger
+                            : t.m_level == toast_level_t::warning                                     ? p.m_warning
+                            : t.m_level == toast_level_t::success                                     ? p.m_success
+                                                                                                      : p.m_accent;
+
+        const std::string win_id = std::format("##toast_{}", t.m_id);
+        ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x - margin_x, y), ImGuiCond_Always, ImVec2(1.0f, 1.0f));
+        const float max_w = std::min(scaled(state.m_fullscreen ? tok::toast_compact_max_w : tok::toast_w),
+                                     vp->Size.x - margin_x * 2);
+        ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(max_w, vp->Size.y * 0.4f));
+
+        const ImVec4 bg = state.m_fullscreen ? p.m_overlay : p.m_elevated;
+        const ImVec4 border = state.m_fullscreen ? ImVec4(1, 1, 1, 0.16f) : p.m_border;
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, bg);
+        ImGui::PushStyleColor(ImGuiCol_Border, border);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, scaled(tok::radius_md));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, scaled(tok::line));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad_x, pad_y));
+
+        if (ImGui::Begin(win_id.c_str(), nullptr, k_toast_flags)) {
+            t.m_hovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem |
+                                                 ImGuiHoveredFlags_ChildWindows);
+            const ImVec2 wpos = ImGui::GetWindowPos();
+            const ImVec2 wsize = ImGui::GetWindowSize();
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+
+            if (state.m_fullscreen) {
+                // Компактная одна строка поверх видео: точка, текст, главная кнопка действия и «×».
+                const std::string& line = t.m_compact_text.empty() ? t.m_text : t.m_compact_text;
+                const float r = scaled(tok::dot_r);
+                const float row_h = std::max(btn_h, ImGui::GetTextLineHeight());
+                const ImVec2 cur = ImGui::GetCursorScreenPos();
+                dl->AddCircleFilled(ImVec2(cur.x + r, cur.y + row_h * 0.5f), r, color(accent), 12);
+                ImGui::Dummy(ImVec2(r * 2, row_h));
+                ImGui::SameLine(0, gap);
+
+                float right_w = close_sz;
+                const toast_action_t* main_act = t.m_actions.empty() ? nullptr : &t.m_actions.front();
+                float act_w = 0;
+                if (main_act) {
+                    push_role(text_role_t::meta);
+                    act_w = ImGui::CalcTextSize(main_act->m_label.c_str()).x + scaled(tok::space_md) * 2;
+                    ImGui::PopFont();
+                    right_w += act_w + gap;
+                }
+                const float text_max = std::max(scaled(tok::row_text_min_w),
+                                                max_w - pad_x * 2 - r * 2 - gap * 2 - right_w);
+                ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (row_h - ImGui::GetTextLineHeight()) * 0.5f);
+                ImGui::PushStyleColor(ImGuiCol_Text, p.m_on_video);
+                text_ellipsis(line, text_max);
+                ImGui::PopStyleColor();
+                if (main_act) {
+                    ImGui::SameLine(0, gap);
+                    ImGui::SetCursorPosY(pad_y + (row_h - btn_h) * 0.5f);
+                    push_role(text_role_t::meta);
+                    if (accent_button(main_act->m_label.c_str(), ImVec2(act_w, btn_h))) {
+                        pending_action = *main_act;
+                        to_dismiss.push_back(t.m_id);
+                    }
+                    ImGui::PopFont();
+                }
+                ImGui::SameLine(0, gap);
+                ImGui::SetCursorPosY(pad_y + (row_h - close_sz) * 0.5f);
+                if (icon_button("##close", icon_t::close,
+                                {.m_size = tok::toast_close, .m_icon = tok::icon_xs, .m_tooltip = "Закрыть",
+                                 .m_on_overlay = true})) {
+                    to_dismiss.push_back(t.m_id);
+                }
+            } else {
+                // Цветная полоска слева.
+                dl->AddRectFilled(wpos, ImVec2(wpos.x + scaled(tok::marker), wpos.y + wsize.y), color(accent),
+                                  scaled(tok::radius_md), ImDrawFlags_RoundTopLeft | ImDrawFlags_RoundBottomLeft);
+
+                const float inner_w = max_w - pad_x * 2 - scaled(tok::marker);
+                ImGui::SetCursorPosX(ImGui::GetCursorPosX() + scaled(tok::marker));
+                const float text_w_avail = std::max(scaled(tok::row_text_min_w), inner_w - close_sz - gap);
+                ImGui::BeginGroup();
+                if (!t.m_subtitle.empty() || !t.m_actions.empty()) {
+                    push_role(text_role_t::body_strong);
+                    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + text_w_avail);
+                    ImGui::TextWrapped("%s", t.m_text.c_str());
+                    ImGui::PopTextWrapPos();
+                    ImGui::PopFont();
+                } else {
+                    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + text_w_avail);
+                    ImGui::TextWrapped("%s", t.m_text.c_str());
+                    ImGui::PopTextWrapPos();
+                }
+                if (!t.m_subtitle.empty()) {
+                    push_role(text_role_t::meta);
+                    ImGui::PushStyleColor(ImGuiCol_Text, p.m_text_dim);
+                    text_ellipsis(t.m_subtitle, text_w_avail);
+                    ImGui::PopStyleColor();
+                    ImGui::PopFont();
+                }
+                ImGui::EndGroup();
+
+                ImGui::SameLine(0, gap);
+                ImGui::SetCursorPosX(pad_x + scaled(tok::marker) + text_w_avail + gap);
+                if (icon_button("##close", icon_t::close,
+                                {.m_size = tok::toast_close, .m_icon = tok::icon_xs, .m_tooltip = "Закрыть"})) {
+                    to_dismiss.push_back(t.m_id);
+                }
+
+                if (!t.m_actions.empty()) {
+                    ImGui::Dummy(ImVec2(0, scaled(tok::space_xs)));
+                    ImGui::SetCursorPosX(pad_x + scaled(tok::marker));
+                    push_role(text_role_t::meta);
+                    for (size_t i = 0; i < t.m_actions.size(); ++i) {
+                        if (i > 0) {
+                            ImGui::SameLine(0, gap);
+                        }
+                        const auto& act = t.m_actions[i];
+                        const float bw = ImGui::CalcTextSize(act.m_label.c_str()).x + scaled(tok::space_md) * 2;
+                        const bool clicked = act.m_primary ? accent_button(act.m_label.c_str(), ImVec2(bw, btn_h))
+                                                           : ImGui::Button(act.m_label.c_str(), ImVec2(bw, btn_h));
+                        if (clicked) {
+                            pending_action = act;
+                            to_dismiss.push_back(t.m_id);
+                        }
+                    }
+                    ImGui::PopFont();
+                }
+            }
+            y -= wsize.y + gap;
+        }
+        ImGui::End();
+        ImGui::PopStyleVar(3);
+        ImGui::PopStyleColor(2);
+    }
+
+    for (uint64_t id : to_dismiss) {
+        app.dismiss_toast(id);
+    }
+    if (pending_action) {
+        run_toast_action(app, state, requests, *pending_action);
     }
 }
 
@@ -2386,8 +2865,12 @@ void handle_shortcuts(app_t& app, main_ui_state_t& state, window_requests_t& req
     if (io.WantTextInput || ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
         return;
     }
+    if (state.m_fullscreen && state.m_fullscreen_watch) {
+        return;
+    }
     auto& pb = app.playback();
     if (ImGui::IsKeyPressed(ImGuiKey_Space, false)) {
+        app.note_local_watch_action();
         pb.toggle_pause();
     }
     if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow)) {
@@ -2403,6 +2886,14 @@ void handle_shortcuts(app_t& app, main_ui_state_t& state, window_requests_t& req
         app.set_volume(app.settings().m_volume - 5);
     }
     if (ImGui::IsKeyPressed(ImGuiKey_F, false)) {
+        if (!state.m_fullscreen) {
+            if (state.m_section == room_section_t::streams) {
+                const auto candidate = app.broadcast_layout().default_fullscreen_watch(state.m_hovered_watch);
+                state.m_fullscreen_watch = (candidate && app.broadcasts().find(*candidate)) ? candidate : std::nullopt;
+            } else {
+                state.m_fullscreen_watch.reset();
+            }
+        }
         requests.m_toggle_fullscreen = true;
     }
     if (ImGui::IsKeyPressed(ImGuiKey_P, false)) {
@@ -2634,6 +3125,7 @@ void draw_streams_section(app_t& app, main_ui_state_t& state, const video_frame_
     if (has_tiles) {
         draw_broadcast_stage(app, state, frame, ImVec2(body.x, rest_h), requests);
     } else {
+        state.m_hovered_watch.reset();
         state.m_tile_overlays.clear();
         const ImVec2 min = ImGui::GetWindowPos();
         draw_streams_stage_empty(app, state, min, ImVec2(min.x + body.x, min.y + rest_h));
@@ -2651,6 +3143,7 @@ void draw_room(app_t& app, main_ui_state_t& state, const video_frame_t& frame, w
     if (state.m_section == room_section_t::streams) {
         draw_streams_section(app, state, frame, requests, body);
     } else {
+        state.m_hovered_watch.reset();
         draw_watch_section(app, state, frame, requests, body);
     }
     if (diagnostics) {
@@ -2666,13 +3159,21 @@ bool main_needs_animation(app_t& app, const main_ui_state_t& state) {
     const bool loading = app.room().current_item() &&
                          (phase == client::local_phase_t::resolving || phase == client::local_phase_t::loading);
     // Индикатор загрузки на плитке эфира или предпросмотра своего эфира, пока нет первого кадра.
-    const bool tile_loading = state.m_section == room_section_t::streams &&
-                              (std::ranges::any_of(app.broadcasts().watches(),
-                                                   [](const auto& w) {
-                                                       return w->phase() == client::broadcast_phase_t::starting ||
-                                                              w->phase() == client::broadcast_phase_t::connecting;
-                                                   }) ||
-                               (app.broadcast_layout().has_own_stream() && !state.m_own_preview_frame.m_valid));
+    const auto loading_phase = [](const auto& w) {
+        return w->phase() == client::broadcast_phase_t::starting ||
+               w->phase() == client::broadcast_phase_t::connecting;
+    };
+    const bool fs_watch_loading = [&] {
+        if (!state.m_fullscreen || !state.m_fullscreen_watch) {
+            return false;
+        }
+        const auto* w = app.broadcasts().find(*state.m_fullscreen_watch);
+        return w && loading_phase(w);
+    }();
+    const bool tile_loading = (state.m_section == room_section_t::streams && !state.m_fullscreen &&
+                               (std::ranges::any_of(app.broadcasts().watches(), loading_phase) ||
+                                (app.broadcast_layout().has_own_stream() && !state.m_own_preview_frame.m_valid))) ||
+                              fs_watch_loading;
     return loading || tile_loading || live_needs_animation(app) || app.adding() || app.search().m_busy || app.deps().m_installing || app.deps().m_checking ||
            app.background_upload().m_busy || app.backdrop().animating(ImGui::GetTime()) ||
            (state.m_fullscreen && time::steady_ms() < state.m_controls_until_ms + 50) || state.m_click_pause_at_ms != 0 ||
@@ -2709,22 +3210,61 @@ void draw_main_window(app_t& app, main_ui_state_t& state, const video_frame_t& f
                      ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoScrollWithMouse);
     ImGui::PopStyleVar(2);
 
+    const auto active_fullscreen_watch = [&]() -> std::optional<uint64_t> {
+        if (!state.m_fullscreen_watch) {
+            return std::nullopt;
+        }
+        const uint64_t id = *state.m_fullscreen_watch;
+        if (!app.broadcasts().find(id) || app.broadcast_layout().detached(client::tile_id_t::broadcast(id))) {
+            return std::nullopt;
+        }
+        return id;
+    };
     if (!app.room().in_room()) {
+        state.m_hovered_watch.reset();
+        if (state.m_fullscreen_watch) {
+            state.m_fullscreen_watch.reset();
+            if (state.m_fullscreen) {
+                requests.m_exit_fullscreen = true;
+            }
+        }
         state.m_section = room_section_t::watch; // в следующую комнату — с общего просмотра
         draw_top_bar(app, state, requests);
         ImGui::BeginChild("##lobby_scroll", ImVec2(0, 0), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
         draw_lobby(app, state);
         ImGui::EndChild();
+    } else if (state.m_fullscreen && state.m_fullscreen_watch) {
+        state.m_hovered_watch.reset();
+        if (const auto id = active_fullscreen_watch()) {
+            draw_broadcast_fullscreen(app, state, *id, requests);
+        } else {
+            requests.m_exit_fullscreen = true;
+            draw_room(app, state, frame, requests);
+        }
     } else if (state.m_fullscreen) {
+        state.m_hovered_watch.reset();
         draw_video_area(app, state, frame, requests, ImGui::GetContentRegionAvail());
     } else {
+        if (state.m_fullscreen_watch && !active_fullscreen_watch()) {
+            state.m_fullscreen_watch.reset();
+        }
         draw_room(app, state, frame, requests);
+    }
+    if (app.room().in_room()) {
+        const bool in_streams = state.m_section == room_section_t::streams && streams_section_available(app);
+        const bool empty_stage = app.broadcast_layout().m_order.empty();
+        app.set_activity_context({
+            .m_in_watch = !in_streams,
+            .m_shared_visible = app.broadcast_layout().has_shared() || state.m_in_pip,
+            .m_streams_hub_visible = in_streams && (empty_stage || state.m_streams_list_visible),
+            .m_fullscreen = state.m_fullscreen,
+        });
     }
     handle_shortcuts(app, state, requests);
     draw_room_settings(app, state, requests);
     draw_live_dialog(app, state);
     draw_settings(app, state, requests);
-    draw_toasts(app);
+    draw_toasts(app, state, requests);
     ImGui::End();
     ImGui::PopStyleColor(2);
 }

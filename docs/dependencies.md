@@ -58,8 +58,8 @@ ScreenCaptureKit, VideoToolbox, CoreMedia (системные фреймворк
   приложением (`<ресурсы>/tools`) → `PATH`.
 
 Каталог данных: macOS `~/Library/Application Support/PshonHub/PshonHub`, Windows `%APPDATA%\PshonHub\PshonHub`,
-Linux `~/.local/share/PshonHub/PshonHub`. Там же `settings.json`, `pshonhub.log`, `pshonhub-updater.log` и
-каталог `updates` (загрузки обновлений приложения, ADR 0016).
+Linux `~/.local/share/PshonHub/PshonHub`. Там же `settings.json`, каталог `logs` (журналы последних
+10 запусков), `pshonhub-updater.log` и каталог `updates` (загрузки обновлений приложения, ADR 0016).
 
 ## Что поставляется в релизе
 

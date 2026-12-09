@@ -91,10 +91,21 @@ ytdlp_formats_lib = static_library('ph_source_ytdlp_formats', 'sources/ytdlp_for
   dependencies : [media_dep, json_dep])
 ytdlp_formats_dep = declare_dependency(link_with : ytdlp_formats_lib, dependencies : [media_dep, json_dep])
 
-source_youtube_lib = static_library('ph_source_youtube', 'sources/youtube/youtube_source.cpp',
-  dependencies : [ytdlp_formats_dep, tools_dep])
-source_twitch_lib = static_library('ph_source_twitch', 'sources/twitch/twitch_source.cpp',
-  dependencies : [ytdlp_formats_dep, tools_dep])
+source_chat_common_lib = static_library('ph_source_chat_common', 'sources/chat_common.cpp',
+  dependencies : [media_dep])
+source_chat_common_dep = declare_dependency(link_with : source_chat_common_lib, dependencies : [media_dep])
+
+source_youtube_lib = static_library('ph_source_youtube',
+  'sources/youtube/youtube_source.cpp',
+  'sources/youtube/youtube_chat.cpp',
+  dependencies : [ytdlp_formats_dep, tools_dep, source_chat_common_dep])
+source_twitch_lib = static_library('ph_source_twitch',
+  'sources/twitch/twitch_source.cpp',
+  'sources/twitch/twitch_chat.cpp',
+  dependencies : [ytdlp_formats_dep, tools_dep, source_chat_common_dep])
+source_kick_lib = static_library('ph_source_kick',
+  'sources/kick/kick_chat.cpp',
+  dependencies : [ytdlp_formats_dep, net_dep, source_chat_common_dep])
 source_web_lib = static_library('ph_source_web', 'sources/web/web_source.cpp',
   dependencies : [ytdlp_formats_dep, tools_dep])
 source_direct_lib = static_library('ph_source_direct', 'sources/direct/direct_source.cpp',
@@ -104,8 +115,8 @@ source_local_lib = static_library('ph_source_local', 'sources/local/local_source
 source_live_lib = static_library('ph_source_live', 'sources/live/live_source.cpp',
   dependencies : [media_dep])
 sources_dep = declare_dependency(
-  link_with : [source_youtube_lib, source_twitch_lib, source_web_lib, source_direct_lib, source_local_lib, source_live_lib,
-    ytdlp_formats_lib],
+  link_with : [source_youtube_lib, source_twitch_lib, source_kick_lib, source_web_lib, source_direct_lib,
+    source_local_lib, source_live_lib, ytdlp_formats_lib, source_chat_common_lib],
   dependencies : [tools_dep, media_dep, json_dep])
 
 # --- player: интерфейс и бэкенд libmpv --------------------------------------------
@@ -238,6 +249,8 @@ client_core_lib = static_library('ph_client_core',
   'client/stream_actions.cpp',
   'client/broadcast_watches.cpp',
   'client/broadcast_layout.cpp',
+  'client/room_activity.cpp',
+  'client/chat_service.cpp',
   dependencies : [net_dep, room_dep, sync_dep, media_dep])
 client_core_dep = declare_dependency(link_with : client_core_lib,
   dependencies : [net_dep, room_dep, sync_dep, media_dep])

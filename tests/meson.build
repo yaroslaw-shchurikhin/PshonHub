@@ -6,6 +6,7 @@ test_inc = include_directories('../third_party/stb')
 
 server_tests = executable('server_tests',
   'test_assets.cpp',
+  'test_log.cpp',
   'test_stb_write.cpp',
   'test_strings.cpp',
   'test_timeline.cpp',

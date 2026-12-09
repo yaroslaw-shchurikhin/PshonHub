@@ -29,6 +29,7 @@ struct video_frame_t {
 struct window_requests_t {
     bool m_toggle_pip = false;
     bool m_toggle_fullscreen = false;
+    bool m_exit_fullscreen = false;
     bool m_close_pip = false;
     bool m_focus_main = false;
     bool m_theme_changed = false;
@@ -60,7 +61,7 @@ struct video_overlay_state_t {
     bool m_focused = false;       // в последнем кадре клавиатурный фокус был на кнопке управления
 };
 
-enum class sidebar_tab_t { queue, search, history, members };
+enum class sidebar_tab_t { queue, search, history, members, chat };
 // Разделы комнаты в верхней панели. Переключение раздела — только навигация: эфир не открывается
 // и команды воспроизведения комнате не отправляются (действия эфиров — app_t::run_stream_action).
 enum class room_section_t { watch, streams };
@@ -117,9 +118,14 @@ struct main_ui_state_t {
     int64_t m_controls_until_ms = 0;
     ImVec2 m_last_mouse{0, 0};
     bool m_fullscreen = false;
+    std::optional<uint64_t> m_fullscreen_watch; // id просмотра эфира во весь экран (nullopt — общее видео)
+    std::optional<uint64_t> m_hovered_watch;    // плитка эфира под указателем на сцене «Эфиров»
     bool m_in_pip = false;
     std::string m_drag_item;
     int64_t m_click_pause_at_ms = 0; // отложенная пауза по одиночному щелчку на видео
+    bool m_chat_follow = true;
+    uint64_t m_chat_seen_revision = 0;
+    size_t m_chat_seen_visible = 0;
 
     // Настройки
     bool m_settings_open = false;
@@ -175,6 +181,7 @@ struct detached_ui_state_t {
     uint64_t m_watch = 0;
     video_frame_t m_frame;
     video_overlay_state_t m_overlay;
+    bool m_fullscreen = false;
     bool m_on_top = false;
     std::string m_on_top_unsupported; // пусто — «поверх остальных» доступно
 };
@@ -200,6 +207,8 @@ void draw_streams_stage_empty(app_t& app, main_ui_state_t& state, ImVec2 min, Im
 // её место в раскладке.
 void draw_broadcast_stage(app_t& app, main_ui_state_t& state, const video_frame_t& frame, ImVec2 size,
                           window_requests_t& requests);
+// Полноэкранный просмотр чужого эфира в главном окне: кадр на весь экран, подпись, звук и выход.
+void draw_broadcast_fullscreen(app_t& app, main_ui_state_t& state, uint64_t watch_id, window_requests_t& requests);
 // Размеры плиток сцены при текущем масштабе: промежуток, верхняя полоса, минимум свободной плитки,
 // видимая часть полосы, ширина миниатюры (по ним же самотест находит плитки и их ручки).
 client::tile_metrics_t broadcast_tile_metrics();

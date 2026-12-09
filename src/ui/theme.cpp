@@ -147,6 +147,30 @@ ImVec4 mix(const ImVec4& a, const ImVec4& b, float t) {
     return ImVec4(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, 1.0f);
 }
 
+ImVec4 readable_name_color(uint32_t value, const palette_t& p) {
+    const ImVec4 c(static_cast<float>((value >> 16) & 0xFF) / 255.0f,
+                   static_cast<float>((value >> 8) & 0xFF) / 255.0f,
+                   static_cast<float>(value & 0xFF) / 255.0f, 1.0f);
+    const auto lum = [](const ImVec4& v) { return 0.2126f * v.x + 0.7152f * v.y + 0.0722f * v.z; };
+    const float l = lum(c);
+    const float bg_l = lum(p.m_bg);
+    const float text_l = lum(p.m_text);
+    if (bg_l < 0.5f) {
+        constexpr float k_min_dark_l = 0.35f;
+        if (l < k_min_dark_l && text_l > l) {
+            const float t = std::clamp((k_min_dark_l - l) / (text_l - l), 0.0f, 1.0f);
+            return mix(c, p.m_text, t);
+        }
+    } else {
+        constexpr float k_max_light_l = 0.45f;
+        if (l > k_max_light_l && l > text_l) {
+            const float t = std::clamp((l - k_max_light_l) / (l - text_l), 0.0f, 1.0f);
+            return mix(c, p.m_text, t);
+        }
+    }
+    return c;
+}
+
 ImU32 color(const ImVec4& c, float alpha) {
     return ImGui::ColorConvertFloat4ToU32(ImVec4(c.x, c.y, c.z, c.w * alpha));
 }

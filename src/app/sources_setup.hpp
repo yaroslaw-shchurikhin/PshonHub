@@ -1,10 +1,14 @@
 #pragma once
 
+#include "media/chat.hpp"
 #include "media/source.hpp"
 #include "sources/direct/direct_source.hpp"
+#include "sources/kick/kick_chat.hpp"
 #include "sources/local/local_source.hpp"
+#include "sources/twitch/twitch_chat.hpp"
 #include "sources/twitch/twitch_source.hpp"
 #include "sources/web/web_source.hpp"
+#include "sources/youtube/youtube_chat.hpp"
 #include "sources/youtube/youtube_source.hpp"
 #include "tools/ytdlp.hpp"
 
@@ -23,6 +27,13 @@ inline void register_sources(media::source_registry_t& registry, const std::shar
     registry.add(std::make_unique<sources::local_source_t>());
     registry.add(std::make_unique<sources::web_source_t>(ytdlp));
     registry.add(std::make_unique<sources::direct_source_t>());
+}
+
+// Единственное место, где перечислены провайдеры чата прямых эфиров.
+inline void register_chats(media::chat_registry_t& chats) {
+    chats.add(std::make_unique<sources::twitch_chat_t>());
+    chats.add(std::make_unique<sources::youtube_chat_t>());
+    chats.add(std::make_unique<sources::kick_chat_t>());
 }
 
 } // namespace ph::app

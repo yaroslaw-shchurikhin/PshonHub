@@ -102,6 +102,8 @@ struct broadcast_layout_t {
     std::vector<uint64_t> detached_watches() const;
     // В раскладке комнаты есть плитка эфира (не только общее видео и не только отдельные окна).
     bool has_broadcast_tiles() const;
+    // Какой эфир раскрыть во весь экран по клавише F на сцене «Эфиров» (nullopt — общего плеера).
+    std::optional<uint64_t> default_fullscreen_watch(std::optional<uint64_t> hovered = {}) const;
     // Сделать плитку главной: она становится первой, прежняя главная — первой в полосе миниатюр, режим — focus.
     void make_main(tile_id_t tile);
     // Главная плитка с учётом закрытых (nullopt — плиток нет).

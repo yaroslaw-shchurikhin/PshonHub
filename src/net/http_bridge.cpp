@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <future>
+#include <vector>
 
 namespace ph::net {
 
@@ -107,6 +108,7 @@ struct http_socks_bridge_t::impl_t : std::enable_shared_from_this<impl_t> {
     std::string m_token;
     std::string m_expected_auth;
     tcp::acceptor m_acceptor;
+    std::vector<std::weak_ptr<tcp::socket>> m_sockets; // только в потоке m_io
     std::atomic<uint16_t> m_port{0};
     std::atomic<bool> m_stopped{false};
 
@@ -114,18 +116,25 @@ struct http_socks_bridge_t::impl_t : std::enable_shared_from_this<impl_t> {
         : m_io(io), m_proxy(std::move(proxy)), m_token(std::move(token)),
           m_expected_auth("Basic " + base64("ph:" + m_token)), m_acceptor(io) {}
 
-    awaitable<void> handle(tcp::socket client) {
+    void track(const std::shared_ptr<tcp::socket>& socket) {
+        std::erase_if(m_sockets, [](const auto& w) { return w.expired(); });
+        m_sockets.push_back(socket);
+    }
+
+    awaitable<void> handle(tcp::socket raw_client) {
         auto self = shared_from_this();
+        auto client = std::make_shared<tcp::socket>(std::move(raw_client));
+        track(client);
         asio::streambuf buffer(k_max_head);
-        auto [ec, n] = co_await asio::async_read_until(client, buffer, "\r\n\r\n", use_nothrow);
-        if (ec) {
+        auto [ec, n] = co_await asio::async_read_until(*client, buffer, "\r\n\r\n", use_nothrow);
+        if (ec || m_stopped) {
             co_return;
         }
         const std::string head_text(static_cast<const char*>(buffer.data().data()), n);
         buffer.consume(n);
         auto head = parse_head(head_text);
         if (!head) {
-            co_await reply(client, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+            co_await reply(*client, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
             co_return;
         }
 
@@ -133,9 +142,9 @@ struct http_socks_bridge_t::impl_t : std::enable_shared_from_this<impl_t> {
             return str::iequals(h.first, "Proxy-Authorization");
         });
         if (auth == head->m_headers.end() || auth->second != m_expected_auth) {
-            co_await reply(client, "HTTP/1.1 407 Proxy Authentication Required\r\n"
-                                   "Proxy-Authenticate: Basic realm=\"pshonhub\"\r\n"
-                                   "Content-Length: 0\r\nConnection: close\r\n\r\n");
+            co_await reply(*client, "HTTP/1.1 407 Proxy Authentication Required\r\n"
+                                    "Proxy-Authenticate: Basic realm=\"pshonhub\"\r\n"
+                                    "Content-Length: 0\r\nConnection: close\r\n\r\n");
             co_return;
         }
 
@@ -146,14 +155,14 @@ struct http_socks_bridge_t::impl_t : std::enable_shared_from_this<impl_t> {
         if (is_connect) {
             auto hp = split_host_port(head->m_target, 443);
             if (!hp) {
-                co_await reply(client, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+                co_await reply(*client, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
                 co_return;
             }
             std::tie(host, port) = *hp;
         } else {
             auto url = str::parse_url(head->m_target);
             if (!url || url->m_scheme != "http") {
-                co_await reply(client, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+                co_await reply(*client, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
                 co_return;
             }
             host = url->m_host;
@@ -170,25 +179,29 @@ struct http_socks_bridge_t::impl_t : std::enable_shared_from_this<impl_t> {
         }
 
         auto upstream = co_await tcp_connect(host, port, m_proxy, k_connect_timeout);
+        if (m_stopped) {
+            co_return;
+        }
         if (!upstream) {
             log::warn(k_log, "{}:{} via socks failed: {}", host, port, upstream.error().m_message);
-            co_await reply(client, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            co_await reply(*client, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             co_return;
         }
         log::trace(k_log, "tunnel {}:{}", host, port);
-        tcp::socket server = std::move(*upstream);
+        auto server = std::make_shared<tcp::socket>(std::move(*upstream));
+        track(server);
         if (is_connect) {
-            co_await reply(client, "HTTP/1.1 200 Connection established\r\n\r\n");
+            co_await reply(*client, "HTTP/1.1 200 Connection established\r\n\r\n");
         } else {
-            co_await asio::async_write(server, asio::buffer(forward_head), use_nothrow);
+            co_await asio::async_write(*server, asio::buffer(forward_head), use_nothrow);
         }
         // Данные, прочитанные вместе с заголовком (тело запроса или начало TLS).
         if (buffer.size() > 0) {
-            co_await asio::async_write(server, buffer.data(), use_nothrow);
+            co_await asio::async_write(*server, buffer.data(), use_nothrow);
             buffer.consume(buffer.size());
         }
         using namespace asio::experimental::awaitable_operators;
-        co_await (pump(client, server) && pump(server, client));
+        co_await (pump(*client, *server) && pump(*server, *client));
     }
 
     awaitable<void> accept_loop() {
@@ -242,6 +255,13 @@ void http_socks_bridge_t::stop() {
     asio::post(impl->m_io, [impl] {
         boost::system::error_code ec;
         impl->m_acceptor.close(ec);
+        // Закрываем активные туннели: это немедленно выводит mpv из зависшего чтения по HTTP.
+        for (const auto& weak : impl->m_sockets) {
+            if (auto socket = weak.lock()) {
+                socket->close(ec);
+            }
+        }
+        impl->m_sockets.clear();
     });
 }
 

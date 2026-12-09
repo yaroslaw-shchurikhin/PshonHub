@@ -38,6 +38,8 @@ public:
     bool loading() const { return m_pending_generation != 0; }
     const std::string& error() const { return m_error; }
 
+    // Отмена активных запросов/обработки (перед остановкой пула потоков).
+    void cancel();
     // Освобождение GPU-ресурсов (нужен текущий GL-контекст).
     void release();
 

@@ -124,6 +124,9 @@ struct playback_request_t {
     std::vector<stream_t> m_streams;
     std::vector<std::pair<std::string, std::string>> m_http_headers;
     std::string m_user_agent;
+    // Ограничение размера одного HTTP Range-запроса (0 — один открытый запрос до конца файла);
+    // обходит троттлинг открытых соединений на некоторых CDN (включая YouTube).
+    int64_t m_http_chunk_size = 0;
     std::string m_title;
     double m_duration = 0;
     bool m_is_live = false;

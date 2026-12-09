@@ -70,6 +70,7 @@ asio::awaitable<result_t<exchange_t>> exchange(stream_t& stream, const str::url_
     }
     beast::flat_buffer buffer;
     http::response_parser<http::empty_body> head;
+    head.header_limit(64 * 1024);
     head.body_limit(boost::none);
     if (auto [ec, n] = co_await http::async_read_header(stream, buffer, head, use_nothrow); ec) {
         co_return read_error(ec);
@@ -178,8 +179,10 @@ asio::awaitable<result_t<http_response_t>> http_client_t::get(http_request_t req
                 co_return make_error(errc_t::network, std::format("tls handshake with {}: {}", url->m_host, ec.message()));
             }
             response = co_await exchange(stream, *url, request);
-            beast::get_lowest_layer(stream).expires_after(std::chrono::seconds(2));
-            co_await stream.async_shutdown(use_nothrow);
+            if (response) {
+                beast::get_lowest_layer(stream).expires_after(std::chrono::seconds(2));
+                co_await stream.async_shutdown(use_nothrow);
+            }
         } else {
             beast::tcp_stream stream(std::move(*socket));
             response = co_await exchange(stream, *url, request);
@@ -215,6 +218,10 @@ void http_client_t::get_async(http_request_t request, cancel_token_t cancel,
     auto subscription = std::make_shared<cancel_subscription_t>();
     asio::post(m_io, [this, request = std::move(request), cancel, on_done = std::move(on_done), signal,
                       subscription]() mutable {
+        if (cancel.cancelled()) {
+            on_done(make_error(errc_t::cancelled, "cancelled"));
+            return;
+        }
         asio::co_spawn(m_io, get(std::move(request)),
                        asio::bind_cancellation_slot(
                            signal->slot(), [on_done = std::move(on_done), signal, subscription](

@@ -25,6 +25,7 @@ namespace {
 constexpr std::string_view k_log = "app";
 constexpr size_t k_max_recent = 8;
 constexpr int64_t k_toast_ms = 4500;
+constexpr int64_t k_action_toast_ms = 7000;
 constexpr std::string_view k_update_log = "update";
 constexpr int64_t k_update_run_interval_ms = 60 * 60 * 1000;
 constexpr uint64_t k_max_update_size = 1ull << 30;
@@ -94,11 +95,16 @@ app_t::app_t(paths_t paths, std::function<void()> wakeup, bool null_audio) : m_p
     build_updater();
 }
 
-app_t::~app_t() {
+void app_t::prepare_shutdown() {
+    if (m_shutdown_prepared) {
+        return;
+    }
+    m_shutdown_prepared = true;
     *m_alive = false;
+    m_shutdown_cancel.cancel();
     if (m_updater) {
         m_updater->set_on_event({});
-        m_updater.reset();
+        m_updater->cancel();
     }
     if (m_search.m_cancel) {
         m_search.m_cancel->cancel();
@@ -106,23 +112,69 @@ app_t::~app_t() {
     if (m_bg_upload.m_cancel) {
         m_bg_upload.m_cancel->cancel();
     }
-    save_settings();
-    m_room->disconnect();
+    for (const auto& pending : m_pending_adds) {
+        if (pending.m_cancel) {
+            pending.m_cancel->cancel();
+        }
+    }
+    for (const auto& background : m_background_adds) {
+        if (background.m_cancel) {
+            background.m_cancel->cancel();
+        }
+    }
+    if (m_backdrop) {
+        m_backdrop->cancel();
+    }
+    if (m_thumbnails) {
+        m_thumbnails->cancel();
+    }
+    if (m_chat) {
+        m_chat->close();
+    }
+    if (m_bridge) {
+        m_bridge->stop();
+    }
+    if (m_room) {
+        m_room->disconnect();
+    }
     m_playback.reset();
-    m_broadcasts.reset(); // отпускает потоки эфиров до остановки live_service_t
 #if PH_HAVE_LIVE
     if (m_live) {
         m_live->shutdown();
     }
 #endif
+    if (m_player) {
+        m_player->stop();
+    }
+    if (m_broadcasts) {
+        m_broadcasts->close_all();
+    }
+}
+
+app_t::~app_t() {
+    prepare_shutdown();
+    save_settings();
+    log::debug(k_log, "shutdown: resetting chat");
+    m_chat.reset();
+    log::debug(k_log, "shutdown: resetting updater");
+    m_updater.reset();
+    log::debug(k_log, "shutdown: resetting broadcasts");
+    m_broadcasts.reset(); // отпускает потоки эфиров до остановки пула и live_service_t
+    log::debug(k_log, "shutdown: resetting player");
+    m_player.reset();
+    log::debug(k_log, "shutdown: stopping worker pool");
     m_pool.shutdown(); // задачи пула ссылаются на сервисы приложения
 #if PH_HAVE_LIVE
+    log::debug(k_log, "shutdown: resetting live service");
     m_live.reset();
 #endif
+    log::debug(k_log, "shutdown: resetting room");
     m_room.reset();
+    log::debug(k_log, "shutdown: stopping bridge");
     if (m_bridge) {
         m_bridge->stop();
     }
+    log::debug(k_log, "shutdown: app destroyed");
 }
 
 void app_t::build_services(bool null_audio) {
@@ -130,6 +182,7 @@ void app_t::build_services(bool null_audio) {
     apply_dependency_settings();
     m_ytdlp = std::make_shared<tools::ytdlp_t>([this] { return m_deps->ytdlp_config(); });
     app::register_sources(m_registry, m_ytdlp, &m_http);
+    app::register_chats(m_chats);
     if (auto* local = dynamic_cast<sources::local_source_t*>(m_registry.find("local"))) {
         std::vector<std::filesystem::path> folders;
         for (const auto& f : m_settings.m_library_folders) {
@@ -149,9 +202,25 @@ void app_t::build_services(bool null_audio) {
 
     m_media = std::make_unique<client::media_service_t>(
         m_registry, m_pool, m_queue, [this](const media::source_t& source) { return source_context(source); });
+    m_chat = std::make_unique<client::chat_service_t>(
+        m_chats, m_queue, [this](const media_item_t& item) {
+            media::chat_context_t ctx;
+            ctx.m_io = &m_net.io();
+            ctx.m_http = &m_http;
+            if (m_settings.proxy_for(item.m_source)) {
+                ctx.m_proxy = proxy();
+            }
+            return ctx;
+        });
 
     client::room_client_t::callbacks_t cb;
     cb.m_on_error = [this](std::string code, std::string message) { on_room_error(code, message); };
+    cb.m_on_connected = [this] {
+        // Список комнат запрашиваем только после welcome (и заново после переподключения в лобби).
+        if (!m_room->is_local() && !m_room->in_room()) {
+            m_room->list_rooms();
+        }
+    };
     cb.m_on_joined = [this] {
         m_pending_join.reset();
         notify(std::format("Вы в комнате «{}»", m_room->room().m_settings.m_name), toast_level_t::success);
@@ -162,8 +231,14 @@ void app_t::build_services(bool null_audio) {
         } else if (reason == "membership expired") {
             notify("Комната больше недоступна", toast_level_t::warning);
         }
+        if (!m_room->is_local() && m_room->state() == client::connection_state_t::connected) {
+            m_room->list_rooms();
+        }
     };
-    cb.m_on_room_list = [this](std::vector<protocol::room_summary_t> rooms) { m_public_rooms = std::move(rooms); };
+    cb.m_on_room_list = [this](std::vector<protocol::room_summary_t> rooms) {
+        m_public_rooms = std::move(rooms);
+        m_public_rooms_loaded = true;
+    };
     cb.m_on_membership = [this](const std::string& server, const std::string& room, const std::string& member,
                                 const std::string& token) { remember_room(server, room, member, token); };
 #if PH_HAVE_LIVE
@@ -251,36 +326,144 @@ void app_t::tick(int64_t now_us) {
     m_was_owner = owner;
     update_asset_endpoint();
     m_playback->update(now_us);
+    const media_item_t* current_item = m_room->current_item();
+    const bool current_live = current_item && (current_item->m_is_live || m_playback->is_live());
+    int64_t chat_delay_ms = static_cast<int64_t>(std::clamp(m_settings.m_chat_delay_s, 0, 60)) * 1000;
+    if (const auto win = m_playback->live_window()) {
+        const double behind = std::max(0.0, win->m_end - m_playback->display_position(now_us));
+        chat_delay_ms += static_cast<int64_t>(behind * 1000.0);
+    }
+    chat_delay_ms = std::min<int64_t>(chat_delay_ms, 60LL * 60 * 1000);
+    m_chat->set_delay_ms(chat_delay_ms);
+    m_chat->follow(current_item, current_live, m_settings.m_chat_enabled);
     record_history();
     const int64_t now_ms = now_us / 1000;
+    update_room_activity(now_ms);
     if (m_automatic_updates && now_ms >= m_next_update_run_ms) {
         m_next_update_run_ms = now_ms + k_update_run_interval_ms;
         run_automatic_updates();
     }
-    while (!m_toasts.empty() && m_toasts.front().m_until_ms < now_ms) {
-        m_toasts.pop_front();
+    const int64_t dt_ms = m_last_toast_tick_ms > 0 ? std::clamp<int64_t>(now_ms - m_last_toast_tick_ms, 0, 500) : 0;
+    m_last_toast_tick_ms = now_ms;
+    for (auto it = m_toasts.begin(); it != m_toasts.end();) {
+        if (!it->m_hovered) {
+            it->m_remaining_ms -= dt_ms;
+        }
+        if (it->m_remaining_ms <= 0) {
+            it = m_toasts.erase(it);
+        } else {
+            ++it;
+        }
     }
 }
 
 int64_t app_t::next_wakeup_ms(int64_t now_us) const {
+    const int64_t now_ms = now_us / 1000;
     int64_t wake = std::min(m_playback->next_wakeup_ms(now_us), m_broadcasts->next_wakeup_ms());
+    if (m_chat) {
+        wake = std::min(wake, m_chat->next_wakeup_ms(now_ms));
+    }
 #if PH_HAVE_LIVE
     wake = std::min(wake, m_live->next_wakeup_ms());
 #endif
     if (m_room->state() != client::connection_state_t::offline) {
         wake = std::min<int64_t>(wake, 500); // пинги и переподключение
     }
-    if (!m_toasts.empty()) {
-        wake = std::min<int64_t>(wake, std::max<int64_t>(1, m_toasts.front().m_until_ms - now_us / 1000));
+    for (const auto& t : m_toasts) {
+        if (!t.m_hovered) {
+            wake = std::min<int64_t>(wake, std::max<int64_t>(1, t.m_remaining_ms));
+        }
     }
     return wake;
 }
 
 void app_t::notify(std::string text, toast_level_t level) {
-    log::info(k_log, "{}", text);
-    m_toasts.push_back({std::move(text), level, time::steady_ms() + k_toast_ms});
+    toast_t t;
+    t.m_text = std::move(text);
+    t.m_level = level;
+    t.m_duration_ms = k_toast_ms;
+    t.m_remaining_ms = k_toast_ms;
+    notify_toast(std::move(t));
+}
+
+void app_t::notify_toast(toast_t toast) {
+    log::info(k_log, "{}", toast.m_text);
+    if (!toast.m_dedup_key.empty()) {
+        std::erase_if(m_toasts, [&](const toast_t& existing) { return existing.m_dedup_key == toast.m_dedup_key; });
+    }
+    toast.m_id = m_next_toast_id++;
+    if (toast.m_duration_ms <= 0) {
+        toast.m_duration_ms = toast.m_actions.empty() ? k_toast_ms : k_action_toast_ms;
+    }
+    toast.m_remaining_ms = toast.m_duration_ms;
+    m_toasts.push_back(std::move(toast));
     while (m_toasts.size() > 4) {
         m_toasts.pop_front();
+    }
+}
+
+void app_t::dismiss_toast(uint64_t id) {
+    std::erase_if(m_toasts, [id](const toast_t& t) { return t.m_id == id; });
+}
+
+void app_t::set_activity_context(const client::room_activity_context_t& ctx) {
+    m_activity_ctx = ctx;
+    if (ctx.m_in_watch && !ctx.m_fullscreen) {
+        m_activity.mark_watch_seen();
+    }
+    if (ctx.m_shared_visible) {
+        m_activity.mark_watch_seen();
+    }
+    if ((!ctx.m_in_watch && !ctx.m_fullscreen) || ctx.m_streams_hub_visible) {
+        m_activity.mark_streams_seen();
+    }
+}
+
+void app_t::note_local_watch_action() {
+    m_activity.note_local_watch_action(time::steady_ms());
+}
+
+void app_t::update_room_activity(int64_t now_ms) {
+    if (!m_room->in_room()) {
+        m_activity.reset();
+        return;
+    }
+    client::room_activity_context_t ctx = m_activity_ctx;
+    ctx.m_shared_visible = m_layout.has_shared() || m_pip_open;
+    const auto events = m_activity.update(m_room->room(), m_room->streams(), m_room->member_id(), ctx, now_ms);
+    if (!m_settings.m_notify_room_activity || events.empty()) {
+        return;
+    }
+    for (const auto& ev : events) {
+        if (m_activity_ctx.m_fullscreen && !m_settings.m_notify_in_fullscreen) {
+            continue;
+        }
+        toast_t t;
+        t.m_activity = true;
+        t.m_duration_ms = k_action_toast_ms;
+        if (ev.m_kind == client::room_activity_kind_t::stream_started) {
+            t.m_level = toast_level_t::live;
+            t.m_text = std::format("{} начал эфир", ev.m_actor);
+            t.m_subtitle = ev.m_title;
+            t.m_compact_text = ev.m_title.empty() ? t.m_text : std::format("{} · «{}»", t.m_text, ev.m_title);
+            const bool can_watch = stream_action_state(client::stream_action_t::watch_here, ev.m_stream_id).m_enabled;
+            if (can_watch) {
+                t.m_actions.push_back(
+                    {m_activity_ctx.m_in_watch ? "Смотреть" : "Открыть", toast_action_kind_t::watch_stream, ev.m_stream_id, true});
+                t.m_actions.push_back({"В окне", toast_action_kind_t::detach_stream, ev.m_stream_id, false});
+            } else {
+                t.m_actions.push_back({"Все эфиры", toast_action_kind_t::open_streams_list, {}, true});
+            }
+        } else if (ev.m_kind == client::room_activity_kind_t::watch_started) {
+            t.m_level = toast_level_t::info;
+            t.m_dedup_key = "room_watch_started";
+            t.m_text = ev.m_is_live ? "В комнате включили эфир" : "В комнате включили видео";
+            t.m_subtitle = ev.m_title;
+            t.m_compact_text = std::format("В комнате: «{}»", ev.m_title);
+            t.m_actions.push_back({"Перейти", toast_action_kind_t::go_to_watch, {}, true});
+            t.m_actions.push_back({"На сцену", toast_action_kind_t::add_shared_tile, {}, false});
+        }
+        notify_toast(std::move(t));
     }
 }
 
@@ -304,16 +487,19 @@ void app_t::on_room_error(const std::string& code, const std::string& message) {
 
 void app_t::connect_server(const std::string& url) {
     m_settings.m_server_url = url;
+    m_public_rooms.clear();
+    m_public_rooms_loaded = false;
     const auto server_proxy = m_settings.m_proxy_for_server ? proxy() : std::nullopt;
     m_room->connect(url,
                     [this, url, server_proxy](client::transport_t::callbacks_t cb) {
                         return client::make_ws_transport(m_net.io(), m_queue, url, server_proxy, std::move(cb));
                     },
                     m_settings.m_display_name);
-    m_room->list_rooms();
 }
 
 void app_t::connect_local() {
+    m_public_rooms.clear();
+    m_public_rooms_loaded = false;
     m_room->connect("local",
                     [this](client::transport_t::callbacks_t cb) {
                         // Без сервера изображения фона хранятся в кэше клиента.
@@ -335,6 +521,7 @@ void app_t::connect_local() {
 void app_t::disconnect() {
     m_room->disconnect();
     m_public_rooms.clear();
+    m_public_rooms_loaded = false;
 }
 
 void app_t::create_room(const client::create_room_options_t& options) {
@@ -553,6 +740,9 @@ void app_t::add_items(const std::vector<media_item_t>& items, std::string_view m
         notify("Нет прав на изменение очереди", toast_level_t::warning);
         return;
     }
+    if (mode == "play") {
+        note_local_watch_action();
+    }
     m_room->queue_add(items, mode);
 }
 
@@ -696,9 +886,9 @@ void app_t::check_dependencies() {
     }
     m_deps_state.m_checking = true;
     auto* deps = m_deps.get();
-    m_pool.submit([this, deps, alive = m_alive] {
-        auto ytdlp = deps->check_ytdlp({});
-        auto js = deps->check_js_runtime({});
+    m_pool.submit([this, deps, alive = m_alive, token = m_shutdown_cancel.token()] {
+        auto ytdlp = deps->check_ytdlp(token);
+        auto js = deps->check_js_runtime(token);
         m_queue.post([this, alive, ytdlp = std::move(ytdlp), js = std::move(js)]() mutable {
             if (!*alive) {
                 return;
@@ -723,8 +913,8 @@ void app_t::install_ytdlp() {
     m_deps_state.m_message = "Загрузка официальной сборки yt-dlp…";
     const auto download_proxy = m_settings.m_proxy_for_downloads ? proxy() : std::nullopt;
     auto* deps = m_deps.get();
-    m_pool.submit([this, deps, download_proxy, alive = m_alive] {
-        auto result = deps->install_ytdlp(m_http, download_proxy, {});
+    m_pool.submit([this, deps, download_proxy, alive = m_alive, token = m_shutdown_cancel.token()] {
+        auto result = deps->install_ytdlp(m_http, download_proxy, token);
         m_queue.post([this, alive, result = std::move(result)]() mutable {
             if (!*alive) {
                 return;
@@ -1014,6 +1204,19 @@ void app_t::close_detached(uint64_t watch) {
         m_broadcasts->close(w->id());
         update_room_presence(time::steady_us());
     }
+}
+
+bool app_t::open_stream_detached(const std::string& stream_id) {
+    if (const auto* existing = m_broadcasts->find_stream(stream_id)) {
+        return detach_broadcast(existing->id());
+    }
+    if (!run_stream_action(client::stream_action_t::watch_here, stream_id)) {
+        return false;
+    }
+    if (const auto* created = m_broadcasts->find_stream(stream_id)) {
+        return detach_broadcast(created->id());
+    }
+    return false;
 }
 
 void app_t::add_shared_tile() {

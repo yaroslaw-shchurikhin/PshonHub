@@ -118,6 +118,16 @@ void tab_general(app_t& app, window_requests_t& requests) {
     if (ImGui::IsItemDeactivatedAfterEdit()) {
         app.room().set_name(s.m_display_name);
     }
+    section_gap();
+    section_title("Уведомления");
+    setting_toggle("##notify_room_activity", "Уведомлять о новых эфирах и видео в другой вкладке",
+                   &s.m_notify_room_activity,
+                   "Показывать интерактивную карточку, когда кто-то начал эфир или включил видео в комнате.");
+    ImGui::BeginDisabled(!s.m_notify_room_activity);
+    setting_toggle("##notify_in_fullscreen", "Показывать компактные уведомления в полноэкранном режиме",
+                   &s.m_notify_in_fullscreen,
+                   "В полноэкранном режиме уведомления сжимаются до одной строки поверх видео и не забирают фокус.");
+    ImGui::EndDisabled();
 }
 
 void tab_playback(app_t& app, main_ui_state_t& state) {
@@ -257,6 +267,24 @@ void tab_playback(app_t& app, main_ui_state_t& state) {
             }
             local->set_library_folders(std::move(folders));
         }
+    }
+    section_gap();
+    section_title("Чат трансляций");
+    if (setting_toggle("##chat", "Показывать чат прямых эфиров", &s.m_chat_enabled,
+                       "Вкладка «Чат» появляется в боковой панели, когда в комнате идёт эфир Twitch, YouTube или "
+                       "Kick. Только чтение; каждый участник подключается к чату сам.")) {
+        app.save_settings();
+    }
+    if (s.m_chat_enabled) {
+        field_label("Дополнительная задержка, с");
+        field_width(tok::field_md);
+        if (ImGui::SliderInt("##chat_delay", &s.m_chat_delay_s, 0, 60, "%d с")) {
+            s.m_chat_delay_s = std::clamp(s.m_chat_delay_s, 0, 60);
+        }
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+            app.save_settings();
+        }
+        wrapped_dim("Если сообщения опережают картинку. Отставание при перемотке эфира учитывается само.");
     }
 }
 

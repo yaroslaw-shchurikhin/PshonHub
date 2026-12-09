@@ -7,15 +7,19 @@
 #include "core/strings.hpp"
 #include "core/time.hpp"
 #include "net/http_bridge.hpp"
+#include "net/http_client.hpp"
 #include "net/net_thread.hpp"
 #include "player/mpv_player.hpp"
 #include "tools/dependencies.hpp"
 
 #include <mpv/client.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -26,6 +30,8 @@ int main(int argc, char** argv) {
     std::string url;
     std::optional<net::socks_proxy_t> proxy;
     int seconds = 8;
+    bool seconds_set = false;
+    bool chat_mode = false;
     int max_height = 1080;
     std::string auth_browser;
     int seek_back = 0;
@@ -33,7 +39,9 @@ int main(int argc, char** argv) {
     bool from_end = false; // --seek-back отсчитывает от конца записи, а не от текущей позиции
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
-        if (arg == "--proxy" && i + 1 < argc) {
+        if (arg == "--chat") {
+            chat_mode = true;
+        } else if (arg == "--proxy" && i + 1 < argc) {
             proxy = net::socks_proxy_t::parse(argv[++i]);
             if (!proxy) {
                 std::fprintf(stderr, "bad proxy\n");
@@ -41,6 +49,7 @@ int main(int argc, char** argv) {
             }
         } else if (arg == "--seconds" && i + 1 < argc) {
             seconds = std::atoi(argv[++i]);
+            seconds_set = true;
         } else if (arg == "--max-height" && i + 1 < argc) {
             max_height = std::atoi(argv[++i]);
         } else if (arg == "--auth-browser" && i + 1 < argc) {
@@ -64,8 +73,12 @@ int main(int argc, char** argv) {
         }
     }
     if (url.empty()) {
-        std::puts("usage: pshonhub-probe <url> [--proxy socks5h://127.0.0.1:2080] [--seconds N] [--max-height H] [--auth-browser chrome] [--seek-back N [--from-end]] [--mpv name=value]");
+        std::puts("usage: pshonhub-probe <url> [--chat] [--proxy socks5h://127.0.0.1:2080] [--seconds N] [--max-height H] "
+                  "[--auth-browser chrome] [--seek-back N [--from-end]] [--mpv name=value]");
         return 2;
+    }
+    if (chat_mode && !seconds_set) {
+        seconds = 20;
     }
 
     tools::dependency_manager_t deps(std::filesystem::temp_directory_path() / "pshonhub-probe", {});
@@ -82,9 +95,106 @@ int main(int argc, char** argv) {
     media::source_t* source = registry.match(url);
     if (!source) {
         std::fprintf(stderr, "no source accepts this input\n");
-        return 1;
+        return chat_mode ? 2 : 1;
     }
     std::printf("source: %s\n", source->info().m_id.c_str());
+    if (chat_mode) {
+        media_item_t item;
+        if (auto quick = source->quick_item(url)) {
+            item = std::move(*quick);
+        } else {
+            item.m_source = source->info().m_id;
+            item.m_locator = url;
+        }
+        item.m_is_live = true;
+
+        media::chat_registry_t chats;
+        app::register_chats(chats);
+        media::chat_provider_t* provider = chats.find(item);
+        if (!provider) {
+            std::fprintf(stderr, "no chat provider for %s\n", url.c_str());
+            return 2;
+        }
+        std::printf("chat provider: %.*s\n", static_cast<int>(provider->display_name().size()),
+                    provider->display_name().data());
+
+        net::net_thread_t net;
+        net::http_client_t http(net.io());
+        std::atomic<bool> ever_connected{false};
+        std::atomic<bool> failed{false};
+        std::atomic<bool> ended{false};
+        std::atomic<int> msg_count{0};
+
+        media::chat_events_t events;
+        events.m_on_state = [&](media::chat_state_t st, std::string text) {
+            const char* name = st == media::chat_state_t::connecting ? "connecting"
+                             : st == media::chat_state_t::connected  ? "connected"
+                             : st == media::chat_state_t::ended      ? "ended"
+                                                                     : "failed";
+            std::printf("[state] %s%s%s\n", name, text.empty() ? "" : ": ", text.c_str());
+            std::fflush(stdout);
+            if (st == media::chat_state_t::connected) {
+                ever_connected = true;
+                failed = false;
+            } else if (st == media::chat_state_t::failed) {
+                failed = true;
+            } else if (st == media::chat_state_t::ended) {
+                ended = true;
+            }
+        };
+        events.m_on_messages = [&](std::vector<media::chat_message_t> msgs) {
+            for (const auto& m : msgs) {
+                ++msg_count;
+                std::string badges;
+                for (const auto b : m.m_badges) {
+                    if (!badges.empty()) {
+                        badges += ',';
+                    }
+                    switch (b) {
+                    case media::chat_badge_t::broadcaster: badges += "host"; break;
+                    case media::chat_badge_t::moderator: badges += "mod"; break;
+                    case media::chat_badge_t::vip: badges += "vip"; break;
+                    case media::chat_badge_t::subscriber: badges += "sub"; break;
+                    case media::chat_badge_t::member: badges += "member"; break;
+                    case media::chat_badge_t::founder: badges += "founder"; break;
+                    case media::chat_badge_t::verified: badges += "verified"; break;
+                    }
+                }
+                if (m.m_highlight && !m.m_highlight_label.empty()) {
+                    std::printf("[%s] (%s) %s: %s\n", badges.c_str(), m.m_highlight_label.c_str(),
+                                m.m_author.c_str(), m.m_text.c_str());
+                } else {
+                    std::printf("[%s] %s: %s\n", badges.c_str(), m.m_author.c_str(), m.m_text.c_str());
+                }
+            }
+            std::fflush(stdout);
+        };
+        events.m_on_deleted = [](std::vector<std::string> ids) {
+            std::printf("[deleted] %zu message(s)\n", ids.size());
+            std::fflush(stdout);
+        };
+        events.m_on_author_cleared = [](std::string author_id) {
+            std::printf("[cleared] author %s\n", author_id.c_str());
+            std::fflush(stdout);
+        };
+
+        media::chat_context_t chat_ctx{&net.io(), &http, proxy};
+        auto session = provider->open(item, chat_ctx, std::move(events));
+        if (!session) {
+            std::fprintf(stderr, "cannot open chat session\n");
+            return 1;
+        }
+        const int64_t deadline = time::steady_ms() + static_cast<int64_t>(std::max(1, seconds)) * 1000;
+        while (time::steady_ms() < deadline && !failed.load() && !ended.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        session->close();
+        session.reset();
+        net.stop();
+        std::printf("chat probe done: connected=%d failed=%d messages=%d\n", ever_connected.load() ? 1 : 0,
+                    failed.load() ? 1 : 0, msg_count.load());
+        return (ever_connected.load() && !failed.load()) ? 0 : 1;
+    }
     media::source_context_t ctx;
     ctx.m_proxy = proxy;
     ctx.m_auth_browser = auth_browser; // вход из браузера, как «Вход из браузера» в настройках приложения
@@ -109,9 +219,13 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::printf("resolve_playback: %lld ms (cached metadata reused)\n", static_cast<long long>(time::steady_ms() - t0));
-    std::printf("  quality: %s, streams: %zu, qualities: %zu, audio tracks: %zu, subtitles: %zu\n",
+    std::printf("  quality: %s, streams: %zu, qualities: %zu, audio tracks: %zu, subtitles: %zu",
                 request->m_selected_quality.c_str(), request->m_streams.size(), request->m_qualities.size(),
                 request->m_audio_tracks.size(), request->m_subtitles.size());
+    if (request->m_http_chunk_size > 0) {
+        std::printf(", http_chunk: %lld", static_cast<long long>(request->m_http_chunk_size));
+    }
+    std::printf("\n");
     // Какие именно потоки выбраны: по itag и протоколу видно, не попала ли дорожка в HLS.
     for (const auto& stream : request->m_streams) {
         const char* kind = stream.m_kind == media::stream_kind_t::video   ? "video"
@@ -150,6 +264,11 @@ int main(int argc, char** argv) {
     mpv_set_option_string(mpv, "msg-level", "all=warn");
     mpv_set_option_string(mpv, "http-proxy", http_proxy.c_str());
     mpv_set_option_string(mpv, "user-agent", request->m_user_agent.empty() ? "Mozilla/5.0" : request->m_user_agent.c_str());
+    mpv_set_option_string(mpv, "stream-lavf-o",
+                          player::mpv_player_t::build_stream_lavf_options(request->m_http_chunk_size).c_str());
+    if (request->m_http_chunk_size > 0) {
+        mpv_set_option_string(mpv, "curl-max-request-size", std::to_string(request->m_http_chunk_size).c_str());
+    }
     for (const auto& [name, value] : mpv_options) {
         if (mpv_set_option_string(mpv, name.c_str(), value.c_str()) < 0) {
             std::fprintf(stderr, "mpv option %s rejected\n", name.c_str());

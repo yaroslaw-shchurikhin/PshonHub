@@ -2,6 +2,7 @@
 
 #include "core/log.hpp"
 #include "core/paths.hpp"
+#include "platform/aspect_resize.hpp"
 
 #include <SDL3/SDL_misc.h>
 #include <SDL3/SDL_stdinc.h>
@@ -10,10 +11,125 @@
 
 #import <Cocoa/Cocoa.h>
 #include <Carbon/Carbon.h>
+#import <objc/runtime.h>
 
 #include <array>
 
+// Перехватывает изменение размера PiP-окна через windowWillResize:toSize: вместо
+// NSWindow.contentAspectRatio, чтобы AppKit разрешал тянуть окно не только за углы,
+// но и за любую из четырёх сторон, сохраняя пропорции видео.
+@interface PHPipWindowDelegate : NSObject <NSWindowDelegate> {
+    id<NSWindowDelegate> _orig;
+    double _aspect;
+    ph::platform::aspect_resize_state_t _state;
+    BOOL _in_live_resize;
+}
+- (instancetype)initWithOriginal:(id<NSWindowDelegate>)orig;
+- (void)setAspect:(double)aspect;
+@end
+
+@implementation PHPipWindowDelegate
+
+- (instancetype)initWithOriginal:(id<NSWindowDelegate>)orig {
+    self = [super init];
+    if (self) {
+        _orig = orig;
+        _aspect = 0.0;
+        _state = {};
+        _in_live_resize = NO;
+    }
+    return self;
+}
+
+- (void)setAspect:(double)aspect {
+    _aspect = aspect;
+}
+
+- (void)windowWillStartLiveResize:(NSNotification*)notification {
+    NSWindow* win = [notification object];
+    if (win) {
+        const NSRect content = [win contentRectForFrameRect:[win frame]];
+        _state = {content.size.width, content.size.height, false, false};
+    } else {
+        _state = {};
+    }
+    _in_live_resize = YES;
+    if (_orig && [_orig respondsToSelector:@selector(windowWillStartLiveResize:)]) {
+        [_orig windowWillStartLiveResize:notification];
+    }
+}
+
+- (void)windowDidEndLiveResize:(NSNotification*)notification {
+    _in_live_resize = NO;
+    if (_orig && [_orig respondsToSelector:@selector(windowDidEndLiveResize:)]) {
+        [_orig windowDidEndLiveResize:notification];
+    }
+}
+
+- (void)windowWillClose:(NSNotification*)notification {
+    id<NSWindowDelegate> orig = _orig;
+    _orig = nil;
+    if (orig && [orig respondsToSelector:@selector(windowWillClose:)]) {
+        [orig windowWillClose:notification];
+    }
+}
+
+- (NSSize)windowWillResize:(NSWindow*)sender toSize:(NSSize)frameSize {
+    if (_aspect <= 0.0) {
+        if (_orig && [_orig respondsToSelector:@selector(windowWillResize:toSize:)]) {
+            return [_orig windowWillResize:sender toSize:frameSize];
+        }
+        return frameSize;
+    }
+    const NSRect content = [sender contentRectForFrameRect:NSMakeRect(0, 0, frameSize.width, frameSize.height)];
+    const NSSize min_size = [sender contentMinSize];
+    ph::platform::aspect_resize_state_t local_state;
+    ph::platform::aspect_resize_state_t* st = &_state;
+    if (!_in_live_resize) {
+        const NSRect cur_content = [sender contentRectForFrameRect:[sender frame]];
+        local_state = {cur_content.size.width, cur_content.size.height, false, false};
+        st = &local_state;
+    }
+    const auto next = ph::platform::constrain_aspect_resize(
+        *st, content.size.width, content.size.height, _aspect, min_size.width, min_size.height);
+    const NSRect framed = [sender frameRectForContentRect:NSMakeRect(0, 0, next.m_width, next.m_height)];
+    return framed.size;
+}
+
+- (BOOL)respondsToSelector:(SEL)aSelector {
+    return [super respondsToSelector:aSelector] || (_orig && [_orig respondsToSelector:aSelector]);
+}
+
+- (id)forwardingTargetForSelector:(SEL)aSelector {
+    if (_orig && [_orig respondsToSelector:aSelector]) {
+        return _orig;
+    }
+    return [super forwardingTargetForSelector:aSelector];
+}
+
+- (NSMethodSignature*)methodSignatureForSelector:(SEL)aSelector {
+    NSMethodSignature* sig = [super methodSignatureForSelector:aSelector];
+    if (!sig && _orig) {
+        sig = [(NSObject*)_orig methodSignatureForSelector:aSelector];
+    }
+    return sig;
+}
+
+- (void)forwardInvocation:(NSInvocation*)invocation {
+    if (_orig && [_orig respondsToSelector:[invocation selector]]) {
+        [invocation invokeWithTarget:_orig];
+        return;
+    }
+    [super forwardInvocation:invocation];
+}
+
+@end
+
 namespace ph::platform {
+
+namespace {
+const char k_pip_delegate_key = 0;
+} // namespace
 
 void configure_pip_window(SDL_Window* window, bool always_on_top) {
     const SDL_PropertiesID props = SDL_GetWindowProperties(window);
@@ -32,6 +148,49 @@ void configure_pip_window(SDL_Window* window, bool always_on_top) {
     }
     [ns_window setCollectionBehavior:behavior];
     [ns_window setHidesOnDeactivate:NO];
+}
+
+void set_pip_aspect_ratio(SDL_Window* window, float aspect) {
+    if (!window) {
+        return;
+    }
+    const SDL_PropertiesID props = SDL_GetWindowProperties(window);
+    NSWindow* ns_window = (__bridge NSWindow*)SDL_GetPointerProperty(props, SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);
+    if (!ns_window) {
+        return;
+    }
+    // Сбрасываем contentAspectRatio, иначе AppKit блокирует изменение размера за стороны.
+    [ns_window setContentResizeIncrements:NSMakeSize(1.0, 1.0)];
+    PHPipWindowDelegate* wrapper = objc_getAssociatedObject(ns_window, &k_pip_delegate_key);
+    if (!wrapper) {
+        wrapper = [[PHPipWindowDelegate alloc] initWithOriginal:[ns_window delegate]];
+        objc_setAssociatedObject(ns_window, &k_pip_delegate_key, wrapper, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [ns_window setDelegate:wrapper];
+        [wrapper release];
+    }
+    [wrapper setAspect:static_cast<double>(aspect)];
+}
+
+window_cursor_t probe_window_cursor(SDL_Window* window) {
+    if (!window) {
+        return {cursor_state_t::outside, 0.0f, 0.0f};
+    }
+    const SDL_PropertiesID props = SDL_GetWindowProperties(window);
+    NSWindow* ns_window = (__bridge NSWindow*)SDL_GetPointerProperty(props, SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);
+    if (!ns_window) {
+        return {cursor_state_t::outside, 0.0f, 0.0f};
+    }
+    const NSPoint screen = [NSEvent mouseLocation];
+    if ([NSWindow windowNumberAtPoint:screen belowWindowWithWindowNumber:0] != [ns_window windowNumber]) {
+        return {cursor_state_t::outside, 0.0f, 0.0f};
+    }
+    const NSRect content = [ns_window contentRectForFrameRect:[ns_window frame]];
+    const float x = static_cast<float>(screen.x - content.origin.x);
+    const float y = static_cast<float>(content.origin.y + content.size.height - screen.y);
+    if (x < 0.0f || y < 0.0f || x >= content.size.width || y >= content.size.height) {
+        return {cursor_state_t::outside, 0.0f, 0.0f};
+    }
+    return {cursor_state_t::inside, x, y};
 }
 
 bool set_window_on_top(SDL_Window* window, bool on_top) {

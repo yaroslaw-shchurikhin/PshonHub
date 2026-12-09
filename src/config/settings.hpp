@@ -58,6 +58,8 @@ struct settings_t {
     std::string m_subtitle_language;
     std::vector<std::string> m_library_folders;
     std::string m_youtube_auth_browser; // "", "safari", "chrome", "firefox", ... — вход YouTube из браузера
+    bool m_chat_enabled = true;         // вкладка «Чат» для прямых эфиров Twitch, YouTube и Kick
+    int m_chat_delay_s = 0;             // дополнительная задержка чата, с (0–60)
 
     // Сеть
     bool m_proxy_enabled = false;
@@ -77,7 +79,7 @@ struct settings_t {
     window_geometry_t m_pip_window;
     float m_pip_opacity = 1.0f;
     bool m_pip_always_on_top = true;
-    bool m_pip_hide_main = true;
+    bool m_pip_hide_main = false;
     bool m_global_hotkeys = true;
 
     // Внешние зависимости
@@ -105,6 +107,10 @@ struct settings_t {
 
     bool m_update_check_automatically = true;
     bool m_update_download_automatically = false;
+
+    // Уведомления
+    bool m_notify_room_activity = true;
+    bool m_notify_in_fullscreen = true;
 
     bool proxy_for(const std::string& source_id) const {
         if (!m_proxy_enabled) {

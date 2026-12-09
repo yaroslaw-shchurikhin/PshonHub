@@ -131,3 +131,33 @@ TEST_CASE("video decoding is off in a hidden window by default and the choice is
     s.m_video_off_when_hidden = false;
     CHECK_FALSE(config::deserialize(config::serialize(s)).m_video_off_when_hidden);
 }
+
+TEST_CASE("stream chat settings defaults, round trip and range check") {
+    const config::settings_t defaults;
+    CHECK(defaults.m_chat_enabled);
+    CHECK(defaults.m_chat_delay_s == 0);
+
+    config::settings_t s;
+    s.m_chat_enabled = false;
+    s.m_chat_delay_s = 15;
+    const auto restored = config::deserialize(config::serialize(s));
+    CHECK_FALSE(restored.m_chat_enabled);
+    CHECK(restored.m_chat_delay_s == 15);
+
+    CHECK(config::deserialize(R"({"chat_delay_s":-5})").m_chat_delay_s == 0);
+    CHECK(config::deserialize(R"({"chat_delay_s":61})").m_chat_delay_s == 0);
+    CHECK(config::deserialize(R"({"chat_delay_s":60})").m_chat_delay_s == 60);
+    CHECK(config::deserialize(R"({"chat_enabled":"yes","chat_delay_s":"bad"})").m_chat_enabled);
+}
+
+TEST_CASE("pip keeps main window visible by default and migrates v1 settings") {
+    CHECK_FALSE(config::settings_t{}.m_pip_hide_main);
+    CHECK_FALSE(config::deserialize("{}").m_pip_hide_main);
+    CHECK_FALSE(config::deserialize(R"({"version":1,"pip_hide_main":true})").m_pip_hide_main);
+    CHECK_FALSE(config::deserialize(R"({"pip_hide_main":true})").m_pip_hide_main);
+
+    config::settings_t s;
+    s.m_pip_hide_main = true;
+    CHECK(config::deserialize(config::serialize(s)).m_pip_hide_main);
+    CHECK_FALSE(config::deserialize(R"({"version":2,"pip_hide_main":"yes"})").m_pip_hide_main);
+}

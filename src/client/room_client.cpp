@@ -139,6 +139,7 @@ void room_client_t::disconnect() {
     const bool was_in_room = m_in_room;
     reset_room();
     m_pending_room_request.reset();
+    m_pending_list_rooms = false;
     m_state = connection_state_t::offline;
     m_welcomed = false;
     if (was_in_room && m_callbacks.m_on_left) {
@@ -285,6 +286,13 @@ void room_client_t::handle_message(const std::string& text) {
             send(*m_pending_room_request);
             m_pending_room_request.reset();
         }
+        if (m_callbacks.m_on_connected) {
+            m_callbacks.m_on_connected();
+        }
+        if (m_pending_list_rooms) {
+            m_pending_list_rooms = false;
+            send(make_message(msg::k_list_rooms));
+        }
         changed();
         return;
     }
@@ -326,6 +334,7 @@ void room_client_t::handle_message(const std::string& text) {
         if (m_callbacks.m_on_room_list) {
             m_callbacks.m_on_room_list(std::move(rooms));
         }
+        changed();
         return;
     }
     if (type == msg::k_joined) {
@@ -502,7 +511,12 @@ bool room_client_t::can_edit_queue() const {
 // ---- запросы -------------------------------------------------------------------
 
 void room_client_t::list_rooms() {
-    send(make_message(msg::k_list_rooms));
+    if (m_welcomed) {
+        m_pending_list_rooms = false;
+        send(make_message(msg::k_list_rooms));
+    } else if (m_want_connected) {
+        m_pending_list_rooms = true;
+    }
 }
 
 void room_client_t::create_room(const create_room_options_t& options) {

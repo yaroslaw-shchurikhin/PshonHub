@@ -9,6 +9,7 @@
 #include <mpv/render_gl.h>
 #include <mpv/stream_cb.h>
 
+#include <algorithm>
 #include <charconv>
 #include <format>
 #include <vector>
@@ -108,6 +109,9 @@ constexpr std::string_view k_low_latency_options =
     "demuxer-lavf-o=fflags=+nobuffer,vd-lavc-threads=1,video-latency-hacks=yes,interpolation=no,"
     "audio-buffer=0.05,stream-buffer-size=4k,cache-pause=no";
 
+constexpr std::string_view k_base_stream_lavf_options =
+    "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5";
+
 struct pipe_cookie_t {
     std::shared_ptr<media::byte_pipe_t> m_pipe;
 };
@@ -145,6 +149,13 @@ std::string mpv_player_t::build_url(const media::playback_request_t& request) {
     return url;
 }
 
+std::string mpv_player_t::build_stream_lavf_options(int64_t http_chunk_size) {
+    if (http_chunk_size > 0) {
+        return std::format("{},request_size={}", k_base_stream_lavf_options, http_chunk_size);
+    }
+    return std::string(k_base_stream_lavf_options);
+}
+
 mpv_player_t::mpv_player_t(mpv_config_t config, std::function<void()> wakeup) : m_wakeup(std::move(wakeup)) {
     m_mpv = mpv_create();
     if (!m_mpv) {
@@ -177,7 +188,9 @@ mpv_player_t::mpv_player_t(mpv_config_t config, std::function<void()> wakeup) : 
     opt("cache-pause-wait", "1");
     opt("network-timeout", "20");
     // Переподключение FFmpeg при обрывах HTTP-потока.
-    opt("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5");
+    opt("stream-lavf-o", std::string(k_base_stream_lavf_options));
+    // В части сборок libmpv собран без libcurl — проверяем поддержку опции тихо, без предупреждений.
+    m_has_curl_max_request_size = mpv_set_option_string(m_mpv, "curl-max-request-size", "0") >= 0;
     opt("hr-seek", "yes");
     opt("sub-auto", "no");
     opt("audio-client-name", "PshonHub");
@@ -236,11 +249,26 @@ mpv_player_t::mpv_player_t(mpv_config_t config, std::function<void()> wakeup) : 
 }
 
 mpv_player_t::~mpv_player_t() {
+    cancel_pipes();
     shutdown();
     if (m_mpv) {
         mpv_set_wakeup_callback(m_mpv, nullptr, nullptr);
         mpv_terminate_destroy(m_mpv);
     }
+}
+
+void mpv_player_t::cancel_pipes() {
+    std::lock_guard lock(m_pipes_mutex);
+    for (auto& [generation, pipe] : m_pipes) {
+        pipe->cancel();
+    }
+    m_pipes.clear();
+    for (const auto& weak : m_open_pipes) {
+        if (auto pipe = weak.lock()) {
+            pipe->cancel();
+        }
+    }
+    m_open_pipes.clear();
 }
 
 int mpv_player_t::open_pipe(void* self, char* uri, mpv_stream_cb_info* info) {
@@ -261,6 +289,8 @@ int mpv_player_t::open_pipe(void* self, char* uri, mpv_stream_cb_info* info) {
         }
         pipe = std::move(it->second);
         player->m_pipes.erase(it);
+        std::erase_if(player->m_open_pipes, [](const auto& w) { return w.expired(); });
+        player->m_open_pipes.push_back(pipe);
     }
     info->cookie = new pipe_cookie_t{std::move(pipe)};
     info->read_fn = pipe_read;
@@ -352,6 +382,12 @@ uint64_t mpv_player_t::load(const media::playback_request_t& request, const load
     mpv_set_property_async(m_mpv, 0, "http-header-fields", MPV_FORMAT_NODE, &headers);
     set_string("user-agent", request.m_user_agent.empty() ? std::string("Mozilla/5.0") : request.m_user_agent);
     set_string("http-proxy", options.m_http_proxy);
+    const int64_t chunk_size = request.m_pipe ? 0 : std::max<int64_t>(0, request.m_http_chunk_size);
+    if (m_has_curl_max_request_size) {
+        // Сбрасываем в 0 для потоков без дробления, чтобы ограничение не перетекло на следующий файл.
+        set_string("curl-max-request-size", std::to_string(chunk_size));
+    }
+    set_string("stream-lavf-o", build_stream_lavf_options(chunk_size));
     set_flag("pause", options.m_paused);
     m_status.m_paused = options.m_paused;
 
@@ -388,13 +424,7 @@ uint64_t mpv_player_t::load(const media::playback_request_t& request, const load
 }
 
 void mpv_player_t::stop() {
-    {
-        std::lock_guard lock(m_pipes_mutex);
-        for (auto& [generation, pipe] : m_pipes) {
-            pipe->cancel();
-        }
-        m_pipes.clear();
-    }
+    cancel_pipes();
     ++m_status.m_load_generation;
     m_status.m_has_media = false;
     m_status.m_started = false;
@@ -655,7 +685,11 @@ bool mpv_player_t::init(void* (*get_proc_address)(void* ctx, const char* name), 
 }
 
 void mpv_player_t::shutdown() {
+    cancel_pipes();
     if (m_render) {
+        // Останавливаем воспроизведение до mpv_render_context_free: иначе освобождение VO
+        // может ждать ядро mpv, занятое чтением потока.
+        command({"stop"});
         mpv_render_context_set_update_callback(m_render, nullptr, nullptr);
         mpv_render_context_free(m_render);
         m_render = nullptr;

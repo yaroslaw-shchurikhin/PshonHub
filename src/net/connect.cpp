@@ -34,31 +34,38 @@ const char* socks_reply_text(uint8_t code) {
     }
 }
 
-// Закрывает сокет по истечении таймаута — прерывает любую ожидающую операцию.
+// Закрывает сокет и отменяет резолвер по истечении таймаута — прерывает любую ожидающую операцию.
 class watchdog_t {
 public:
-    watchdog_t(tcp::socket& socket, std::chrono::milliseconds timeout)
-        : m_timer(socket.get_executor()), m_state(std::make_shared<state_t>(&socket)) {
+    watchdog_t(tcp::socket& socket, tcp::resolver& resolver, std::chrono::milliseconds timeout)
+        : m_timer(socket.get_executor()), m_state(std::make_shared<state_t>(&socket, &resolver)) {
         m_timer.expires_after(timeout);
         m_timer.async_wait([state = m_state](const boost::system::error_code& ec) {
-            if (!ec && state->m_socket) {
+            if (!ec) {
                 state->m_expired = true;
-                boost::system::error_code ignored;
-                state->m_socket->close(ignored);
+                if (state->m_resolver) {
+                    state->m_resolver->cancel();
+                }
+                if (state->m_socket) {
+                    boost::system::error_code ignored;
+                    state->m_socket->close(ignored);
+                }
             }
         });
     }
     ~watchdog_t() {
-        // Обработчик может быть уже поставлен в очередь — отвязываем его от сокета.
+        // Обработчик может быть уже поставлен в очередь — отвязываем его от сокета и резолвера.
         m_state->m_socket = nullptr;
+        m_state->m_resolver = nullptr;
         m_timer.cancel();
     }
     bool expired() const { return m_state->m_expired; }
 
 private:
     struct state_t {
-        explicit state_t(tcp::socket* socket) : m_socket(socket) {}
+        state_t(tcp::socket* socket, tcp::resolver* resolver) : m_socket(socket), m_resolver(resolver) {}
         tcp::socket* m_socket;
+        tcp::resolver* m_resolver;
         bool m_expired = false;
     };
     asio::steady_timer m_timer;
@@ -168,14 +175,17 @@ asio::awaitable<result_t<tcp::socket>> tcp_connect(std::string_view host, uint16
                                                    std::chrono::milliseconds timeout, const address_filter_t& filter) {
     auto executor = co_await asio::this_coro::executor;
     tcp::socket socket(executor);
-    watchdog_t watchdog(socket, timeout);
     tcp::resolver resolver(executor);
+    watchdog_t watchdog(socket, resolver, timeout);
 
     const std::string connect_host = proxy ? proxy->m_host : std::string(host);
     const uint16_t connect_port = proxy ? proxy->m_port : port;
     auto [resolve_ec, endpoints] =
         co_await resolver.async_resolve(connect_host, std::to_string(connect_port), use_nothrow);
     if (resolve_ec) {
+        if (watchdog.expired()) {
+            co_return make_error(errc_t::timeout, std::format("resolve {}: timed out", connect_host));
+        }
         co_return make_error(errc_t::network, std::format("resolve {}: {}", connect_host, resolve_ec.message()));
     }
     std::vector<tcp::endpoint> allowed;

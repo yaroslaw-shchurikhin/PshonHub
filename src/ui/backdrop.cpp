@@ -44,10 +44,17 @@ backdrop_t::backdrop_t(client::asset_service_t& assets, worker_pool_t& pool, tas
 
 backdrop_t::~backdrop_t() {
     *m_alive = false;
+    cancel();
+    release();
+}
+
+void backdrop_t::cancel() {
+    ++m_generation;
+    m_pending_generation = 0;
     if (m_fetch) {
         m_fetch->cancel();
+        m_fetch.reset();
     }
-    release();
 }
 
 void backdrop_t::delete_texture(uint64_t& texture) {
