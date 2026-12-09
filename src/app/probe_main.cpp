@@ -16,6 +16,8 @@
 #include <cstdio>
 #include <filesystem>
 #include <string>
+#include <utility>
+#include <vector>
 
 using namespace ph;
 
@@ -25,6 +27,10 @@ int main(int argc, char** argv) {
     std::optional<net::socks_proxy_t> proxy;
     int seconds = 8;
     int max_height = 1080;
+    std::string auth_browser;
+    int seek_back = 0;
+    std::vector<std::pair<std::string, std::string>> mpv_options; // --mpv имя=значение
+    bool from_end = false; // --seek-back отсчитывает от конца записи, а не от текущей позиции
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (arg == "--proxy" && i + 1 < argc) {
@@ -37,6 +43,20 @@ int main(int argc, char** argv) {
             seconds = std::atoi(argv[++i]);
         } else if (arg == "--max-height" && i + 1 < argc) {
             max_height = std::atoi(argv[++i]);
+        } else if (arg == "--auth-browser" && i + 1 < argc) {
+            auth_browser = argv[++i];
+        } else if (arg == "--seek-back" && i + 1 < argc) {
+            seek_back = std::atoi(argv[++i]);
+        } else if (arg == "--mpv" && i + 1 < argc) {
+            const std::string_view option = argv[++i];
+            const auto eq = option.find('=');
+            if (eq == std::string_view::npos) {
+                std::fprintf(stderr, "--mpv expects name=value\n");
+                return 2;
+            }
+            mpv_options.emplace_back(option.substr(0, eq), option.substr(eq + 1));
+        } else if (arg == "--from-end") {
+            from_end = true;
         } else if (arg == "--debug") {
             log::set_min_level(log::level_t::debug);
         } else {
@@ -44,7 +64,7 @@ int main(int argc, char** argv) {
         }
     }
     if (url.empty()) {
-        std::puts("usage: pshonhub-probe <url> [--proxy socks5h://127.0.0.1:2080] [--seconds N] [--max-height H]");
+        std::puts("usage: pshonhub-probe <url> [--proxy socks5h://127.0.0.1:2080] [--seconds N] [--max-height H] [--auth-browser chrome] [--seek-back N [--from-end]] [--mpv name=value]");
         return 2;
     }
 
@@ -67,6 +87,7 @@ int main(int argc, char** argv) {
     std::printf("source: %s\n", source->info().m_id.c_str());
     media::source_context_t ctx;
     ctx.m_proxy = proxy;
+    ctx.m_auth_browser = auth_browser; // вход из браузера, как «Вход YouTube» в настройках приложения
 
     int64_t t0 = time::steady_ms();
     auto items = source->resolve_input(url, ctx);
@@ -129,6 +150,11 @@ int main(int argc, char** argv) {
     mpv_set_option_string(mpv, "msg-level", "all=warn");
     mpv_set_option_string(mpv, "http-proxy", http_proxy.c_str());
     mpv_set_option_string(mpv, "user-agent", request->m_user_agent.empty() ? "Mozilla/5.0" : request->m_user_agent.c_str());
+    for (const auto& [name, value] : mpv_options) {
+        if (mpv_set_option_string(mpv, name.c_str(), value.c_str()) < 0) {
+            std::fprintf(stderr, "mpv option %s rejected\n", name.c_str());
+        }
+    }
     mpv_initialize(mpv);
     mpv_request_log_messages(mpv, "warn");
     const std::string media_url = player::mpv_player_t::build_url(*request);
@@ -144,7 +170,9 @@ int main(int argc, char** argv) {
         if (ev->event_id == MPV_EVENT_PLAYBACK_RESTART && !started) {
             started = true;
             started_at = time::steady_ms();
-            std::printf("first frame after %lld ms\n", static_cast<long long>(started_at - t0));
+            double duration = -1;
+            mpv_get_property(mpv, "duration", MPV_FORMAT_DOUBLE, &duration);
+            std::printf("first frame after %lld ms, duration %.1f s\n", static_cast<long long>(started_at - t0), duration);
         } else if (ev->event_id == MPV_EVENT_LOG_MESSAGE) {
             const auto* m = static_cast<mpv_event_log_message*>(ev->data);
             std::printf("  mpv[%s]: %s", m->prefix, m->text);
@@ -169,6 +197,43 @@ int main(int argc, char** argv) {
         char* codec = mpv_get_property_string(mpv, "video-codec");
         std::printf("position %.2f s, cache %.1f s, hwdec=%s, video=%s\n", pos, cache, hwdec ? hwdec : "-",
                     codec ? codec : "-");
+        // Окно перемотки (у эфиров — есть ли запись с начала): длительность, какой её видит плеер.
+        double duration = -1;
+        int seekable = 0;
+        mpv_get_property(mpv, "duration", MPV_FORMAT_DOUBLE, &duration);
+        mpv_get_property(mpv, "seekable", MPV_FORMAT_FLAG, &seekable);
+        double start_time = 0;
+        mpv_get_property(mpv, "demuxer-start-time", MPV_FORMAT_DOUBLE, &start_time);
+        std::printf("duration %.1f s, seekable=%d, demuxer-start-time %.2f s\n", duration, seekable, start_time);
+        if (seek_back > 0) {
+            // Перемотка назад (окно эфира): встал ли плеер туда и пошли ли кадры.
+            const double before = from_end ? duration : pos;
+            const std::string amount = std::to_string(from_end ? duration - seek_back : -seek_back);
+            const char* seek_cmd[] = {"seek", amount.c_str(), from_end ? "absolute" : "relative", nullptr};
+            const int64_t seek_t0 = time::steady_ms();
+            mpv_command(mpv, seek_cmd);
+            bool restarted = false;
+            while (time::steady_ms() - seek_t0 < 20'000) {
+                mpv_event* ev = mpv_wait_event(mpv, 0.5);
+                if (ev->event_id == MPV_EVENT_PLAYBACK_RESTART) {
+                    restarted = true;
+                    break;
+                }
+                if (ev->event_id == MPV_EVENT_END_FILE) {
+                    break;
+                }
+            }
+            const int64_t settle_until = time::steady_ms() + 3000;
+            while (restarted && time::steady_ms() < settle_until) {
+                mpv_wait_event(mpv, 0.5);
+            }
+            double after = 0;
+            mpv_get_property(mpv, "time-pos", MPV_FORMAT_DOUBLE, &after);
+            mpv_get_property(mpv, "duration", MPV_FORMAT_DOUBLE, &duration);
+            std::printf("seek -%d s: %s in %lld ms, position %.2f -> %.2f (expected ~%.2f), duration %.1f s\n", seek_back,
+                        restarted ? "restarted" : "NO RESTART", static_cast<long long>(time::steady_ms() - seek_t0 - (restarted ? 3000 : 0)),
+                        before, after, before - seek_back + 3, duration);
+        }
         mpv_free(hwdec);
         mpv_free(codec);
     } else if (exit_code == 0) {
