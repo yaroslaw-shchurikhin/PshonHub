@@ -1444,7 +1444,9 @@ void draw_queue_tab(app_t& app, main_ui_state_t& state) {
         ImGui::PopTextWrapPos();
     }
     const float row_h = scaled(tok::media_row_h);
-    const float menu_w = btn + scaled(tok::space_xs);
+    // Быстрое удаление рядом с меню — если ширина списка оставляет место названию (как «+» в поиске).
+    const bool show_remove = list_w >= scaled(tok::sidebar_min) - scaled(tok::space_md) * 2;
+    const float menu_w = (btn + scaled(tok::space_xs)) * (show_remove ? 2 : 1);
     for (size_t i = 0; i < items.size(); ++i) {
         const auto& item = items[i];
         ImGui::PushID(item.m_id.c_str());
@@ -1480,7 +1482,14 @@ void draw_queue_tab(app_t& app, main_ui_state_t& state) {
             ImGui::EndDragDropTarget();
         }
         draw_media_row(app, item, row, list_w, menu_w, is_current, hovered);
-        ImGui::SetCursorScreenPos(ImVec2(row.x + list_w - btn - scaled(tok::space_xs), std::floor(row.y + (row_h - btn) * 0.5f)));
+        ImGui::SetCursorScreenPos(ImVec2(row.x + list_w - menu_w, std::floor(row.y + (row_h - btn) * 0.5f)));
+        if (show_remove) {
+            if (icon_button("##remove", icon_t::trash,
+                            {.m_tooltip = "Удалить из очереди", .m_disabled_tooltip = edit_reason, .m_disabled = !can_edit})) {
+                room.queue_remove(item.m_id);
+            }
+            ImGui::SameLine(0, scaled(tok::space_xs));
+        }
         if (menu_button("##row_menu", "Действия с видео")) {
             if (ImGui::MenuItem("Смотреть сейчас", nullptr, false, can_start)) {
                 room.queue_play(item.m_id);
