@@ -28,6 +28,8 @@ constexpr int64_t k_toast_ms = 4500;
 constexpr int64_t k_action_toast_ms = 7000;
 constexpr std::string_view k_update_log = "update";
 constexpr int64_t k_update_run_interval_ms = 60 * 60 * 1000;
+constexpr int64_t k_rooms_refresh_open_ms = 3000;
+constexpr int64_t k_rooms_refresh_idle_ms = 15000;
 constexpr uint64_t k_max_update_size = 1ull << 30;
 #if PH_HAVE_LIVE
 constexpr bool k_live_built = true;
@@ -216,23 +218,52 @@ void app_t::build_services(bool null_audio) {
     client::room_client_t::callbacks_t cb;
     cb.m_on_error = [this](std::string code, std::string message) { on_room_error(code, message); };
     cb.m_on_connected = [this] {
-        // Список комнат запрашиваем только после welcome (и заново после переподключения в лобби).
-        if (!m_room->is_local() && !m_room->in_room()) {
-            m_room->list_rooms();
+        // Список комнат нужен и в лобби, и внутри комнаты — для быстрого переключения.
+        if (!m_room->is_local()) {
+            refresh_public_rooms();
         }
     };
     cb.m_on_joined = [this] {
+        const std::string new_id = m_room->room().m_room_id;
+        const bool switched = !m_active_room_id.empty() && m_active_room_id != new_id;
         m_pending_join.reset();
-        notify(std::format("Вы в комнате «{}»", m_room->room().m_settings.m_name), toast_level_t::success);
+        m_join_error.clear();
+        if (switched) {
+            m_broadcasts->close_all();
+            m_layout.remove_shared();
+            m_layout.remove_own_stream();
+            for (const auto& pending : m_pending_adds) {
+                if (pending.m_cancel) {
+                    pending.m_cancel->cancel();
+                }
+            }
+            m_pending_adds.clear();
+            for (const auto& bg : m_background_adds) {
+                if (bg.m_cancel) {
+                    bg.m_cancel->cancel();
+                }
+            }
+            m_background_adds.clear();
+            notify(std::format("Переключено на «{}»", m_room->room().m_settings.m_name), toast_level_t::success);
+        } else {
+            notify(std::format("Вы в комнате «{}»", m_room->room().m_settings.m_name), toast_level_t::success);
+        }
+        m_was_owner = m_room->is_owner();
+        m_active_room_id = new_id;
+        if (!m_room->is_local()) {
+            refresh_public_rooms();
+        }
     };
     cb.m_on_left = [this](std::string reason) {
+        m_active_room_id.clear();
+        m_room_switcher_open = false;
         if (reason == "kicked") {
             notify("Вас удалили из комнаты", toast_level_t::warning);
         } else if (reason == "membership expired") {
             notify("Комната больше недоступна", toast_level_t::warning);
         }
         if (!m_room->is_local() && m_room->state() == client::connection_state_t::connected) {
-            m_room->list_rooms();
+            refresh_public_rooms();
         }
     };
     cb.m_on_room_list = [this](std::vector<protocol::room_summary_t> rooms) {
@@ -317,12 +348,12 @@ void app_t::tick(int64_t now_us) {
     m_live->tick(now_us);
 #endif
     update_broadcasts(now_us);
-    // Смена роли (ключ владельца, передача прав) — сообщаем один раз.
+    // Смена роли (ключ владельца, передача прав) — сообщаем один раз внутри той же комнаты.
     const bool owner = m_room->in_room() && m_room->is_owner();
-    if (owner && !m_was_owner && m_room->in_room() && m_room_seen) {
+    if (owner && !m_was_owner && m_room->in_room() && !m_active_room_id.empty() &&
+        m_active_room_id == m_room->room().m_room_id) {
         notify("Теперь вы владелец комнаты", toast_level_t::success);
     }
-    m_room_seen = m_room->in_room();
     m_was_owner = owner;
     update_asset_endpoint();
     m_playback->update(now_us);
@@ -339,6 +370,10 @@ void app_t::tick(int64_t now_us) {
     record_history();
     const int64_t now_ms = now_us / 1000;
     update_room_activity(now_ms);
+    if (m_room->in_room() && !m_room->is_local() && m_room->state() == client::connection_state_t::connected &&
+        now_ms >= m_next_rooms_refresh_ms) {
+        refresh_public_rooms();
+    }
     if (m_automatic_updates && now_ms >= m_next_update_run_ms) {
         m_next_update_run_ms = now_ms + k_update_run_interval_ms;
         run_automatic_updates();
@@ -480,7 +515,18 @@ void app_t::on_room_error(const std::string& code, const std::string& message) {
         }
         return;
     }
-    notify(error_text(code, message), toast_level_t::error);
+    const std::string text = error_text(code, message);
+    const bool join_related =
+        (code == protocol::error_code::k_wrong_password && message != "wrong owner key") ||
+        code == protocol::error_code::k_room_not_found || code == protocol::error_code::k_room_full ||
+        code == protocol::error_code::k_rate_limited;
+    if (join_related) {
+        m_join_error = text;
+        if (m_room_switcher_open && code != protocol::error_code::k_rate_limited) {
+            return;
+        }
+    }
+    notify(text, toast_level_t::error);
 }
 
 // ---- подключение ----------------------------------------------------------------
@@ -520,8 +566,30 @@ void app_t::connect_local() {
 
 void app_t::disconnect() {
     m_room->disconnect();
+    m_active_room_id.clear();
+    m_room_switcher_open = false;
+    m_join_error.clear();
     m_public_rooms.clear();
     m_public_rooms_loaded = false;
+}
+
+void app_t::set_room_switcher_open(bool open) {
+    if (m_room_switcher_open == open) {
+        return;
+    }
+    m_room_switcher_open = open;
+    if (open) {
+        m_join_error.clear();
+        refresh_public_rooms();
+    }
+}
+
+void app_t::refresh_public_rooms() {
+    const int64_t interval = m_room_switcher_open ? k_rooms_refresh_open_ms : k_rooms_refresh_idle_ms;
+    m_next_rooms_refresh_ms = time::steady_ms() + interval;
+    if (!m_room->is_local() && m_room->state() == client::connection_state_t::connected) {
+        m_room->list_rooms();
+    }
 }
 
 void app_t::create_room(const client::create_room_options_t& options) {
@@ -705,6 +773,10 @@ void app_t::save_history() {
 
 const std::vector<client::history_entry_t>& app_t::history() const {
     return m_history.entries(m_room->room().m_room_id);
+}
+
+std::vector<client::history_entry_t> app_t::search_history(std::string_view query) const {
+    return m_history.search(m_room->room().m_room_id, query);
 }
 
 void app_t::forget_history_item(const media_item_t& item) {

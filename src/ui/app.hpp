@@ -36,6 +36,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ph::ui {
@@ -191,6 +192,10 @@ public:
     const std::vector<protocol::room_summary_t>& public_rooms() const { return m_public_rooms; }
     bool public_rooms_loaded() const { return m_public_rooms_loaded; }
     bool connecting_for_join() const { return m_pending_join.has_value(); }
+    void set_room_switcher_open(bool open);
+    void refresh_public_rooms();
+    const std::string& join_error() const { return m_join_error; }
+    void clear_join_error() { m_join_error.clear(); }
 
     // Очередь и поиск
     void add_input(const std::string& text, std::string_view mode);
@@ -206,6 +211,7 @@ public:
 
     // История просмотров текущей комнаты (локальная, новые — первыми).
     const std::vector<client::history_entry_t>& history() const;
+    std::vector<client::history_entry_t> search_history(std::string_view query) const;
     void forget_history_item(const media_item_t& item);
     void clear_history();
 
@@ -308,7 +314,10 @@ private:
     background_upload_t m_bg_upload;
     std::string m_asset_endpoint_key;
     bool m_was_owner = false;
-    bool m_room_seen = false;
+    std::string m_active_room_id;
+    bool m_room_switcher_open = false;
+    int64_t m_next_rooms_refresh_ms = 0;
+    std::string m_join_error;
 
     struct pending_join_t {
         std::string m_room;

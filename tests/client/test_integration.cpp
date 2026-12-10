@@ -235,6 +235,8 @@ struct participant_t {
     client::media_service_t m_media;
     client::playback_controller_t m_controller;
     int m_joins = 0;
+    std::vector<protocol::room_summary_t> m_last_rooms;
+    int m_room_lists = 0;
 
     participant_t(task_queue_t& main, media::source_registry_t& registry, worker_pool_t& pool)
         : m_main(main), m_room(make_callbacks()),
@@ -244,6 +246,10 @@ struct participant_t {
     client::room_client_t::callbacks_t make_callbacks() {
         client::room_client_t::callbacks_t cb;
         cb.m_on_joined = [this] { ++m_joins; };
+        cb.m_on_room_list = [this](std::vector<protocol::room_summary_t> list) {
+            m_last_rooms = std::move(list);
+            ++m_room_lists;
+        };
         return cb;
     }
 
@@ -1105,6 +1111,113 @@ TEST_CASE("public rooms are loaded after connect and reconnect") {
     guest2.disconnect();
     guest1.disconnect();
     host.disconnect();
+    main.drain();
+    server_io.run_sync([&] { server->stop(); });
+    pump_until(main, [] { return false; }, std::chrono::milliseconds(100));
+    server_io.run_sync([&] { server.reset(); });
+}
+
+TEST_CASE("direct room switch reloads playback even when item id matches") {
+    task_queue_t main;
+    worker_pool_t pool(2);
+    io_thread_t server_io;
+    io_thread_t client_io;
+    server::server_config_t config;
+    config.m_listen_address = "127.0.0.1";
+    config.m_port = 0;
+    std::unique_ptr<server::ws_server_t> server;
+    uint16_t port = 0;
+    server_io.run_sync([&] {
+        server = std::make_unique<server::ws_server_t>(server_io.io(), config);
+        port = server->start();
+    });
+    REQUIRE(port != 0);
+    const std::string url = "ws://127.0.0.1:" + std::to_string(port) + "/ws";
+
+    auto source_a = std::make_unique<fake_source_t>();
+    fake_source_t* src_ptr = source_a.get();
+    media::source_registry_t registry;
+    registry.add(std::move(source_a));
+
+    participant_t host_a(main, registry, pool);
+    participant_t host_b(main, registry, pool);
+    participant_t guest(main, registry, pool);
+    for (auto* p : {&host_a, &host_b, &guest}) {
+        p->m_room.connect(url, [&](client::transport_t::callbacks_t cb) {
+            return client::make_ws_transport(client_io.io(), main, url, std::nullopt, std::move(cb));
+        }, "User");
+    }
+
+    auto tick_all = [&] {
+        host_a.tick();
+        host_b.tick();
+        guest.tick();
+    };
+
+    client::create_room_options_t opt_a;
+    opt_a.m_name = "Комната А";
+    opt_a.m_visibility = protocol::visibility_t::public_room;
+    host_a.m_room.create_room(opt_a);
+
+    client::create_room_options_t opt_b;
+    opt_b.m_name = "Комната Б";
+    opt_b.m_visibility = protocol::visibility_t::public_room;
+    host_b.m_room.create_room(opt_b);
+
+    REQUIRE(pump_until(main, [&] { return host_a.m_room.in_room() && host_b.m_room.in_room(); },
+                       std::chrono::seconds(5), tick_all));
+
+    media_item_t item_a;
+    item_a.m_source = "fake";
+    item_a.m_locator = "fake:video-a";
+    item_a.m_title = "Видео А";
+    item_a.m_duration = 120;
+    host_a.m_room.queue_add({item_a}, "end");
+
+    media_item_t item_b;
+    item_b.m_source = "fake";
+    item_b.m_locator = "fake:video-b";
+    item_b.m_title = "Видео Б";
+    item_b.m_duration = 120;
+    host_b.m_room.queue_add({item_b}, "end");
+
+    REQUIRE(pump_until(main, [&] { return host_a.m_player.playing() && host_b.m_player.playing(); },
+                       std::chrono::seconds(5), tick_all));
+
+    // Оба элемента имеют id == "i1", но разные локаторы.
+    REQUIRE(host_a.m_room.current_item()->m_id == "i1");
+    REQUIRE(host_b.m_room.current_item()->m_id == "i1");
+
+    // Гость заходит в комнату А и начинает смотреть video-a.
+    guest.m_room.join_room(host_a.m_room.room().m_room_id, {});
+    REQUIRE(pump_until(main, [&] { return guest.m_room.in_room() && guest.m_player.playing(); },
+                       std::chrono::seconds(5), tick_all));
+    const int loads_before = guest.m_player.m_loads;
+
+    // Прямое переключение в комнату Б без leave_room().
+    guest.m_room.join_room(host_b.m_room.room().m_room_id, {});
+    REQUIRE(pump_until(main, [&] {
+        return guest.m_room.in_room() && guest.m_room.room().m_room_id == host_b.m_room.room().m_room_id &&
+               guest.m_player.m_loads > loads_before && guest.m_player.playing();
+    }, std::chrono::seconds(5), tick_all));
+    CHECK(guest.m_joins == 2);
+    const auto resolved = src_ptr->resolved();
+    CHECK(std::ranges::find(resolved, "fake:video-b") != resolved.end());
+
+    // Проверяем list_rooms изнутри комнаты.
+    const int lists_before = guest.m_room_lists;
+    guest.m_room.list_rooms();
+    REQUIRE(pump_until(main, [&] { return guest.m_room_lists > lists_before; }, std::chrono::seconds(5), tick_all));
+    CHECK(guest.m_last_rooms.size() == 2);
+    for (const auto& summary : guest.m_last_rooms) {
+        CHECK(summary.m_playback_state == protocol::room_playback_state_t::playing);
+        CHECK_FALSE(summary.m_now_playing.empty());
+        CHECK(summary.m_members >= 1);
+    }
+
+    guest.m_room.disconnect();
+    host_a.m_room.disconnect();
+    host_b.m_room.disconnect();
     main.drain();
     server_io.run_sync([&] { server->stop(); });
     pump_until(main, [] { return false; }, std::chrono::milliseconds(100));

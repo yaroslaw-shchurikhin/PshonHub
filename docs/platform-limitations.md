@@ -111,6 +111,7 @@
 - **Чат прямых эфиров (ADR 0032)**:
   - **YouTube** использует неофициальный анонимный веб-интерфейс `live_chat` и `youtubei/v1/live_chat/get_live_chat`:
     зависит от разметки страницы и размера HTTP-заголовков ответа (увеличено до 64 КБ).
-  - **Kick** защищает API каналов (`/api/v2/channels/<slug>`) с помощью Cloudflare и периодически
-    меняет публичный ключ/кластер Pusher (при проверке `ws-us2.pusher.com` отвечал `pusher:error 4001`:
-    `App key 32cbd69e4b950bf97679 not in this cluster`). При отказе чата видео продолжает играть.
+  - **Kick** использует неофициальное API каналов (`/api/v2/channels/<slug>`, может защищаться
+    Cloudflare) и realtime-согласование (`web.kick.com/api/v1/realtime/*`) поверх Centrifugo
+    WebSocket (`chatrooms.<id>.v2`). При отказе или смене протокола на стороне площадки чат
+    переходит в ошибку, а видео продолжает играть.

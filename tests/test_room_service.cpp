@@ -1717,3 +1717,84 @@ TEST_CASE("live: welcome lists the live extension") {
     const auto features = (*h.last(1, "welcome"))["features"].get<std::vector<std::string>>();
     CHECK(std::ranges::find(features, "live") != features.end());
 }
+
+TEST_CASE("list_rooms reports rich status and direct room switching detaches cleanly") {
+    service_config_t config;
+    config.m_persistent_rooms = {persistent_room_t{"kino", "Киноклуб"}};
+    harness_t h(config);
+    h.connect(1, "Саша");
+    h.connect(2, "Марина");
+    h.connect(3, "Антон");
+    h.connect(4, "Наблюдатель");
+
+    // 1. Постоянная комната с играющим видео и активным эфиром.
+    h.join(1, "kino");
+    h.join(2, "kino");
+    h.send(1, {{"type", "update_settings"}, {"visibility", "public"}});
+    h.send(1, {{"type", "queue_add"}, {"items", json_t::array({harness_t::item("Фильм"), harness_t::item("Трейлер")})}});
+    auto pb = h.playback(1);
+    h.report(1, "ready", pb);
+    h.report(2, "ready", pb);
+    h.send(1, {{"type", "play"}, {"item", "i1"}});
+    const auto stream_id = start_stream(h, 2, {{"name", "Закулисье"}});
+    h.send(1, {{"type", "stream_watch"}, {"stream", stream_id}});
+
+    // 2. Вторая публичная комната под паролем.
+    const auto pw_room = h.create_room(3, {{"name", "Секретная"}, {"visibility", "public"}, {"password", "1234"}});
+    h.send(3, {{"type", "queue_add"}, {"items", json_t::array({harness_t::item("Серия")})}});
+
+    h.send(4, {{"type", "list_rooms"}});
+    const json_t* list = h.last(4, "room_list");
+    REQUIRE(list);
+    REQUIRE((*list)["rooms"].size() == 2);
+
+    std::map<std::string, room_summary_t> by_id;
+    for (const auto& entry : (*list)["rooms"]) {
+        auto s = parse_room_summary(entry);
+        REQUIRE(s);
+        by_id.emplace(s->m_id, std::move(*s));
+    }
+    REQUIRE(by_id.contains("kino"));
+    const auto& kino = by_id.at("kino");
+    CHECK(kino.m_persistent);
+    CHECK(kino.m_members == 2);
+    CHECK(kino.m_member_names == std::vector<std::string>{"Саша", "Марина"});
+    CHECK(kino.m_playback_state == room_playback_state_t::playing);
+    CHECK(kino.m_now_playing == "Фильм");
+    CHECK(kino.m_queue_size == 2);
+    REQUIRE(kino.m_streams.size() == 1);
+    CHECK(kino.m_streams[0].m_owner == "Марина");
+    CHECK(kino.m_streams[0].m_name == "Закулисье");
+
+    REQUIRE(by_id.contains(pw_room));
+    const auto& sec = by_id.at(pw_room);
+    CHECK_FALSE(sec.m_persistent);
+    CHECK(sec.m_has_password);
+    CHECK(sec.m_members == 1);
+    CHECK(sec.m_playback_state == room_playback_state_t::paused);
+
+    // Неверный пароль при переключении оставляет участника в прежней комнате.
+    h.send(2, {{"type", "join_room"}, {"room", pw_room}, {"password", "wrong"}});
+    REQUIRE(h.last(2, "error"));
+    CHECK((*h.last(2, "error"))["code"] == "wrong_password");
+
+    // Прямое переключение Марины из kino в pw_room закрывает её эфир в kino и переносит её в новую комнату.
+    const size_t joined_before = h.count(2, "joined");
+    h.send(2, {{"type", "join_room"}, {"room", pw_room}, {"password", "1234"}});
+    CHECK(h.count(2, "joined") == joined_before + 1);
+    CHECK((*h.last(2, "joined"))["snapshot"]["room"] == pw_room);
+    REQUIRE(h.last(1, "stream_ended"));
+    h.send(4, {{"type", "list_rooms"}});
+    const json_t* list2 = h.last(4, "room_list");
+    REQUIRE(list2);
+    for (const auto& entry : (*list2)["rooms"]) {
+        auto s = parse_room_summary(entry);
+        REQUIRE(s);
+        if (s->m_id == "kino") {
+            CHECK(s->m_members == 1);
+            CHECK(s->m_streams.empty());
+        } else if (s->m_id == pw_room) {
+            CHECK(s->m_members == 2);
+        }
+    }
+}

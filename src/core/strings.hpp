@@ -62,6 +62,10 @@ bool is_valid_utf8(std::string_view s);
 // Обрезает строку до max_bytes, не разрывая многобайтовый символ UTF-8.
 std::string truncate_utf8(std::string_view s, size_t max_bytes);
 
+// Приводит ASCII, Latin-1/Latin Extended-A и кириллицу в UTF-8 к нижнему регистру;
+// битые байты UTF-8 копируются без изменений.
+std::string to_lower_utf8(std::string_view s);
+
 // Форматирование секунд как H:MM:SS / M:SS.
 std::string format_duration(double seconds);
 

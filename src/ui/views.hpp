@@ -73,6 +73,7 @@ struct watch_layout_t {
 };
 
 enum class settings_tab_t { general, playback, network, sync, pip, dependencies, updates, diagnostics };
+enum class room_switcher_action_t { none, join_id, create };
 
 struct main_ui_state_t {
     // Лобби
@@ -90,6 +91,7 @@ struct main_ui_state_t {
     // Комната
     std::array<char, 2048> m_add_link{};
     std::array<char, 256> m_search{};
+    std::array<char, 256> m_history_search{};
     room_section_t m_section = room_section_t::watch;
     watch_layout_t m_watch;
     // Кадры плиток эфиров по id просмотра (заполняет цикл отрисовки перед кадром окна).
@@ -159,6 +161,23 @@ struct main_ui_state_t {
     std::array<char, 80> m_live_name{};
     bool m_live_advanced = false;      // раскрыты «Расширенные параметры»
     float m_live_bitrate_mbps = 8.0f;
+
+    // Быстрое переключение комнат (поповер в шапке)
+    std::string m_ui_room_id;
+    bool m_room_switcher_request_open = false;
+    bool m_room_switcher_focus_filter = false;
+    bool m_room_switcher_visible = false;
+    ImVec2 m_switcher_anchor{0, 0};
+    std::array<char, 128> m_switcher_filter{};
+    std::string m_switcher_pw_room;
+    std::array<char, 128> m_switcher_pw{};
+    bool m_switcher_pw_focus = false;
+    room_switcher_action_t m_switcher_action = room_switcher_action_t::none;
+    std::array<char, 256> m_switcher_join_target{};
+    std::array<char, 128> m_switcher_join_pw{};
+    std::array<char, 80> m_switcher_create_name{};
+    std::array<char, 128> m_switcher_create_pw{};
+    bool m_switcher_create_public = true;
 };
 
 struct pip_ui_state_t {

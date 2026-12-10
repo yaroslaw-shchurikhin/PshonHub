@@ -139,6 +139,7 @@ private:
     controller_hooks_t m_hooks;
     sync::drift_controller_t m_drift;
 
+    std::string m_room_id;
     std::string m_item_id;
     std::optional<media_item_t> m_item;
     std::optional<media::playback_request_t> m_request;

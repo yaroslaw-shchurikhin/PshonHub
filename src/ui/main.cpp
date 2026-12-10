@@ -3,6 +3,7 @@
 
 #include "core/log.hpp"
 #include "core/paths.hpp"
+#include "core/strings.hpp"
 #include "core/time.hpp"
 #include "image/image.hpp"
 #include "platform/platform.hpp"
@@ -2067,7 +2068,7 @@ void application_t::selftest_step(int64_t now_ms) {
             t.m_generation = st.m_load_generation;
             log::info("selftest", "step 23: history captured");
             t.m_report.push_back("history captured");
-            t.m_step = 62;
+            t.m_step = 64;
             t.m_step_at_ms = now_ms;
             m_main.m_dirty = true;
         }
@@ -2372,7 +2373,8 @@ void application_t::selftest_step(int64_t now_ms) {
             if (m_main.visible()) {
                 // Без оконного менеджера (Xvfb в CI) окно не сворачивается — проверять нечего.
                 log::info("selftest", "window was not minimized by the system, video-off check skipped");
-                t.m_step = 100;
+                t.m_step = m_app->room().is_local() ? 100 : 65;
+                t.m_step_at_ms = now_ms;
             } else {
                 fail("video stayed enabled in a minimized window");
             }
@@ -2401,7 +2403,8 @@ void application_t::selftest_step(int64_t now_ms) {
         // вариантом «-copy» того же декодера.
         if (hwdec_family(st.m_hwdec) == hwdec_family(t.m_hwdec) && elapsed > 800) {
             log::info("selftest", "decoder after restore: {}", st.m_hwdec.empty() ? "-" : st.m_hwdec);
-            t.m_step = 100;
+            t.m_step = m_app->room().is_local() ? 100 : 65;
+            t.m_step_at_ms = now_ms;
         } else if (elapsed > 10'000) {
             fail(std::format("decoder changed after restore: {} -> {}", t.m_hwdec, st.m_hwdec));
         }
@@ -2411,10 +2414,44 @@ void application_t::selftest_step(int64_t now_ms) {
         m_exit_code = t.m_failed ? 1 : 0;
         m_running = false;
         break;
+    case 64:
+        if (!m_screenshot_main.empty()) {
+            break;
+        }
+        if (m_main_state.m_history_search[0] == '\0') {
+            if (m_app->history().empty()) {
+                fail("watch history is empty");
+                break;
+            }
+            const auto& first = m_app->history().front().m_item;
+            const std::string_view raw = str::trim(first.m_title).empty() ? first.m_locator : first.m_title;
+            const std::string query = str::truncate_utf8(str::trim(raw), 12);
+            if (query.empty() || m_app->search_history(query).empty() ||
+                !m_app->search_history("__no_such_history_item__").empty()) {
+                fail("watch history search check failed");
+                break;
+            }
+            const size_t n = std::min(query.size(), m_main_state.m_history_search.size() - 1);
+            std::copy_n(query.data(), n, m_main_state.m_history_search.data());
+            m_main_state.m_history_search[n] = '\0';
+            t.m_step_at_ms = now_ms;
+            m_main.m_dirty = true;
+            break;
+        }
+        if (elapsed > 300) {
+            shot(false, "09a-history-search.png");
+            log::info("selftest", "step 64: history search captured");
+            t.m_report.push_back("history search captured");
+            t.m_step = 62;
+            t.m_step_at_ms = now_ms;
+            m_main.m_dirty = true;
+        }
+        break;
     case 62:
         if (!m_screenshot_main.empty()) {
             break;
         }
+        m_main_state.m_history_search[0] = '\0';
         if (!m_app->chat().active()) {
             m_app->chat().set_test_feed(
                 std::vector<media::chat_message_t>{
@@ -2476,6 +2513,34 @@ void application_t::selftest_step(int64_t now_ms) {
             t.m_step_at_ms = now_ms;
             m_main.m_dirty = true;
         }
+        break;
+    case 65:
+        if (!m_screenshot_main.empty()) {
+            break;
+        }
+        if (!m_main_state.m_room_switcher_visible) {
+            if (elapsed > 3000) {
+                fail("room switcher popup did not open");
+                break;
+            }
+            m_main_state.m_room_switcher_request_open = true;
+            m_main.m_dirty = true;
+            break;
+        }
+        if (elapsed > 500) {
+            shot(false, "30-room-switcher.png");
+            log::info("selftest", "step 65: room switcher captured");
+            t.m_report.push_back("room switcher captured");
+            t.m_step = 66;
+            t.m_step_at_ms = now_ms;
+            m_main.m_dirty = true;
+        }
+        break;
+    case 66:
+        if (!m_screenshot_main.empty()) {
+            break;
+        }
+        t.m_step = 100;
         break;
     case 61: {
         if (m_app->room().room().m_playback.m_revision != t.m_revision || st.m_load_generation != t.m_generation ||

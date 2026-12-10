@@ -299,6 +299,11 @@ struct service_t::impl_t {
         return it == room.m_members.end() ? nullptr : &*it;
     }
 
+    static const member_rec_t* find_member(const room_t& room, std::string_view member_id) {
+        const auto it = std::ranges::find_if(room.m_members, [&](const auto& m) { return m.m_info.m_id == member_id; });
+        return it == room.m_members.end() ? nullptr : &*it;
+    }
+
     static const media_item_t* find_item(const room_t& room, std::string_view item_id) {
         const auto it = std::ranges::find_if(room.m_queue.m_items, [&](const auto& i) { return i.m_id == item_id; });
         return it == room.m_queue.m_items.end() ? nullptr : &*it;
@@ -657,11 +662,36 @@ struct service_t::impl_t {
             room_summary_t summary;
             summary.m_id = id;
             summary.m_name = room.m_settings.m_name;
-            summary.m_members = static_cast<size_t>(
-                std::ranges::count_if(room.m_members, [](const auto& m) { return m.present(); }));
             summary.m_has_password = room.m_settings.m_has_password;
+            summary.m_persistent = room.m_persistent;
+            summary.m_queue_size = room.m_queue.m_items.size();
+            for (const auto& m : room.m_members) {
+                if (!m.present()) {
+                    continue;
+                }
+                ++summary.m_members;
+                if (summary.m_member_names.size() < limits::k_max_summary_members) {
+                    summary.m_member_names.push_back(m.m_info.m_name);
+                }
+            }
             if (const auto* item = find_item(room, room.m_playback.m_timeline.m_item_id)) {
                 summary.m_now_playing = item->m_title;
+                if (room.m_playback.m_is_live && !room.m_playback.m_timeline.m_paused) {
+                    summary.m_playback_state = room_playback_state_t::live;
+                } else if (!room.m_playback.m_timeline.m_paused) {
+                    summary.m_playback_state = room_playback_state_t::playing;
+                } else {
+                    summary.m_playback_state = room_playback_state_t::paused;
+                }
+            }
+            for (const auto& s : room.m_streams) {
+                if (summary.m_streams.size() >= limits::k_max_summary_streams) {
+                    break;
+                }
+                const member_rec_t* owner = find_member(room, s.m_info.m_owner);
+                const std::string owner_name =
+                    owner && !owner->m_info.m_name.empty() ? owner->m_info.m_name : std::string("Участник");
+                summary.m_streams.push_back({owner_name, s.m_info.m_name});
             }
             rooms.push_back(to_json(summary));
             if (rooms.size() >= 200) {

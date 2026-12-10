@@ -375,12 +375,25 @@ json_t to_json(const queue_t& queue) {
 }
 
 json_t to_json(const room_summary_t& summary) {
+    json_t names = json_t::array();
+    for (const auto& name : summary.m_member_names) {
+        names.push_back(name);
+    }
+    json_t streams = json_t::array();
+    for (const auto& stream : summary.m_streams) {
+        streams.push_back({{"owner", stream.m_owner}, {"name", stream.m_name}});
+    }
     return {
         {"id", summary.m_id},
         {"name", summary.m_name},
         {"members", summary.m_members},
         {"has_password", summary.m_has_password},
         {"now_playing", summary.m_now_playing},
+        {"playback_state", to_string(summary.m_playback_state)},
+        {"queue_size", summary.m_queue_size},
+        {"persistent", summary.m_persistent},
+        {"member_names", std::move(names)},
+        {"streams", std::move(streams)},
     };
 }
 
@@ -622,6 +635,41 @@ result_t<room_summary_t> parse_room_summary(const json_t& value) {
     summary.m_members = static_cast<size_t>(r.integer("members", 0, 100'000, false, 0));
     summary.m_has_password = r.boolean("has_password", false, false);
     summary.m_now_playing = r.string("now_playing", limits::k_max_title, false);
+    const std::string state = r.string("playback_state", 32, false);
+    if (!state.empty()) {
+        if (const auto parsed = parse_room_playback_state(state)) {
+            summary.m_playback_state = *parsed;
+        }
+    }
+    summary.m_queue_size = static_cast<size_t>(r.integer("queue_size", 0, static_cast<int64_t>(limits::k_max_queue), false, 0));
+    summary.m_persistent = r.boolean("persistent", false, false);
+    if (const json_t* names = r.array("member_names", limits::k_max_summary_members, false)) {
+        for (const auto& entry : *names) {
+            if (!entry.is_string()) {
+                r.fail("member_names entry must be a string");
+                break;
+            }
+            const auto& text = entry.get_ref<const std::string&>();
+            if (text.size() > limits::k_max_name * 4 || !str::is_valid_utf8(text)) {
+                r.fail("invalid member_names entry");
+                break;
+            }
+            summary.m_member_names.push_back(text);
+        }
+    }
+    if (const json_t* streams = r.array("streams", limits::k_max_summary_streams, false)) {
+        for (const auto& entry : *streams) {
+            field_reader_t sr(entry);
+            room_stream_summary_t s;
+            s.m_owner = sr.string("owner", limits::k_max_name * 4, false);
+            s.m_name = sr.string("name", limits::k_max_stream_name * 4, false);
+            if (!sr.ok()) {
+                r.fail(sr.error());
+                break;
+            }
+            summary.m_streams.push_back(std::move(s));
+        }
+    }
     return finish(r, std::move(summary), "room summary");
 }
 
@@ -810,6 +858,16 @@ const char* to_string(background_fit_t value) {
     return "cover";
 }
 
+const char* to_string(room_playback_state_t value) {
+    switch (value) {
+    case room_playback_state_t::idle: return "idle";
+    case room_playback_state_t::playing: return "playing";
+    case room_playback_state_t::paused: return "paused";
+    case room_playback_state_t::live: return "live";
+    }
+    return "idle";
+}
+
 std::optional<background_fit_t> parse_background_fit(std::string_view text) {
     if (text == "cover") {
         return background_fit_t::cover;
@@ -819,6 +877,22 @@ std::optional<background_fit_t> parse_background_fit(std::string_view text) {
     }
     if (text == "stretch") {
         return background_fit_t::stretch;
+    }
+    return std::nullopt;
+}
+
+std::optional<room_playback_state_t> parse_room_playback_state(std::string_view text) {
+    if (text == "idle") {
+        return room_playback_state_t::idle;
+    }
+    if (text == "playing") {
+        return room_playback_state_t::playing;
+    }
+    if (text == "paused") {
+        return room_playback_state_t::paused;
+    }
+    if (text == "live") {
+        return room_playback_state_t::live;
     }
     return std::nullopt;
 }

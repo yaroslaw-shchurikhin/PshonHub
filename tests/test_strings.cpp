@@ -20,6 +20,15 @@ TEST_CASE("utf8 truncation keeps code points intact") {
     CHECK(str::is_valid_utf8(cut));
 }
 
+TEST_CASE("utf8 lowercasing") {
+    CHECK(str::to_lower_utf8("") == "");
+    CHECK(str::to_lower_utf8("Hello, World! 123") == "hello, world! 123");
+    CHECK(str::to_lower_utf8("ПРИВЕТ, ЁЖИК! ЄІЇҐ") == "привет, ёжик! єіїґ");
+    CHECK(str::to_lower_utf8("ÜBER ŁÓDŹ Ÿ") == "über łódź ÿ");
+    CHECK(str::to_lower_utf8("Музыка 👋 テスト") == "музыка 👋 テスト");
+    CHECK(str::to_lower_utf8(std::string("A\xFF\xC0\xAF" "Б", 6)) == std::string("a\xFF\xC0\xAF" "б", 6));
+}
+
 TEST_CASE("url parsing") {
     auto u = str::parse_url("socks5h://user:p%40ss@127.0.0.1:2080");
     REQUIRE(u);

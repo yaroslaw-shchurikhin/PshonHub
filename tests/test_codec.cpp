@@ -312,3 +312,51 @@ TEST_CASE("live session and rejection sequence fields are optional and bounded")
     CHECK(error.optional_integer("seq", 1, INT64_MAX) == 17);
     CHECK(error.ok());
 }
+
+TEST_CASE("room summary round trip and backward compatibility") {
+    room_summary_t s;
+    s.m_id = "kino";
+    s.m_name = "Киноклуб";
+    s.m_members = 4;
+    s.m_has_password = true;
+    s.m_now_playing = "Big Buck Bunny";
+    s.m_playback_state = room_playback_state_t::playing;
+    s.m_queue_size = 3;
+    s.m_persistent = true;
+    s.m_member_names = {"Саша", "Марина"};
+    s.m_streams = {{"Марина", "Закулисье"}};
+
+    const auto parsed = parse_room_summary(json_t::parse(serialize(to_json(s))));
+    REQUIRE(parsed);
+    CHECK(*parsed == s);
+
+    // Сообщение старого сервера без новых полей читается с разумными значениями по умолчанию.
+    const json_t legacy = {
+        {"id", "r1"},
+        {"name", "Старая"},
+        {"members", 2},
+        {"has_password", false},
+        {"now_playing", "Клип"},
+    };
+    const auto legacy_parsed = parse_room_summary(legacy);
+    REQUIRE(legacy_parsed);
+    CHECK(legacy_parsed->m_id == "r1");
+    CHECK(legacy_parsed->m_playback_state == room_playback_state_t::idle);
+    CHECK(legacy_parsed->m_queue_size == 0);
+    CHECK_FALSE(legacy_parsed->m_persistent);
+    CHECK(legacy_parsed->m_member_names.empty());
+    CHECK(legacy_parsed->m_streams.empty());
+
+    // Неизвестное состояние воспроизведения не ломает разбор карточки.
+    json_t future = to_json(s);
+    future["playback_state"] = "unknown_future_state";
+    CHECK(parse_room_summary(future));
+
+    json_t bad = to_json(s);
+    bad["member_names"] = {123};
+    CHECK_FALSE(parse_room_summary(bad));
+
+    bad = to_json(s);
+    bad["queue_size"] = -1;
+    CHECK_FALSE(parse_room_summary(bad));
+}

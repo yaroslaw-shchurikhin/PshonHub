@@ -1,6 +1,8 @@
 #include "client/watch_history.hpp"
+#include "core/strings.hpp"
 
 #include <algorithm>
+#include <cctype>
 
 namespace ph::client {
 
@@ -8,6 +10,54 @@ namespace {
 
 bool same_content(const media_item_t& a, std::string_view source, std::string_view locator) {
     return a.m_source == source && a.m_locator == locator;
+}
+
+std::string normalize_search_text(std::string_view text) {
+    std::string normalized = str::to_lower_utf8(text);
+    // Уравниваем «ё» (D1 91) и «е» (D0 B5): они одинаковой длины в UTF-8.
+    for (size_t i = 0; i + 1 < normalized.size(); ++i) {
+        if (static_cast<unsigned char>(normalized[i]) == 0xD1 && static_cast<unsigned char>(normalized[i + 1]) == 0x91) {
+            normalized[i] = static_cast<char>(0xD0);
+            normalized[i + 1] = static_cast<char>(0xB5);
+        }
+    }
+    return normalized;
+}
+
+std::vector<std::string> tokenize_query(std::string_view query) {
+    const std::string normalized = normalize_search_text(query);
+    std::vector<std::string> tokens;
+    size_t start = 0;
+    while (start < normalized.size()) {
+        while (start < normalized.size() && static_cast<unsigned char>(normalized[start]) < 0x80 &&
+               std::isspace(static_cast<unsigned char>(normalized[start])) != 0) {
+            ++start;
+        }
+        if (start >= normalized.size()) {
+            break;
+        }
+        size_t end = start;
+        while (end < normalized.size() && !(static_cast<unsigned char>(normalized[end]) < 0x80 &&
+                                            std::isspace(static_cast<unsigned char>(normalized[end])) != 0)) {
+            ++end;
+        }
+        tokens.push_back(normalized.substr(start, end - start));
+        start = end;
+    }
+    return tokens;
+}
+
+bool matches_tokens(const history_entry_t& entry, const std::vector<std::string>& tokens) {
+    if (tokens.empty()) {
+        return true;
+    }
+    const std::string title = normalize_search_text(entry.m_item.m_title);
+    const std::string author = normalize_search_text(entry.m_item.m_author);
+    const std::string locator = normalize_search_text(entry.m_item.m_locator);
+    return std::ranges::all_of(tokens, [&](const std::string& token) {
+        return title.find(token) != std::string::npos || author.find(token) != std::string::npos ||
+               locator.find(token) != std::string::npos;
+    });
 }
 
 } // namespace
@@ -60,6 +110,26 @@ const std::vector<history_entry_t>& watch_history_t::entries(const std::string& 
     static const std::vector<history_entry_t> k_empty;
     const auto it = std::ranges::find(m_rooms, room_id, &room_history_t::m_room_id);
     return it == m_rooms.end() ? k_empty : it->m_entries;
+}
+
+bool watch_history_t::matches(const history_entry_t& entry, std::string_view query) {
+    return matches_tokens(entry, tokenize_query(query));
+}
+
+std::vector<history_entry_t> watch_history_t::search(const std::string& room_id, std::string_view query) const {
+    const auto& all = entries(room_id);
+    const auto tokens = tokenize_query(query);
+    if (tokens.empty()) {
+        return all;
+    }
+    std::vector<history_entry_t> result;
+    result.reserve(all.size());
+    for (const auto& entry : all) {
+        if (matches_tokens(entry, tokens)) {
+            result.push_back(entry);
+        }
+    }
+    return result;
 }
 
 protocol::json_t watch_history_t::to_json() const {

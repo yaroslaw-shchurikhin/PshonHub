@@ -46,6 +46,8 @@ inline constexpr size_t k_max_decoders = 8;
 inline constexpr size_t k_max_signal_bytes = 16 * 1024; // SDP или пачка кандидатов ICE
 inline constexpr int64_t k_max_stream_dim = 16384;
 inline constexpr double k_max_stream_fps = 1000;
+inline constexpr size_t k_max_summary_members = 16;
+inline constexpr size_t k_max_summary_streams = 8;
 } // namespace limits
 
 enum class visibility_t { public_room, private_room };
@@ -170,12 +172,26 @@ struct queue_t {
     bool operator==(const queue_t&) const = default;
 };
 
+enum class room_playback_state_t { idle, playing, paused, live };
+
+struct room_stream_summary_t {
+    std::string m_owner;
+    std::string m_name;
+    bool operator==(const room_stream_summary_t&) const = default;
+};
+
 struct room_summary_t {
     std::string m_id;
     std::string m_name;
     size_t m_members = 0;
     bool m_has_password = false;
     std::string m_now_playing;
+    room_playback_state_t m_playback_state = room_playback_state_t::idle;
+    size_t m_queue_size = 0;
+    bool m_persistent = false;
+    std::vector<std::string> m_member_names;
+    std::vector<room_stream_summary_t> m_streams;
+    bool operator==(const room_summary_t&) const = default;
 };
 
 struct room_snapshot_t {
@@ -195,7 +211,9 @@ const char* to_string(hold_t value);
 const char* to_string(member_state_t value);
 const char* to_string(background_kind_t value);
 const char* to_string(background_fit_t value);
+const char* to_string(room_playback_state_t value);
 std::optional<background_fit_t> parse_background_fit(std::string_view text);
+std::optional<room_playback_state_t> parse_room_playback_state(std::string_view text);
 
 // Идентификатор ресурса — ровно 64 символа [0-9a-f] (SHA-256): исключает обход путей.
 bool is_asset_id(std::string_view id);

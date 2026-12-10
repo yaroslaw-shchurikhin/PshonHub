@@ -75,3 +75,60 @@ TEST_CASE("watch history: limits and persistence") {
     CHECK(damaged.entries("ok").front().m_item.m_title == "Y");
     CHECK(watch_history_t::from_json(protocol::json_t()).entries("ok").empty());
 }
+
+TEST_CASE("watch history: search by title, author, locator, cyrillic and multi-word") {
+    auto full_video = [](std::string locator, std::string title, std::string author) {
+        media_item_t item = video(std::move(locator), std::move(title));
+        item.m_author = std::move(author);
+        return item;
+    };
+
+    watch_history_t h;
+    h.record("room1", full_video("https://youtu.be/abc", "First Video", "Alice"), 1000);
+    h.record("room1", full_video("https://youtu.be/def", "Ёжик в тумане", "Союзмультфильм"), 2000);
+    h.record("room1", full_video("https://twitch.tv/stream", "ПРИВЕТ МИР", "BobChannel"), 3000);
+    h.record("room2", full_video("https://youtu.be/other", "Ёжик и медвежонок", "OtherAuthor"), 4000);
+
+    // Пустой и пробельный запрос возвращают всю историю комнаты (новые — первыми).
+    const auto all = h.search("room1", "");
+    REQUIRE(all.size() == 3);
+    CHECK(all[0].m_item.m_title == "ПРИВЕТ МИР");
+    CHECK(all[1].m_item.m_title == "Ёжик в тумане");
+    CHECK(all[2].m_item.m_title == "First Video");
+    CHECK(h.search("room1", "   \t ").size() == 3);
+
+    // Поиск без учёта регистра ASCII по названию, автору и адресу.
+    REQUIRE(h.search("room1", "first").size() == 1);
+    CHECK(h.search("room1", "first").front().m_item.m_locator == "https://youtu.be/abc");
+    REQUIRE(h.search("room1", "bobchannel").size() == 1);
+    CHECK(h.search("room1", "bobchannel").front().m_item.m_title == "ПРИВЕТ МИР");
+    REQUIRE(h.search("room1", "TWITCH.TV/STREAM").size() == 1);
+    CHECK(h.search("room1", "TWITCH.TV/STREAM").front().m_item.m_author == "BobChannel");
+
+    // Кириллица без учёта регистра и эквивалентность ё/е.
+    REQUIRE(h.search("room1", "привет").size() == 1);
+    CHECK(h.search("room1", "привет").front().m_item.m_title == "ПРИВЕТ МИР");
+    REQUIRE(h.search("room1", "ежик").size() == 1);
+    CHECK(h.search("room1", "ежик").front().m_item.m_title == "Ёжик в тумане");
+    REQUIRE(h.search("room1", "СОЮЗМУЛЬТФИЛЬМ").size() == 1);
+
+    watch_history_t h_yo;
+    h_yo.record("r", full_video("https://youtu.be/yo", "маленький ежик", "автор"), 1000);
+    CHECK(h_yo.search("r", "Ёжик").size() == 1);
+
+    // Многословный запрос по разным полям.
+    REQUIRE(h.search("room1", "alice video").size() == 1);
+    CHECK(h.search("room1", "alice video").front().m_item.m_title == "First Video");
+    CHECK(h.search("room1", "alice missing").empty());
+
+    // Изоляция по комнатам.
+    CHECK(h.search("room2", "привет").empty());
+    REQUIRE(h.search("room2", "ежик").size() == 1);
+    CHECK(h.search("nowhere", "ежик").empty());
+
+    // Прямая проверка watch_history_t::matches.
+    const history_entry_t entry{full_video("https://example.org/42", "Ёжик", "Норштейн"), 1234};
+    CHECK(watch_history_t::matches(entry, "ежик норштейн"));
+    CHECK(watch_history_t::matches(entry, "EXAMPLE.ORG"));
+    CHECK_FALSE(watch_history_t::matches(entry, "ежик missing"));
+}

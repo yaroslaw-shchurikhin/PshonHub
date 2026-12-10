@@ -377,10 +377,25 @@ void playback_controller_t::update(int64_t now_us) {
     m_player.process_events();
 
     if (!m_room.in_room()) {
+        m_room_id.clear();
         if (!m_item_id.empty()) {
             drop_item();
         }
         return;
+    }
+    // Прямой переход из одной комнаты в другую без leave_room: сбрасываем элемент прошлой комнаты,
+    // даже если идентификатор элемента в новой комнате совпал (например, "i1").
+    if (m_room.room().m_room_id != m_room_id) {
+        if (!m_item_id.empty()) {
+            drop_item();
+        }
+        m_optimistic.reset();
+        m_reload_seen = m_room.reload_request().m_serial;
+        m_last_report_us = 0;
+        m_last_report_revision = -1;
+        m_last_report_item.clear();
+        m_ended_revision = -1;
+        m_room_id = m_room.room().m_room_id;
     }
     // Эфир, открытый у себя плиткой, плеер комнаты не загружает: его поток уже читает плеер плитки.
     const media_item_t* item = m_room.current_item();

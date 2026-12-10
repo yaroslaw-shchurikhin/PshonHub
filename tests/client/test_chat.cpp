@@ -228,10 +228,11 @@ TEST_CASE("youtube chat bootstrap and response parsing") {
     CHECK(ended->m_ended);
 }
 
-TEST_CASE("kick chat slug, chatroom id and pusher events") {
+TEST_CASE("kick chat slug, channel info, realtime auth and events") {
     using kc = sources::kick_chat_t;
 
     CHECK(kc::channel_slug("https://kick.com/xQc") == std::optional<std::string>("xqc"));
+    CHECK(kc::channel_slug("http://kick.com/xQc") == std::optional<std::string>("xqc"));
     CHECK(kc::channel_slug("https://www.kick.com/test_user-1/") == std::optional<std::string>("test_user-1"));
     CHECK_FALSE(kc::channel_slug("https://kick.com/categories"));
     CHECK_FALSE(kc::channel_slug("https://kick.com/xqc/videos/123"));
@@ -240,6 +241,107 @@ TEST_CASE("kick chat slug, chatroom id and pusher events") {
     CHECK(kc::parse_chatroom_id(R"({"id":1,"chatroom":{"id":778899}})") == std::optional<int64_t>(778899));
     CHECK_FALSE(kc::parse_chatroom_id(R"({"id":1})"));
 
+    const auto ch_distinct = kc::parse_channel_info(R"({"id":3150403,"chatroom":{"id":3142359}})");
+    REQUIRE(ch_distinct);
+    CHECK(ch_distinct->m_channel_id == 3150403);
+    CHECK(ch_distinct->m_chatroom_id == 3142359);
+
+    const auto ch_fallback = kc::parse_channel_info(R"({"chatroom":{"id":778899,"channel_id":665544}})");
+    REQUIRE(ch_fallback);
+    CHECK(ch_fallback->m_channel_id == 665544);
+    CHECK(ch_fallback->m_chatroom_id == 778899);
+
+    CHECK_FALSE(kc::parse_channel_info(R"({"id":1})"));
+    CHECK_FALSE(kc::parse_channel_info(R"({"chatroom":{"id":778899}})"));
+    CHECK_FALSE(kc::parse_channel_info("{broken json"));
+
+    const auto conn_centrifugo = kc::parse_realtime_connection(
+        R"JSON({"data":{"connections":[{"credentials":{"url":"wss://ws-us2.pusher.com/app/abc"},"provider":"pusher"},{"credentials":{"url":"wss://realtime.us-west-2.platform.kick.com/connection/websocket"},"provider":"centrifugo"}],"mode":"websocket"},"message":"success"})JSON");
+    REQUIRE(conn_centrifugo);
+    CHECK(conn_centrifugo->m_transport == sources::kick_transport_t::centrifugo);
+    CHECK(conn_centrifugo->m_ws_url == "wss://realtime.us-west-2.platform.kick.com/connection/websocket");
+
+    const auto conn_pusher = kc::parse_realtime_connection(
+        R"JSON({"data":{"connections":[{"credentials":{"url":"wss://ws-us2.pusher.com/app/abc"},"provider":"pusher"}]}})JSON");
+    REQUIRE(conn_pusher);
+    CHECK(conn_pusher->m_transport == sources::kick_transport_t::pusher);
+    CHECK(conn_pusher->m_ws_url == "wss://ws-us2.pusher.com/app/abc");
+
+    CHECK_FALSE(kc::parse_realtime_connection(
+        R"JSON({"data":{"connections":[{"credentials":{"url":"ws://realtime.kick.com/ws"},"provider":"centrifugo"}]}})JSON"));
+    CHECK_FALSE(kc::parse_realtime_connection(R"JSON({"data":{"connections":[]}})JSON"));
+
+    CHECK(kc::parse_realtime_token(R"JSON({"data":{"token":"jwt.tok.123"},"message":"success"})JSON") ==
+          std::optional<std::string>("jwt.tok.123"));
+    CHECK_FALSE(kc::parse_realtime_token(R"JSON({"data":{"token":""}})JSON"));
+    CHECK_FALSE(kc::parse_realtime_token(R"JSON({"data":{}})JSON"));
+
+    // Centrifugo: одиночные кадры и NDJSON-пакеты.
+    CHECK_FALSE(kc::parse_centrifugo_frame("{broken json"));
+    const auto cf_frames = kc::parse_centrifugo_frames(
+        "{}\n"
+        R"({"id":1,"connect":{"client":"c1","expires":true,"ttl":2699,"ping":25,"pong":true}})"
+        "\n"
+        R"({"id":2,"subscribe":{}})"
+        "\n"
+        R"({"id":3,"refresh":{"expires":true,"ttl":1800}})"
+        "\n"
+        R"JSON({"push":{"channel":"chatrooms.3142359.v2","pub":{"data":{"event":"App\\Events\\ChatMessageEvent","data":"{\"id\":\"c1\",\"type\":\"reply\",\"content\":\"ok [emote:321:KEKW]\",\"sender\":{\"id\":77,\"username\":\"Replier\",\"identity\":{\"color\":\"#FF4117\",\"badges\":[{\"type\":\"broadcaster\"},{\"type\":\"vip\"}]}}}"}}}})JSON"
+        "\n"
+        R"JSON({"push":{"channel":"chatrooms.3142359.v2","pub":{"data":{"event":"App\\Events\\MessageDeletedEvent","data":"{\"message\":{\"id\":\"c1\"}}"}}}})JSON"
+        "\n"
+        R"JSON({"push":{"channel":"chatrooms.3142359.v2","pub":{"data":{"event":"App\\Events\\UserBannedEvent","data":"{\"user\":{\"id\":77}}"}}}})JSON"
+        "\n"
+        R"({"push":{"disconnect":{"code":3000,"reason":"shutdown","reconnect":false}}})"
+        "\n"
+        R"({"push":{"disconnect":{"code":3501,"reason":"slow","reconnect":true}}})"
+        "\n"
+        R"({"id":4,"error":{"code":109,"message":"token expired","temporary":false}})"
+        "\n"
+        R"({"id":5,"error":{"code":100,"message":"internal","temporary":true}})");
+    REQUIRE(cf_frames.size() == 11);
+    CHECK(std::holds_alternative<sources::kick_ping_t>(cf_frames[0]));
+    REQUIRE(std::holds_alternative<sources::kick_connected_t>(cf_frames[1]));
+    CHECK(std::get<sources::kick_connected_t>(cf_frames[1]).m_ttl_s == 2699);
+    CHECK(std::holds_alternative<sources::kick_subscribed_t>(cf_frames[2]));
+    REQUIRE(std::holds_alternative<sources::kick_refreshed_t>(cf_frames[3]));
+    CHECK(std::get<sources::kick_refreshed_t>(cf_frames[3]).m_ttl_s == 1800);
+
+    const auto* cf_msg = std::get_if<sources::kick_message_t>(&cf_frames[4]);
+    REQUIRE(cf_msg);
+    CHECK(cf_msg->m_message.m_id == "c1");
+    CHECK(cf_msg->m_message.m_author == "Replier");
+    CHECK(cf_msg->m_message.m_author_id == "77");
+    REQUIRE(cf_msg->m_message.m_color.has_value());
+    CHECK(*cf_msg->m_message.m_color == 0xFF4117u);
+    CHECK(cf_msg->m_message.m_badges == std::vector<media::chat_badge_t>{
+                                            media::chat_badge_t::broadcaster,
+                                            media::chat_badge_t::vip,
+                                        });
+    CHECK(cf_msg->m_message.m_text == "ok KEKW");
+
+    REQUIRE(std::holds_alternative<sources::kick_deleted_t>(cf_frames[5]));
+    CHECK(std::get<sources::kick_deleted_t>(cf_frames[5]).m_id == "c1");
+    REQUIRE(std::holds_alternative<sources::kick_author_cleared_t>(cf_frames[6]));
+    CHECK(std::get<sources::kick_author_cleared_t>(cf_frames[6]).m_author_id == "77");
+
+    REQUIRE(std::holds_alternative<sources::kick_disconnect_t>(cf_frames[7]));
+    CHECK(std::get<sources::kick_disconnect_t>(cf_frames[7]).m_code == 3000);
+    CHECK_FALSE(std::get<sources::kick_disconnect_t>(cf_frames[7]).m_reconnect);
+
+    REQUIRE(std::holds_alternative<sources::kick_disconnect_t>(cf_frames[8]));
+    CHECK(std::get<sources::kick_disconnect_t>(cf_frames[8]).m_code == 3501);
+    CHECK(std::get<sources::kick_disconnect_t>(cf_frames[8]).m_reconnect);
+
+    REQUIRE(std::holds_alternative<sources::kick_error_t>(cf_frames[9]));
+    CHECK(std::get<sources::kick_error_t>(cf_frames[9]).m_code == 109);
+    CHECK_FALSE(std::get<sources::kick_error_t>(cf_frames[9]).m_temporary);
+
+    REQUIRE(std::holds_alternative<sources::kick_error_t>(cf_frames[10]));
+    CHECK(std::get<sources::kick_error_t>(cf_frames[10]).m_code == 100);
+    CHECK(std::get<sources::kick_error_t>(cf_frames[10]).m_temporary);
+
+    // Запасной разбор Pusher.
     const auto msg_ev = kc::parse_pusher_event(
         R"JSON({"event":"App\\Events\\ChatMessageEvent","data":"{\"id\":\"k1\",\"content\":\"lol [emote:37226:KEKW]\",\"sender\":{\"id\":55,\"username\":\"KickUser\",\"identity\":{\"color\":\"#00FF88\",\"badges\":[{\"type\":\"moderator\"},{\"type\":\"og\"}]}}}"})JSON");
     REQUIRE(msg_ev);

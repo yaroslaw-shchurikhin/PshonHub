@@ -32,6 +32,11 @@ public:
     // Новые — первыми.
     const std::vector<history_entry_t>& entries(const std::string& room_id) const;
 
+    // Поиск по истории комнаты: без учёта регистра (в т.ч. кириллица и ё/е), по словам в
+    // названии, авторе и адресе. Пустой запрос возвращает всю историю (новые — первыми).
+    std::vector<history_entry_t> search(const std::string& room_id, std::string_view query) const;
+    static bool matches(const history_entry_t& entry, std::string_view query);
+
     protocol::json_t to_json() const;
     // Файл истории — недоверенные данные: некорректные записи пропускаются.
     static watch_history_t from_json(const protocol::json_t& value);

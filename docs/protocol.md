@@ -217,7 +217,7 @@ TURN дольше `ttl` зритель восстанавливает повто
 | `welcome` | `protocol`, `server_time_us`, `limits`, `features`? |
 | `pong` | `t0`, `server_us` |
 | `error` | `code`, `message`, `seq`? |
-| `room_list` | `rooms`: [{`id`, `name`, `members`, `has_password`, `now_playing`}] |
+| `room_list` | `rooms`: [{`id`, `name`, `members`, `has_password`, `now_playing`, `playback_state`?, `queue_size`?, `persistent`?, `member_names`?, `streams`?: [{`owner`, `name`}]}] (`playback_state`: `idle` \| `playing` \| `paused` \| `live`) |
 | `joined` | `member_id`, `token`, `snapshot`, `server_time` |
 | `left` / `kicked` | — |
 | `playback` | `playback`: {`timeline`, `hold`, `rev`, `live`, `shifted`?}, `server_time` |

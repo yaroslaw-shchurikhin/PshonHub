@@ -115,6 +115,10 @@ inline constexpr float tile_grab_min = 48.0f;  // видимая часть ве
 inline constexpr float tile_resize_handle = 28.0f; // ручка размера в углу кадра плитки (иконка 16)
 inline constexpr float thumb_strip_w = 144.0f; // миниатюра под главным кадром (16:9 → 81), уже — если не помещаются
 inline constexpr float streams_list_w = 400.0f; // оверлей-панель «Все эфиры» поверх сцены
+inline constexpr float room_switcher_w = 408.0f; // поповер переключения комнат из шапки
+inline constexpr float room_switcher_max_h = 520.0f;
+inline constexpr float room_switcher_list_max_h = 300.0f;
+inline constexpr float room_card_pad = 10.0f;
 inline constexpr float stream_card_min_w = 296.0f; // карточка эфира в хабе на пустой сцене
 inline constexpr float stream_card_btn_h = 32.0f;  // кнопка действия внутри карточки эфира
 // Отдельное окно эфира (точки окна ОС): ширина по умолчанию, минимум (кнопки полосы управления и кадр)

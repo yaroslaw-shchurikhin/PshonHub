@@ -59,6 +59,106 @@ std::string truncate_utf8(std::string_view s, size_t max_bytes) {
     return std::string(s.substr(0, end));
 }
 
+namespace {
+
+uint32_t lowercase_codepoint(uint32_t cp) {
+    if ((cp >= 0x0041 && cp <= 0x005A) || (cp >= 0x00C0 && cp <= 0x00D6) || (cp >= 0x00D8 && cp <= 0x00DE)) {
+        return cp + 0x20;
+    }
+    if ((cp >= 0x0100 && cp <= 0x012E && (cp & 1u) == 0) || (cp >= 0x0132 && cp <= 0x0136 && (cp & 1u) == 0) ||
+        (cp >= 0x014A && cp <= 0x0176 && (cp & 1u) == 0) || (cp >= 0x0139 && cp <= 0x0147 && (cp & 1u) == 1) ||
+        (cp >= 0x0179 && cp <= 0x017D && (cp & 1u) == 1)) {
+        return cp + 1;
+    }
+    if (cp == 0x0178) {
+        return 0x00FF;
+    }
+    if (cp >= 0x0400 && cp <= 0x040F) {
+        return cp + 0x50;
+    }
+    if (cp >= 0x0410 && cp <= 0x042F) {
+        return cp + 0x20;
+    }
+    if ((cp >= 0x0460 && cp <= 0x0480 && (cp & 1u) == 0) || (cp >= 0x048A && cp <= 0x04BE && (cp & 1u) == 0) ||
+        (cp >= 0x04D0 && cp <= 0x04FE && (cp & 1u) == 0) || (cp >= 0x04C1 && cp <= 0x04CD && (cp & 1u) == 1)) {
+        return cp + 1;
+    }
+    return cp;
+}
+
+void append_utf8(std::string& out, uint32_t cp) {
+    if (cp < 0x80) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800) {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+}
+
+} // namespace
+
+std::string to_lower_utf8(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    size_t i = 0;
+    while (i < s.size()) {
+        const auto c = static_cast<unsigned char>(s[i]);
+        if (c < 0x80) {
+            out.push_back(static_cast<char>(lowercase_codepoint(c)));
+            ++i;
+            continue;
+        }
+        size_t extra = 0;
+        uint32_t cp = 0;
+        if ((c & 0xE0) == 0xC0) {
+            extra = 1;
+            cp = c & 0x1F;
+        } else if ((c & 0xF0) == 0xE0) {
+            extra = 2;
+            cp = c & 0x0F;
+        } else if ((c & 0xF8) == 0xF0) {
+            extra = 3;
+            cp = c & 0x07;
+        } else {
+            out.push_back(s[i]);
+            ++i;
+            continue;
+        }
+        if (i + extra >= s.size()) {
+            out.push_back(s[i]);
+            ++i;
+            continue;
+        }
+        bool valid = true;
+        for (size_t k = 1; k <= extra; ++k) {
+            const auto cc = static_cast<unsigned char>(s[i + k]);
+            if ((cc & 0xC0) != 0x80) {
+                valid = false;
+                break;
+            }
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if (!valid || (extra == 1 && cp < 0x80) || (extra == 2 && cp < 0x800) || (extra == 3 && cp < 0x10000) ||
+            cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+            out.push_back(s[i]);
+            ++i;
+            continue;
+        }
+        append_utf8(out, lowercase_codepoint(cp));
+        i += extra + 1;
+    }
+    return out;
+}
+
 std::string format_duration(double seconds) {
     if (!std::isfinite(seconds) || seconds < 0) {
         seconds = 0;

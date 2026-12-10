@@ -1460,6 +1460,28 @@ void live_service_t::update_watches(int64_t now_us) {
 
 void live_service_t::tick(int64_t now_us) {
     m_clock_offset->store(m_room.clock().offset_us());
+    // При прямом переключении в другую комнату закрываем прежний эфир и просмотры локально,
+    // чтобы stream_stop/stream_unwatch не ушли в новую комнату.
+    if (!m_room.in_room()) {
+        m_room_id.clear();
+    } else if (m_room.room().m_room_id != m_room_id) {
+        if (!m_room_id.empty()) {
+            m_cancelled_start_seq = 0;
+            m_start_seq = 0;
+            if (m_state != live_state_t::idle) {
+                stop_local("", false);
+            }
+            for (auto& [key, watch] : m_watches) {
+                (void)key;
+                watch->m_ended = true;
+                drop_receiver(*watch);
+                if (auto feed = watch->m_feed.lock()) {
+                    feed->attach(nullptr);
+                }
+            }
+        }
+        m_room_id = m_room.room().m_room_id;
+    }
     sync_hub();
     update_watches(now_us);
 

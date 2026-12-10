@@ -169,6 +169,7 @@ private:
     std::shared_ptr<capture::backend_t> m_test_backend;
 
     // Своя трансляция.
+    std::string m_room_id;
     live_state_t m_state = live_state_t::idle;
     live_start_options_t m_options;
     std::string m_stream_id;
