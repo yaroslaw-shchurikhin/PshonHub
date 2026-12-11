@@ -151,11 +151,15 @@ void app_t::prepare_shutdown() {
     if (m_broadcasts) {
         m_broadcasts->close_all();
     }
+    if (m_sound) {
+        m_sound->shutdown();
+    }
 }
 
 app_t::~app_t() {
     prepare_shutdown();
     save_settings();
+    m_sound.reset();
     log::debug(k_log, "shutdown: resetting chat");
     m_chat.reset();
     log::debug(k_log, "shutdown: resetting updater");
@@ -180,6 +184,7 @@ app_t::~app_t() {
 }
 
 void app_t::build_services(bool null_audio) {
+    m_sound = std::make_unique<sound_player_t>(m_paths.m_resources, null_audio);
     m_deps = std::make_unique<tools::dependency_manager_t>(m_paths.m_data / "tools", m_paths.m_resources / "tools");
     apply_dependency_settings();
     m_ytdlp = std::make_shared<tools::ytdlp_t>([this] { return m_deps->ytdlp_config(); });
@@ -257,6 +262,9 @@ void app_t::build_services(bool null_audio) {
     cb.m_on_left = [this](std::string reason) {
         m_active_room_id.clear();
         m_room_switcher_open = false;
+        if (!m_shutdown_prepared) {
+            clear_rejoin_last_room();
+        }
         if (reason == "kicked") {
             notify("Вас удалили из комнаты", toast_level_t::warning);
         } else if (reason == "membership expired") {
@@ -370,6 +378,9 @@ void app_t::tick(int64_t now_us) {
     record_history();
     const int64_t now_ms = now_us / 1000;
     update_room_activity(now_ms);
+    if (m_sound) {
+        m_sound->tick(now_ms);
+    }
     if (m_room->in_room() && !m_room->is_local() && m_room->state() == client::connection_state_t::connected &&
         now_ms >= m_next_rooms_refresh_ms) {
         refresh_public_rooms();
@@ -408,6 +419,9 @@ int64_t app_t::next_wakeup_ms(int64_t now_us) const {
         if (!t.m_hovered) {
             wake = std::min<int64_t>(wake, std::max<int64_t>(1, t.m_remaining_ms));
         }
+    }
+    if (m_sound) {
+        wake = std::min(wake, m_sound->next_wakeup_ms());
     }
     return wake;
 }
@@ -497,8 +511,33 @@ void app_t::update_room_activity(int64_t now_ms) {
             t.m_compact_text = std::format("В комнате: «{}»", ev.m_title);
             t.m_actions.push_back({"Перейти", toast_action_kind_t::go_to_watch, {}, true});
             t.m_actions.push_back({"На сцену", toast_action_kind_t::add_shared_tile, {}, false});
+        } else if (ev.m_kind == client::room_activity_kind_t::member_joined) {
+            t.m_level = toast_level_t::info;
+            t.m_duration_ms = k_toast_ms;
+            t.m_text = std::format("{} вошёл в комнату", ev.m_actor);
         }
         notify_toast(std::move(t));
+        if (m_sound && m_settings.m_notify_sounds && m_settings.m_notify_volume > 0) {
+            sound_effect_t fx = sound_effect_t::member_joined;
+            if (ev.m_kind == client::room_activity_kind_t::stream_started) {
+                fx = sound_effect_t::stream_started;
+            } else if (ev.m_kind == client::room_activity_kind_t::watch_started) {
+                fx = sound_effect_t::watch_started;
+            }
+            m_sound->play(fx, m_settings.m_notify_volume);
+        }
+    }
+}
+
+void app_t::apply_notification_volume() {
+    if (m_sound) {
+        m_sound->set_volume(m_settings.m_notify_volume);
+    }
+}
+
+void app_t::preview_notification_sound(sound_effect_t effect) {
+    if (m_sound && m_settings.m_notify_volume > 0) {
+        m_sound->play(effect, m_settings.m_notify_volume);
     }
 }
 
@@ -526,6 +565,9 @@ void app_t::on_room_error(const std::string& code, const std::string& message) {
             return;
         }
     }
+    if (!m_room->in_room() && (join_related || code == protocol::error_code::k_unsupported_protocol)) {
+        clear_rejoin_last_room();
+    }
     notify(text, toast_level_t::error);
 }
 
@@ -544,6 +586,8 @@ void app_t::connect_server(const std::string& url) {
 }
 
 void app_t::connect_local() {
+    m_pending_join.reset();
+    clear_rejoin_last_room();
     m_public_rooms.clear();
     m_public_rooms_loaded = false;
     m_room->connect("local",
@@ -567,6 +611,8 @@ void app_t::connect_local() {
 void app_t::disconnect() {
     m_room->disconnect();
     m_active_room_id.clear();
+    m_pending_join.reset();
+    clear_rejoin_last_room();
     m_room_switcher_open = false;
     m_join_error.clear();
     m_public_rooms.clear();
@@ -624,6 +670,24 @@ void app_t::resume_recent(const config::recent_room_t& recent) {
     }
 }
 
+void app_t::auto_rejoin_last_room() {
+    const auto* target = m_settings.auto_rejoin_target();
+    if (!target) {
+        clear_rejoin_last_room();
+        return;
+    }
+    const config::recent_room_t recent = *target;
+    log::info(k_log, "auto-rejoining last room {} on {}", recent.m_room, recent.m_server);
+    resume_recent(recent);
+}
+
+void app_t::clear_rejoin_last_room() {
+    if (m_settings.m_rejoin_last_room) {
+        m_settings.m_rejoin_last_room = false;
+        save_settings();
+    }
+}
+
 void app_t::remember_room(const std::string& server, const std::string& room, const std::string& member_id,
                           const std::string& token) {
     auto& list = m_settings.m_recent_rooms;
@@ -632,6 +696,7 @@ void app_t::remember_room(const std::string& server, const std::string& room, co
     if (list.size() > k_max_recent) {
         list.resize(k_max_recent);
     }
+    m_settings.m_rejoin_last_room = true;
     save_settings();
 }
 

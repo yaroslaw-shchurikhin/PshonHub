@@ -24,6 +24,7 @@
 #include "player/mpv_player.hpp"
 #include "tools/dependencies.hpp"
 #include "ui/backdrop.hpp"
+#include "ui/sound_player.hpp"
 #include "ui/thumbnails.hpp"
 
 #include <pshon/updater/manager.hpp>
@@ -188,6 +189,8 @@ public:
     void create_room(const client::create_room_options_t& options);
     void join(const std::string& target, const std::string& password);
     void resume_recent(const config::recent_room_t& recent);
+    void auto_rejoin_last_room();
+    void clear_rejoin_last_room();
     std::string invite_link() const;
     const std::vector<protocol::room_summary_t>& public_rooms() const { return m_public_rooms; }
     bool public_rooms_loaded() const { return m_public_rooms_loaded; }
@@ -245,6 +248,8 @@ public:
     const client::room_activity_t& activity() const { return m_activity; }
     void set_activity_context(const client::room_activity_context_t& ctx);
     void note_local_watch_action();
+    void apply_notification_volume();
+    void preview_notification_sound(sound_effect_t effect = sound_effect_t::member_joined);
 
     std::string mpv_version() const;
 
@@ -309,6 +314,7 @@ private:
     std::unique_ptr<client::live_service_t> m_live;
 #endif
     std::unique_ptr<thumbnail_cache_t> m_thumbnails;
+    std::unique_ptr<sound_player_t> m_sound;
     std::unique_ptr<client::asset_service_t> m_assets;
     std::unique_ptr<backdrop_t> m_backdrop;
     background_upload_t m_bg_upload;

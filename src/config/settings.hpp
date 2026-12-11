@@ -46,6 +46,8 @@ struct settings_t {
     float m_ui_scale = 0.0f; // 0 — по масштабу дисплея
     std::string m_server_url = "ws://127.0.0.1:8787/ws";
     std::vector<recent_room_t> m_recent_rooms;
+    bool m_auto_rejoin_room = false;
+    bool m_rejoin_last_room = false;
 
     // Воспроизведение (локальные предпочтения, не синхронизируются)
     double m_volume = 80;
@@ -111,6 +113,8 @@ struct settings_t {
     // Уведомления
     bool m_notify_room_activity = true;
     bool m_notify_in_fullscreen = true;
+    bool m_notify_sounds = true;
+    int m_notify_volume = 70;
 
     bool proxy_for(const std::string& source_id) const {
         if (!m_proxy_enabled) {
@@ -118,6 +122,17 @@ struct settings_t {
         }
         const auto it = m_proxy_for_source.find(source_id);
         return it == m_proxy_for_source.end() || it->second;
+    }
+
+    const recent_room_t* auto_rejoin_target() const {
+        if (!m_auto_rejoin_room || !m_rejoin_last_room || m_recent_rooms.empty()) {
+            return nullptr;
+        }
+        const auto& front = m_recent_rooms.front();
+        if (front.m_server.empty() || front.m_room.empty()) {
+            return nullptr;
+        }
+        return &front;
     }
 };
 

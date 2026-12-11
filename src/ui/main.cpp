@@ -418,6 +418,7 @@ private:
         // Раскладка «Эфиров» из настроек пользователя: самотест начинает с сетки и не оставляет свою.
         std::string m_saved_broadcast_layout;
         std::vector<config::tile_place_t> m_saved_broadcast_places;
+        bool m_saved_rejoin_last_room = false;
         // Общее видео в самотесте на три клиента (PSHONHUB_SELFTEST_SHARED_URL).
         std::string m_shared_url;
         uint64_t m_room_load = 0;      // поколение загрузки плеера комнаты: плитка не должна его менять
@@ -580,6 +581,7 @@ bool application_t::init() {
         }
         m_selftest->m_saved_broadcast_layout = s.m_broadcast_layout;
         m_selftest->m_saved_broadcast_places = s.m_broadcast_places;
+        m_selftest->m_saved_rejoin_last_room = s.m_rejoin_last_room;
         m_app->broadcast_layout() = {};
     }
     const auto& settings = m_app->settings();
@@ -1662,6 +1664,7 @@ int application_t::run(int argc, char** argv) {
         return 1;
     }
     // Ссылка-приглашение в аргументах командной строки (значения параметров самотеста — не она).
+    bool joined_from_arg = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--selftest" || arg == "--selftest-url" || arg == "--selftest-server" || arg == "--selftest-live") {
@@ -1669,8 +1672,15 @@ int application_t::run(int argc, char** argv) {
             continue;
         }
         if (arg.starts_with("pshonhub://") || arg.starts_with("ws://") || arg.starts_with("wss://")) {
+            if (!m_selftest) {
+                m_app->clear_rejoin_last_room();
+            }
             m_app->join(arg, {});
+            joined_from_arg = true;
         }
+    }
+    if (!m_selftest && !joined_from_arg) {
+        m_app->auto_rejoin_last_room();
     }
     while (m_running) {
         SDL_Event event;
@@ -2000,12 +2010,34 @@ void application_t::selftest_step(int64_t now_ms) {
     case 18:
         if (elapsed > 800) {
             shot(false, "10-settings-updates.png");
-            next("updates settings captured");
+            log::info("selftest", "step {}: updates settings captured", t.m_step);
+            t.m_report.emplace_back("updates settings captured");
+            t.m_step = 67;
+            t.m_step_at_ms = now_ms;
+            m_main.m_dirty = true;
+        }
+        break;
+    case 67:
+        if (elapsed > 300 && m_screenshot_main.empty()) {
+            m_main_state.m_settings_tab = ui::settings_tab_t::general;
+            t.m_step = 68;
+            t.m_step_at_ms = now_ms;
+            m_main.m_dirty = true;
+        }
+        break;
+    case 68:
+        if (elapsed > 800) {
+            shot(false, "04a-settings-general.png");
+            log::info("selftest", "step {}: general settings captured", t.m_step);
+            t.m_report.emplace_back("general settings captured");
+            t.m_step = 19;
+            t.m_step_at_ms = now_ms;
+            m_main.m_dirty = true;
         }
         break;
     case 19:
         m_app->settings().m_youtube_auth_browser = t.m_saved_auth_browser;
-        if (elapsed > 300) {
+        if (elapsed > 300 && m_screenshot_main.empty()) {
             ImGui::SetCurrentContext(m_main.m_imgui);
             if (ImGui::GetCurrentContext()->OpenPopupStack.Size > 0) {
                 ImGui::ClosePopupToLevel(0, false);
@@ -4963,6 +4995,7 @@ void application_t::shutdown() {
             }
             m_app->settings().m_broadcast_layout = m_selftest->m_saved_broadcast_layout;
             m_app->settings().m_broadcast_places = m_selftest->m_saved_broadcast_places;
+            m_app->settings().m_rejoin_last_room = m_selftest->m_saved_rejoin_last_room;
         }
         save_geometry();
         m_app->save_settings();

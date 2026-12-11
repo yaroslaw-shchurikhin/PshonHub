@@ -659,3 +659,14 @@
 | Протокол и сервер: опциональные поля `room_summary_t` (`playback_state`, `queue_size`, `persistent`, `member_names`, `streams`), сохранена совместимость с `k_protocol_version = 1` | ✅ | `server_tests` (`test_codec.cpp`, `test_room_service.cpp`) |
 | Прямое переключение комнат в клиенте: сброс контроллера воспроизведения при совпадении `item_id`, локальное закрытие эфиров/просмотров прошлой комнаты, обновление списка | ✅ | `client_tests` (`test_integration.cpp` «direct room switch reloads playback even when item id matches») |
 | Поповер в шапке (`Ctrl/Cmd+K`): поиск, статус воспроизведения и эфиров, имена участников, inline-пароль, недавние на сервере, вход по ID и создание комнаты | ✅ | `pshonhub --selftest` (локальный и `--selftest-server` против многокомнатного `pshonhub-server`: `00-lobby.png`, `01-main-playing.png`, `30-room-switcher.png`) |
+
+## Звуки уведомлений, вход участника и автовход в комнату (1.3.1)
+
+Развитие [ADR 0033](adr/0033-room-activity-notifications-and-streams-hub.md) и восстановления сеанса ([sync.md](sync.md)).
+
+| Область | Состояние | Проверка |
+|---|---|---|
+| Детектор `room_activity_t`: событие `member_joined` (без браузерных компаньонов, переключения комнат и кратковременных переподключений) | ✅ | `client_tests` (`test_room_activity.cpp`) |
+| Звуки уведомлений (`ui::sound_player_t` поверх SDL3 Audio, ресурсы `assets/sounds/` и упаковка во всех `scripts/package-*.sh`) | 🟡 | сборка и вёрстка настроек проверены (`pshonhub --selftest`, `04a-settings-general.png`); воспроизведение звука вживую на macOS/Windows и проверка пакетов в CI — по тегу |
+| Настройка «Автовход в последнюю комнату» (`m_auto_rejoin_room`, `m_rejoin_last_room`) и «Настройки → Общие» | ✅ | `client_tests` (`test_config.cpp`) и `pshonhub --selftest` (`04a-settings-general.png`) |
+

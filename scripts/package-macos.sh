@@ -17,7 +17,7 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Framewor
 
 cp "$build_dir/src/app/pshonhub" "$app/Contents/MacOS/PshonHub"
 cp "$build_dir/src/app/pshonhub-probe" "$build_dir/src/app/pshonhub-updater" "$app/Contents/MacOS/"
-cp -R "$root/assets/fonts" "$root/assets/icons" "$app/Contents/Resources/"
+cp -R "$root/assets/fonts" "$root/assets/icons" "$root/assets/sounds" "$app/Contents/Resources/"
 mkdir -p "$app/Contents/Resources/licenses"
 cp "$root/LICENSES.md" "$root/third_party/notices/"*.txt "$app/Contents/Resources/licenses/"
 
