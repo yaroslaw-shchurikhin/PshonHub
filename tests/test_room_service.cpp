@@ -1829,11 +1829,11 @@ TEST_CASE("client can create persistent rooms, with limit and state persistence"
         h.m_service.set_state_listener([&](const std::string&, const persistent_state_t& state) {
             saved_state = state;
         });
-        created_id = h.create_room(1, {{"name", "Пшасныш"}, {"visibility", "public"}, {"persistent", true}});
+        created_id = h.create_room(1, {{"name", "Кинозал"}, {"visibility", "public"}, {"persistent", true}});
         REQUIRE(created_id != temp_id);
         REQUIRE(saved_state);
         CHECK(saved_state->m_dynamic);
-        CHECK(saved_state->m_settings.m_name == "Пшасныш");
+        CHECK(saved_state->m_settings.m_name == "Кинозал");
 
         h.send(1, {{"type", "queue_add"}, {"items", json_t::array({harness_t::item("Кино")})}});
         h.send(1, {{"type", "leave_room"}});
@@ -1851,7 +1851,7 @@ TEST_CASE("client can create persistent rooms, with limit and state persistence"
             if (s->m_id == created_id) {
                 found_dynamic = true;
                 CHECK(s->m_persistent);
-                CHECK(s->m_name == "Пшасныш");
+                CHECK(s->m_name == "Кинозал");
                 CHECK(s->m_queue_size == 1);
             }
         }
@@ -1884,6 +1884,6 @@ TEST_CASE("client can create persistent rooms, with limit and state persistence"
     h2.connect(1, "Аня");
     h2.join(1, created_id);
     const json_t joined = *h2.last(1, "joined");
-    CHECK(joined["snapshot"]["settings"]["name"] == "Пшасныш");
+    CHECK(joined["snapshot"]["settings"]["name"] == "Кинозал");
     CHECK(joined["snapshot"]["queue"]["items"].size() == 1);
 }

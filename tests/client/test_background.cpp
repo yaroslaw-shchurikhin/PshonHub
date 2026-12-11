@@ -509,7 +509,7 @@ TEST_CASE("dynamically created persistent rooms survive server restarts and igno
             return client::make_ws_transport(client_io.io(), main, url, std::nullopt, std::move(cb));
         }, "x");
         client::create_room_options_t options;
-        options.m_name = "Пшасныш";
+        options.m_name = "Кинозал";
         options.m_visibility = protocol::visibility_t::public_room;
         options.m_persistent = true;
         creator.m_room.create_room(options);
@@ -553,12 +553,12 @@ TEST_CASE("dynamically created persistent rooms survive server restarts and igno
         REQUIRE(pump_until(main, [&] { return got_list; }, std::chrono::seconds(5), tick));
         REQUIRE(listed.size() == 1);
         CHECK(listed[0].m_id == room_id);
-        CHECK(listed[0].m_name == "Пшасныш");
+        CHECK(listed[0].m_name == "Кинозал");
         CHECK(listed[0].m_persistent);
 
         guest.join_room(room_id, {});
         REQUIRE(pump_until(main, [&] { return guest.in_room(); }, std::chrono::seconds(5), tick));
-        CHECK(guest.room().m_settings.m_name == "Пшасныш");
+        CHECK(guest.room().m_settings.m_name == "Кинозал");
 
         // Проверяем, что старый static файл не загрузился.
         guest.join_room("oldstatic", {});
