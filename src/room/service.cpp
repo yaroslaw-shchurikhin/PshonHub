@@ -102,6 +102,7 @@ struct room_t {
     uint64_t m_next_item = 1;
     uint64_t m_next_member = 1;
     bool m_persistent = false; // не истекает, когда пустеет
+    bool m_dynamic = false;    // создана клиентом, а не через --room
     std::string m_configured_name; // название из --room (для постоянных комнат)
     // Очередь или воспроизведение постоянной комнаты изменились после последнего сохранения.
     // mutable: отмечается в рассылках, которые принимают комнату по константной ссылке.
@@ -226,6 +227,7 @@ struct service_t::impl_t {
     persistent_state_t persistent_state(const room_t& room) const {
         persistent_state_t state{room.m_settings, room.m_password_hash, room.m_configured_name};
         state.m_queue = room.m_queue;
+        state.m_dynamic = room.m_dynamic;
         for (auto& item : state.m_queue.m_items) {
             item.m_added_by.clear();
         }
@@ -633,7 +635,7 @@ struct service_t::impl_t {
                              {"max_members", m_config.m_max_members_per_room}};
         // Совместимые расширения протокола 1: клиент включает их, только если сервер их назвал.
         welcome["features"] = {"queue_update", "queue_shuffle", "repeat", "skip_sponsors", "reload", "companion",
-                               "request_id", "live", "live_seek"};
+                               "request_id", "live", "live_seek", "persistent_rooms"};
         if (seq) {
             welcome["seq"] = *seq;
         }
@@ -746,6 +748,7 @@ struct service_t::impl_t {
         const std::string password = r.string("password", limits::k_max_password, false);
         const auto policy = parse_buffering_policy(r.string("buffering", 24, false, "pause_all"));
         const bool everyone_controls = r.boolean("everyone_controls", false, true);
+        const bool persistent = r.boolean("persistent", false, false);
         if (!r.ok() || !visibility || !policy) {
             send_error(session.m_id, error_code::k_bad_message, r.ok() ? "bad enum value" : r.error(), seq);
             return;
@@ -753,6 +756,15 @@ struct service_t::impl_t {
         if (m_rooms.size() >= m_config.m_max_rooms) {
             send_error(session.m_id, error_code::k_server_full, "room limit reached", seq);
             return;
+        }
+        if (persistent) {
+            const size_t persistent_count = std::ranges::count_if(m_rooms, [](const auto& entry) {
+                return entry.second.m_persistent;
+            });
+            if (static_cast<size_t>(persistent_count) >= m_config.m_max_persistent_rooms) {
+                send_error(session.m_id, error_code::k_server_full, "persistent room limit reached", seq);
+                return;
+            }
         }
         if (!creation_allowed(session.m_ip)) {
             send_error(session.m_id, error_code::k_rate_limited, "too many rooms created", seq);
@@ -771,13 +783,18 @@ struct service_t::impl_t {
         room.m_settings.m_visibility = *visibility;
         room.m_settings.m_buffering_policy = *policy;
         room.m_settings.m_default_perms = permissions_t{everyone_controls, everyone_controls};
+        room.m_persistent = persistent;
+        room.m_dynamic = persistent;
         if (!password.empty()) {
             room.m_password_hash = m_crypto.m_hash_password(password);
             room.m_settings.m_has_password = true;
         }
         auto [it, inserted] = m_rooms.emplace(id, std::move(room));
-        log::info(k_log, "room {} created by session {}", id, session.m_id);
+        log::info(k_log, "room {} created by session {}{}", id, session.m_id, persistent ? " (persistent)" : "");
         add_member(session, it->second, role_t::owner, seq);
+        if (it->second.m_persistent) {
+            save_state(it->second);
+        }
     }
 
     void add_member(session_t& session, room_t& room, role_t role, std::optional<int64_t> seq) {
@@ -2283,20 +2300,25 @@ service_t::service_t(service_config_t config, crypto_t crypto)
     for (const auto& persistent : config.m_persistent_rooms) {
         room_t room;
         room.m_id = persistent.m_id;
-        const std::string configured_name = sanitize_name(persistent.m_name, persistent.m_id, limits::k_max_room_name);
+        const std::string fallback_name = sanitize_name(persistent.m_name, persistent.m_id, limits::k_max_room_name);
         if (const auto& saved = persistent.m_saved_state) {
             room.m_settings = saved->m_settings;
             room.m_password_hash = saved->m_password_hash;
-            if (saved->m_configured_name != configured_name || room.m_settings.m_name.empty()) {
-                room.m_settings.m_name = configured_name;
+            if (persistent.m_dynamic) {
+                if (room.m_settings.m_name.empty()) {
+                    room.m_settings.m_name = fallback_name;
+                }
+            } else if (saved->m_configured_name != fallback_name || room.m_settings.m_name.empty()) {
+                room.m_settings.m_name = fallback_name;
             }
             restore_queue(room, *saved);
         } else {
-            room.m_settings.m_name = configured_name;
+            room.m_settings.m_name = fallback_name;
         }
         room.m_settings.m_has_password = !room.m_password_hash.empty();
-        room.m_configured_name = configured_name;
+        room.m_configured_name = persistent.m_dynamic ? std::string() : fallback_name;
         room.m_persistent = true;
+        room.m_dynamic = persistent.m_dynamic;
         room.m_owner_key_hash = persistent.m_owner_key_hash;
         room.m_settings.m_has_owner_key = !persistent.m_owner_key_hash.empty();
         restore_companions(room, persistent.m_companions);
@@ -2315,6 +2337,9 @@ json_t to_json(const persistent_state_t& state) {
                 {"queue", to_json(state.m_queue)}};
     if (!state.m_current_item.empty()) {
         j["playback"] = {{"item", state.m_current_item}, {"pos", state.m_position}, {"rate", state.m_rate}};
+    }
+    if (state.m_dynamic) {
+        j["dynamic"] = true;
     }
     return j;
 }
@@ -2366,6 +2391,7 @@ std::optional<persistent_state_t> parse_persistent_state(const json_t& value) {
     state.m_settings.m_name = sanitize_name(state.m_settings.m_name, "", limits::k_max_room_name);
     state.m_settings.m_background.m_origin =
         sanitize_name(state.m_settings.m_background.m_origin, "", limits::k_max_origin);
+    state.m_dynamic = r.boolean("dynamic", false, false);
     return state;
 }
 

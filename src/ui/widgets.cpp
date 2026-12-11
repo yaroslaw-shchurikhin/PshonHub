@@ -132,6 +132,8 @@ icon_source_t icon_source(icon_t icon) {
                 ".294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428"
                 "a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879"
                 "L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z"};
+    case icon_t::clock: // clock
+        return {"O12 12 10 M12 6L12 12L16 14"};
     case icon_t::count_: break;
     }
     return {};
@@ -797,6 +799,8 @@ bool icon_text_button(const char* id, std::string_view label, const icon_text_bu
     } else if (o.m_live) {
         // Свой эфир идёт: подложка с оттенком «ошибки» — тот же цвет, что у точки эфира.
         bg = mix(p.m_panel, p.m_danger, held ? 0.34f : hovered ? 0.26f : 0.18f);
+    } else if (o.m_secondary) {
+        bg = held ? p.m_border : hovered ? mix(p.m_elevated, p.m_border, 0.7f) : p.m_elevated;
     } else if (held) {
         bg = p.m_border;
     } else if (hovered) {

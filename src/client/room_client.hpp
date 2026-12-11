@@ -25,6 +25,7 @@ struct create_room_options_t {
     std::string m_password;
     protocol::buffering_policy_t m_buffering = protocol::buffering_policy_t::pause_all;
     bool m_everyone_controls = true;
+    bool m_persistent = false;
 };
 
 struct join_target_t {

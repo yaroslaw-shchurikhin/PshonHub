@@ -20,9 +20,11 @@
 #include <boost/beast/websocket.hpp>
 #include <boost/beast/websocket/ssl.hpp>
 
+#include <algorithm>
 #include <deque>
 #include <fstream>
 #include <format>
+#include <set>
 #include <unordered_map>
 
 namespace ph::server {
@@ -120,15 +122,70 @@ std::optional<room::persistent_state_t> load_state(const std::filesystem::path& 
     return state;
 }
 
+std::string load_owner_key(const std::filesystem::path& path) {
+    std::ifstream in(path);
+    std::string hash;
+    if (in && std::getline(in, hash) && hash.starts_with("pbkdf2-sha256$")) {
+        return hash;
+    }
+    return {};
+}
+
+bool valid_room_id(std::string_view id) {
+    return !id.empty() && id.size() <= protocol::limits::k_max_id &&
+           std::ranges::all_of(id, [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'); });
+}
+
 server_config_t with_saved_rooms(server_config_t config) {
+    std::set<std::string> known_ids;
     for (auto& room : config.m_service.m_persistent_rooms) {
-        std::ifstream in(owner_key_path(config.m_data_dir, room.m_id));
-        std::string hash;
-        if (in && std::getline(in, hash) && hash.starts_with("pbkdf2-sha256$")) {
-            room.m_owner_key_hash = hash;
-        }
+        known_ids.insert(room.m_id);
+        room.m_owner_key_hash = load_owner_key(owner_key_path(config.m_data_dir, room.m_id));
         room.m_saved_state = load_state(state_path(config.m_data_dir, room.m_id));
         room.m_companions = load_companions(companions_path(config.m_data_dir, room.m_id));
+    }
+
+    const auto rooms_dir = config.m_data_dir / "rooms";
+    std::error_code ec;
+    if (!std::filesystem::is_directory(rooms_dir, ec)) {
+        return config;
+    }
+    std::vector<std::filesystem::path> state_files;
+    constexpr std::string_view k_suffix = ".state.json";
+    for (std::filesystem::directory_iterator it(rooms_dir, ec), end; !ec && it != end; it.increment(ec)) {
+        if (!it->is_regular_file(ec)) {
+            continue;
+        }
+        const std::string name = it->path().filename().string();
+        if (name.ends_with(k_suffix)) {
+            state_files.push_back(it->path());
+        }
+    }
+    std::ranges::sort(state_files);
+    for (const auto& path : state_files) {
+        const std::string filename = path.filename().string();
+        const std::string id = filename.substr(0, filename.size() - k_suffix.size());
+        if (!valid_room_id(id) || known_ids.contains(id)) {
+            continue;
+        }
+        auto state = load_state(path);
+        if (!state || !state->m_dynamic) {
+            continue;
+        }
+        if (config.m_service.m_persistent_rooms.size() >= config.m_service.m_max_persistent_rooms) {
+            log::warn(k_log, "persistent room limit ({}) reached, skipping remaining saved rooms",
+                      config.m_service.m_max_persistent_rooms);
+            break;
+        }
+        room::persistent_room_t room;
+        room.m_id = id;
+        room.m_name = state->m_settings.m_name;
+        room.m_owner_key_hash = load_owner_key(owner_key_path(config.m_data_dir, id));
+        room.m_saved_state = std::move(*state);
+        room.m_companions = load_companions(companions_path(config.m_data_dir, id));
+        room.m_dynamic = true;
+        known_ids.insert(id);
+        config.m_service.m_persistent_rooms.push_back(std::move(room));
     }
     return config;
 }

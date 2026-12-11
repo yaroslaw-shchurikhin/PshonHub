@@ -471,3 +471,102 @@ TEST_CASE("background and settings of a persistent room survive a server restart
     stop();
     fs::remove_all(data);
 }
+
+TEST_CASE("dynamically created persistent rooms survive server restarts and ignore non-dynamic state files") {
+    const fs::path data = fs::temp_directory_path() / "pshonhub_dynamic_persistent_test";
+    fs::remove_all(data);
+    io_thread_t server_io;
+    io_thread_t client_io;
+    net::http_client_t http(client_io.io());
+    worker_pool_t pool(2);
+    server::server_config_t config;
+    config.m_listen_address = "127.0.0.1";
+    config.m_port = 0;
+    config.m_data_dir = data;
+    std::unique_ptr<server::ws_server_t> server;
+    std::string url;
+    const auto start = [&] {
+        uint16_t port = 0;
+        server_io.run_sync([&] {
+            server = std::make_unique<server::ws_server_t>(server_io.io(), config);
+            port = server->start();
+        });
+        url = "ws://127.0.0.1:" + std::to_string(port) + "/ws";
+    };
+    const auto stop = [&] {
+        server_io.run_sync([&] { server->stop(); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        server_io.run_sync([&] { server.reset(); });
+    };
+    task_queue_t main;
+
+    start();
+    std::string room_id;
+    {
+        member_t creator(http, pool, main, "dyn_creator");
+        const auto tick = [&] { creator.m_room.tick(time::steady_us()); };
+        creator.m_room.connect(url, [&](client::transport_t::callbacks_t cb) {
+            return client::make_ws_transport(client_io.io(), main, url, std::nullopt, std::move(cb));
+        }, "x");
+        client::create_room_options_t options;
+        options.m_name = "Пшасныш";
+        options.m_visibility = protocol::visibility_t::public_room;
+        options.m_persistent = true;
+        creator.m_room.create_room(options);
+        REQUIRE(pump_until(main, [&] { return creator.m_room.in_room(); }, std::chrono::seconds(5), tick));
+        room_id = creator.m_room.room().m_room_id;
+        creator.m_room.leave_room();
+        main.drain();
+        creator.m_room.disconnect();
+        main.drain();
+    }
+    const fs::path state_file = data / "rooms" / (room_id + ".state.json");
+    REQUIRE(fs::exists(state_file));
+
+    // Посторонний state.json без "dynamic": true (например, от убранной --room) не должен подхватываться.
+    {
+        room::persistent_state_t legacy;
+        legacy.m_settings.m_name = "Старая";
+        legacy.m_settings.m_visibility = protocol::visibility_t::public_room;
+        legacy.m_dynamic = false;
+        std::ofstream(data / "rooms" / "oldstatic.state.json", std::ios::binary) << room::to_json(legacy).dump(2);
+    }
+
+    stop();
+    start(); // перезапуск без --room: динамическая комната загружается с диска
+    {
+        std::string error_code;
+        std::vector<protocol::room_summary_t> listed;
+        bool got_list = false;
+        client::room_client_t::callbacks_t cb;
+        cb.m_on_error = [&](std::string code, std::string) { error_code = std::move(code); };
+        cb.m_on_room_list = [&](std::vector<protocol::room_summary_t> rooms) {
+            listed = std::move(rooms);
+            got_list = true;
+        };
+        client::room_client_t guest(std::move(cb));
+        const auto tick = [&] { guest.tick(time::steady_us()); };
+        guest.connect(url, [&](client::transport_t::callbacks_t tcb) {
+            return client::make_ws_transport(client_io.io(), main, url, std::nullopt, std::move(tcb));
+        }, "x");
+        guest.list_rooms();
+        REQUIRE(pump_until(main, [&] { return got_list; }, std::chrono::seconds(5), tick));
+        REQUIRE(listed.size() == 1);
+        CHECK(listed[0].m_id == room_id);
+        CHECK(listed[0].m_name == "Пшасныш");
+        CHECK(listed[0].m_persistent);
+
+        guest.join_room(room_id, {});
+        REQUIRE(pump_until(main, [&] { return guest.in_room(); }, std::chrono::seconds(5), tick));
+        CHECK(guest.room().m_settings.m_name == "Пшасныш");
+
+        // Проверяем, что старый static файл не загрузился.
+        guest.join_room("oldstatic", {});
+        REQUIRE(pump_until(main, [&] { return !error_code.empty(); }, std::chrono::seconds(5), tick));
+        CHECK(error_code == "room_not_found");
+        guest.disconnect();
+        main.drain();
+    }
+    stop();
+    fs::remove_all(data);
+}

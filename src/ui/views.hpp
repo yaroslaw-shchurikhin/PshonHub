@@ -178,6 +178,7 @@ struct main_ui_state_t {
     std::array<char, 80> m_switcher_create_name{};
     std::array<char, 128> m_switcher_create_pw{};
     bool m_switcher_create_public = true;
+    bool m_switcher_create_persistent = true;
 };
 
 struct pip_ui_state_t {

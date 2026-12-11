@@ -525,6 +525,9 @@ void room_client_t::create_room(const create_room_options_t& options) {
     m["visibility"] = to_string(options.m_visibility);
     m["buffering"] = to_string(options.m_buffering);
     m["everyone_controls"] = options.m_everyone_controls;
+    if (options.m_persistent) {
+        m["persistent"] = true;
+    }
     if (!options.m_password.empty()) {
         m["password"] = options.m_password;
     }

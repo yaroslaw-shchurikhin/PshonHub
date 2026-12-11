@@ -487,18 +487,34 @@ void draw_lobby(app_t& app, main_ui_state_t& state) {
 
     ImGui::SetCursorScreenPos(ImVec2(a_at.x + card_pad, button_y(a_at, a_content)));
     const bool online = app.room().state() != client::connection_state_t::offline;
-    if (accent_button("Создать комнату", ImVec2(inner, 0))) {
+    const auto submit_create = [&](bool persistent) {
         client::create_room_options_t options;
         options.m_name = state.m_room_name.data();
         options.m_password = state.m_room_password.data();
         options.m_visibility = state.m_create_public ? visibility_t::public_room : visibility_t::private_room;
         options.m_buffering = state.m_create_pause_all ? buffering_policy_t::pause_all : buffering_policy_t::continue_playback;
         options.m_everyone_controls = state.m_create_everyone_controls;
+        options.m_persistent = persistent;
         if (!online) {
             app.connect_server(state.m_server.data());
         }
         app.create_room(options);
+    };
+    const icon_text_button_options_t temp_opts{
+        .m_icon = icon_t::clock,
+        .m_tooltip = "Создать временную комнату (удалится через 10 мин после выхода всех)",
+        .m_secondary = true,
+    };
+    const float btn_gap = scaled(tok::space_sm);
+    const float temp_w = icon_text_button_width("Временная", temp_opts);
+    if (icon_text_button("##lobby_create_temp", "Временная", temp_opts)) {
+        submit_create(false);
     }
+    ImGui::SameLine(0, btn_gap);
+    if (accent_button("Создать комнату", ImVec2(std::max(1.0f, inner - temp_w - btn_gap), 0))) {
+        submit_create(true);
+    }
+    ImGui::SetItemTooltip("Создать постоянную комнату (сохраняется на сервере)");
     ImGui::SetCursorScreenPos(ImVec2(b_at.x + card_pad, button_y(b_at, b_content)));
     if (accent_button("Войти", ImVec2(inner, 0)) || join_enter) {
         app.join(state.m_join_target.data(), state.m_join_password.data());
@@ -3829,21 +3845,37 @@ void draw_room_switcher_popup(app_t& app, main_ui_state_t& state) {
 
     zone_divider();
 
-    // Нижние действия: быстрый вход по ID/ссылке и создание новой комнаты.
+    // Нижние действия: быстрый вход по ID/ссылке и создание постоянной или временной комнаты.
     if (state.m_switcher_action == room_switcher_action_t::none) {
-        const float half = std::floor((inner - scaled(tok::space_sm)) * 0.5f);
-        const icon_text_button_options_t join_opts{.m_icon = icon_t::link};
-        if (icon_text_button("Войти по ID", "Войти по ID", join_opts)) {
+        if (icon_button("##sw_join_id", icon_t::link, {.m_tooltip = "Войти по ID или ссылке"})) {
             app.clear_join_error();
             state.m_switcher_pw_room.clear();
             state.m_switcher_action = room_switcher_action_t::join_id;
         }
-        ImGui::SameLine(0, std::max(scaled(tok::space_sm), inner - icon_text_button_width("Войти по ID", join_opts) -
-                                                         icon_text_button_width("Создать комнату", {.m_icon = icon_t::plus, .m_primary = true})));
-        (void)half;
-        if (icon_text_button("Создать комнату", "Создать комнату", {.m_icon = icon_t::plus, .m_primary = true})) {
+        const icon_text_button_options_t temp_opts{
+            .m_icon = icon_t::clock,
+            .m_tooltip = "Создать временную комнату (удалится через 10 мин после выхода всех)",
+            .m_secondary = true,
+        };
+        const icon_text_button_options_t create_opts{
+            .m_icon = icon_t::plus,
+            .m_tooltip = "Создать постоянную комнату (сохраняется на сервере)",
+            .m_primary = true,
+        };
+        const float right_w =
+            icon_text_button_width("Временная", temp_opts) + gap + icon_text_button_width("Создать комнату", create_opts);
+        ImGui::SameLine(0, std::max(gap, inner - btn - right_w));
+        if (icon_text_button("##sw_create_temp", "Временная", temp_opts)) {
             app.clear_join_error();
             state.m_switcher_pw_room.clear();
+            state.m_switcher_create_persistent = false;
+            state.m_switcher_action = room_switcher_action_t::create;
+        }
+        ImGui::SameLine(0, gap);
+        if (icon_text_button("##sw_create_persistent", "Создать комнату", create_opts)) {
+            app.clear_join_error();
+            state.m_switcher_pw_room.clear();
+            state.m_switcher_create_persistent = true;
             state.m_switcher_action = room_switcher_action_t::create;
         }
     } else if (state.m_switcher_action == room_switcher_action_t::join_id) {
@@ -3884,9 +3916,10 @@ void draw_room_switcher_popup(app_t& app, main_ui_state_t& state) {
     } else if (state.m_switcher_action == room_switcher_action_t::create) {
         const float close_w = btn;
         const float header_y = ImGui::GetCursorPosY();
+        const bool persistent = state.m_switcher_create_persistent;
         push_role(text_role_t::body_strong);
         ImGui::SetCursorPosY(header_y + (btn - ImGui::GetTextLineHeight()) * 0.5f);
-        ImGui::TextUnformatted("Новая комната на этом сервере");
+        ImGui::TextUnformatted(persistent ? "Новая постоянная комната" : "Новая временная комната");
         ImGui::PopFont();
         ImGui::SameLine(ImGui::GetCursorStartPos().x + inner - close_w);
         ImGui::SetCursorPosY(header_y);
@@ -3894,6 +3927,15 @@ void draw_room_switcher_popup(app_t& app, main_ui_state_t& state) {
             state.m_switcher_action = room_switcher_action_t::none;
             app.clear_join_error();
         }
+        ImGui::PushTextWrapPos(0);
+        if (!persistent) {
+            text_meta("Удалится через 10 мин после выхода всех");
+        } else if (app.room().server_supports("persistent_rooms")) {
+            text_meta("Сохраняется на сервере, даже когда внутри никого нет");
+        } else {
+            text_meta("Сервер не поддерживает постоянные комнаты — создастся временная");
+        }
+        ImGui::PopTextWrapPos();
         ImGui::SetNextItemWidth(inner);
         ImGui::InputTextWithHint("##sw_create_name", "Название комнаты", state.m_switcher_create_name.data(),
                                  state.m_switcher_create_name.size());
@@ -3903,16 +3945,28 @@ void draw_room_switcher_popup(app_t& app, main_ui_state_t& state) {
                                                     state.m_switcher_create_pw.data(), state.m_switcher_create_pw.size(),
                                                     ImGuiInputTextFlags_Password | ImGuiInputTextFlags_EnterReturnsTrue);
         ImGui::SameLine(0, gap);
-        if (accent_button("Создать", ImVec2(create_w, 0)) || enter) {
+        const bool clicked =
+            persistent ? accent_button("Создать", ImVec2(create_w, 0)) : ImGui::Button("Создать", ImVec2(create_w, 0));
+        if (clicked || enter) {
             client::create_room_options_t options;
             options.m_name = state.m_switcher_create_name.data();
             options.m_password = state.m_switcher_create_pw.data();
             options.m_visibility =
                 state.m_switcher_create_public ? visibility_t::public_room : visibility_t::private_room;
+            options.m_persistent = persistent;
             app.clear_join_error();
             app.create_room(options);
         }
         toggle_row("##sw_create_public", "Публичная (видна в списке комнат)", &state.m_switcher_create_public);
+        if (!app.join_error().empty()) {
+            ImGui::PushStyleColor(ImGuiCol_Text, p.m_danger);
+            push_role(text_role_t::meta);
+            ImGui::PushTextWrapPos(0);
+            ImGui::TextUnformatted(app.join_error().c_str());
+            ImGui::PopTextWrapPos();
+            ImGui::PopFont();
+            ImGui::PopStyleColor();
+        }
     }
 
     if (close_popup) {

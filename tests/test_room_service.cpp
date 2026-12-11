@@ -1798,3 +1798,92 @@ TEST_CASE("list_rooms reports rich status and direct room switching detaches cle
         }
     }
 }
+
+TEST_CASE("client can create persistent rooms, with limit and state persistence") {
+    service_config_t config;
+    config.m_empty_room_ttl_ms = 1000;
+    config.m_resume_grace_ms = 500;
+    config.m_max_persistent_rooms = 2;
+    config.m_persistent_rooms = {persistent_room_t{"laundry", "Прачечная"}};
+
+    std::string created_id;
+    std::optional<persistent_state_t> saved_state;
+    {
+        harness_t h(config);
+        h.m_service.set_state_listener([&](const std::string& room_id, const persistent_state_t& state) {
+            if (room_id == created_id) {
+                saved_state = state;
+            }
+        });
+        h.connect(1, "Аня");
+        const auto features = (*h.last(1, "welcome"))["features"].get<std::vector<std::string>>();
+        CHECK(std::ranges::find(features, "persistent_rooms") != features.end());
+
+        // Временная комната (по умолчанию и при persistent: false) продолжает истекать.
+        const std::string temp_id = h.create_room(1, {{"name", "На разок"}, {"persistent", false}, {"visibility", "public"}});
+        h.send(1, {{"type", "leave_room"}});
+        h.advance_ms(1500);
+        CHECK(h.m_service.room_count() == 1);
+
+        // Постоянная комната сохраняется сразу, видна с persistent: true и не истекает.
+        h.m_service.set_state_listener([&](const std::string&, const persistent_state_t& state) {
+            saved_state = state;
+        });
+        created_id = h.create_room(1, {{"name", "Пшасныш"}, {"visibility", "public"}, {"persistent", true}});
+        REQUIRE(created_id != temp_id);
+        REQUIRE(saved_state);
+        CHECK(saved_state->m_dynamic);
+        CHECK(saved_state->m_settings.m_name == "Пшасныш");
+
+        h.send(1, {{"type", "queue_add"}, {"items", json_t::array({harness_t::item("Кино")})}});
+        h.send(1, {{"type", "leave_room"}});
+        h.advance_ms(3000);
+        REQUIRE(h.m_service.room_count() == 2);
+        CHECK(saved_state->m_queue.m_items.size() == 1);
+
+        h.send(1, {{"type", "list_rooms"}});
+        const json_t* list = h.last(1, "room_list");
+        REQUIRE(list);
+        bool found_dynamic = false;
+        for (const auto& entry : (*list)["rooms"]) {
+            auto s = parse_room_summary(entry);
+            REQUIRE(s);
+            if (s->m_id == created_id) {
+                found_dynamic = true;
+                CHECK(s->m_persistent);
+                CHECK(s->m_name == "Пшасныш");
+                CHECK(s->m_queue_size == 1);
+            }
+        }
+        CHECK(found_dynamic);
+
+        // Превышение лимита постоянных комнат (1 из конфига + 1 созданная = 2).
+        h.connect(2, "Боря");
+        h.send(2, {{"type", "create_room"}, {"name", "Лишняя"}, {"persistent", true}});
+        REQUIRE(h.last(2, "error"));
+        CHECK((*h.last(2, "error"))["code"] == "server_full");
+        // Временная комната при этом создаётся.
+        const std::string another_temp = h.create_room(2, {{"name", "Временная"}});
+        CHECK(!another_temp.empty());
+    }
+
+    // Сериализованное состояние восстанавливает динамическую постоянную комнату и её название.
+    const auto reparsed = parse_persistent_state(json_t::parse(to_json(*saved_state).dump()));
+    REQUIRE(reparsed);
+    CHECK(reparsed->m_dynamic);
+
+    persistent_room_t restored;
+    restored.m_id = created_id;
+    restored.m_name = reparsed->m_settings.m_name;
+    restored.m_saved_state = *reparsed;
+    restored.m_dynamic = true;
+    config.m_persistent_rooms.push_back(std::move(restored));
+
+    harness_t h2(config);
+    CHECK(h2.m_service.room_count() == 2);
+    h2.connect(1, "Аня");
+    h2.join(1, created_id);
+    const json_t joined = *h2.last(1, "joined");
+    CHECK(joined["snapshot"]["settings"]["name"] == "Пшасныш");
+    CHECK(joined["snapshot"]["queue"]["items"].size() == 1);
+}

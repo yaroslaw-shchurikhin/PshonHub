@@ -32,6 +32,7 @@ struct persistent_state_t {
     std::string m_current_item; // пусто — ничего не выбрано
     double m_position = 0;      // позиция текущего элемента на момент сохранения, с
     double m_rate = 1.0;
+    bool m_dynamic = false; // создана клиентом, а не через --room
     bool operator==(const persistent_state_t&) const = default;
 };
 
@@ -60,6 +61,7 @@ struct persistent_room_t {
     std::string m_owner_key_hash; // сохранённый хеш ключа владельца (пусто — не задан)
     std::optional<persistent_state_t> m_saved_state;
     std::vector<companion_record_t> m_companions;
+    bool m_dynamic = false; // загружена с диска, а не задана через --room
 };
 
 // Вызывается при смене ключа владельца постоянной комнаты, чтобы транспорт сохранил хеш на диск.
@@ -74,6 +76,7 @@ using companion_listener_t =
 struct service_config_t {
     std::vector<persistent_room_t> m_persistent_rooms;
     size_t m_max_rooms = 1000;
+    size_t m_max_persistent_rooms = 100;
     size_t m_max_sessions = 5000;
     size_t m_max_members_per_room = 50;
     size_t m_max_sessions_per_ip = 20;
