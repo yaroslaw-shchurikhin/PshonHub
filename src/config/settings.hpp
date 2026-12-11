@@ -112,12 +112,14 @@ struct settings_t {
     bool m_notify_room_activity = true;
     bool m_notify_in_fullscreen = true;
 
-    bool proxy_for(const std::string& source_id) const {
-        if (!m_proxy_enabled) {
-            return false;
-        }
+    bool proxy_source_enabled(const std::string& source_id) const {
         const auto it = m_proxy_for_source.find(source_id);
-        return it == m_proxy_for_source.end() || it->second;
+        // Kodik и сайты с ним (DDoS-Guard) работают напрямую и часто рвут TLS через DPI-прокси YouTube.
+        return it != m_proxy_for_source.end() ? it->second : (source_id != "kodik");
+    }
+
+    bool proxy_for(const std::string& source_id) const {
+        return m_proxy_enabled && proxy_source_enabled(source_id);
     }
 };
 

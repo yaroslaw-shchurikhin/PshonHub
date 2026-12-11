@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 
 namespace ph::ui {
@@ -124,6 +125,7 @@ struct main_ui_state_t {
     std::optional<uint64_t> m_hovered_watch;    // плитка эфира под указателем на сцене «Эфиров»
     bool m_in_pip = false;
     std::string m_drag_item;
+    std::set<std::string> m_expanded_groups; // раскрытые блоки плейлистов и сериалов в очереди
     int64_t m_click_pause_at_ms = 0; // отложенная пауза по одиночному щелчку на видео
     bool m_chat_follow = true;
     uint64_t m_chat_seen_revision = 0;

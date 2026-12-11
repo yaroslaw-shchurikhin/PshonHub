@@ -1562,6 +1562,142 @@ void draw_media_row(app_t& app, const media_item_t& item, ImVec2 pos, float widt
     }
 }
 
+// Короткая подпись элемента внутри раскрытого блока: убираем повторяющееся название сериала,
+// а для видео из плейлиста добавляем порядковый номер в группе.
+std::string group_child_title(const media_item_t& item, size_t offset) {
+    const std::string& raw = item.m_title.empty() ? item.m_locator : item.m_title;
+    if (!item.m_group_title.empty()) {
+        const std::string suffix = " — " + item.m_group_title;
+        if (raw.size() > suffix.size() && raw.ends_with(suffix)) {
+            return raw.substr(0, raw.size() - suffix.size());
+        }
+        const std::string prefix = item.m_group_title + " — ";
+        if (raw.size() > prefix.size() && raw.starts_with(prefix)) {
+            return raw.substr(prefix.size());
+        }
+    }
+    return std::format("{}. {}", offset + 1, raw);
+}
+
+// Заголовок сворачиваемого блока плейлиста или сериала в очереди.
+void draw_queue_group_header(app_t& app, const media_item_t& first, size_t count, std::optional<size_t> active_offset,
+                             bool expanded, ImVec2 pos, float width, float actions_w, bool hovered) {
+    const palette_t& p = palette();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float row_h = scaled(tok::media_row_h);
+    const ImVec2 max(pos.x + width, pos.y + row_h);
+    if (hovered || active_offset.has_value()) {
+        dl->AddRectFilled(pos, max, color(p.m_elevated), scaled(tok::radius_sm));
+    }
+    if (active_offset.has_value() && !expanded) {
+        dl->AddRectFilled(pos, ImVec2(pos.x + scaled(tok::marker), max.y), color(p.m_accent));
+    }
+    const float pad = scaled(tok::space_sm);
+    const float chev = scaled(tok::icon_sm);
+    const ImVec2 chev_pos(pos.x + pad, std::floor(pos.y + (row_h - chev) * 0.5f));
+    draw_icon(dl, expanded ? icon_t::chevron_down : icon_t::chevron_right, chev_pos, chev,
+              color(active_offset.has_value() ? p.m_accent : p.m_text_dim));
+
+    float cursor_x = chev_pos.x + chev + scaled(tok::space_xs);
+    const ImVec2 thumb(scaled(tok::thumb_w), scaled(tok::thumb_h));
+    const bool show_thumb = max.x - actions_w - scaled(tok::space_xs) - (cursor_x + thumb.x + scaled(tok::space_sm)) >=
+                            scaled(tok::row_text_min_w);
+    if (show_thumb) {
+        thumbnail_image(app, first.m_thumbnail, ImVec2(cursor_x, std::floor(pos.y + (row_h - thumb.y) * 0.5f)), thumb,
+                        false);
+        cursor_x += thumb.x + scaled(tok::space_sm);
+    }
+    const float text_max = std::max(1.0f, max.x - actions_w - scaled(tok::space_xs) - cursor_x);
+    push_role(text_role_t::body_strong);
+    const float title_h = ImGui::GetTextLineHeight();
+    ImGui::PopFont();
+    push_role(text_role_t::meta);
+    const float meta_h = ImGui::GetTextLineHeight();
+    ImGui::PopFont();
+    const float gap = scaled(tok::space_xs);
+    const float y = std::floor(pos.y + (row_h - title_h - gap - meta_h) * 0.5f);
+    const std::string& title = first.m_group_title.empty() ? first.m_title : first.m_group_title;
+    push_role(text_role_t::body_strong);
+    ImGui::RenderTextEllipsis(dl, ImVec2(cursor_x, y), ImVec2(cursor_x + text_max, y + title_h), cursor_x + text_max,
+                              title.c_str(), nullptr, nullptr);
+    const bool title_cut = text_w(title) > text_max;
+    ImGui::PopFont();
+
+    std::string meta = active_offset.has_value()
+                           ? std::format("Сейчас играет ({}/{})", *active_offset + 1, count)
+                           : std::format("{} видео", count);
+    if (const auto* m = app.room().member(first.m_added_by)) {
+        meta += " · " + m->m_name;
+    }
+    push_role(text_role_t::meta);
+    ImGui::PushStyleColor(ImGuiCol_Text, p.m_text_dim);
+    ImGui::RenderTextEllipsis(dl, ImVec2(cursor_x, y + title_h + gap),
+                              ImVec2(cursor_x + text_max, y + title_h + gap + meta_h), cursor_x + text_max, meta.c_str(),
+                              nullptr, nullptr);
+    ImGui::PopStyleColor();
+    ImGui::PopFont();
+    if (hovered && title_cut && ImGui::IsMouseHoveringRect(ImVec2(cursor_x, y), ImVec2(cursor_x + text_max, y + title_h))) {
+        ImGui::SetTooltip("%s", title.c_str());
+    }
+}
+
+// Вложенная строка элемента внутри раскрытого блока очереди.
+void draw_queue_subrow(app_t& app, const media_item_t& item, const std::string& label, bool distinct_thumbs, ImVec2 pos,
+                       float width, float actions_w, bool current, bool hovered) {
+    const palette_t& p = palette();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float row_h = scaled(tok::media_subrow_h);
+    const float indent = scaled(tok::group_indent);
+    // Вертикальная направляющая слева связывает подэлементы с заголовком блока.
+    const float guide_x = std::floor(pos.x + indent * 0.5f);
+    dl->AddRectFilled(ImVec2(guide_x, pos.y), ImVec2(guide_x + scaled(tok::line), pos.y + row_h), color(p.m_border));
+
+    const ImVec2 box_min(pos.x + indent, pos.y);
+    const ImVec2 box_max(pos.x + width, pos.y + row_h);
+    if (current || hovered) {
+        dl->AddRectFilled(box_min, box_max, color(p.m_elevated), scaled(tok::radius_sm));
+    }
+    if (current) {
+        dl->AddRectFilled(box_min, ImVec2(box_min.x + scaled(tok::marker), box_max.y), color(p.m_accent));
+    }
+    const float pad = scaled(tok::space_sm);
+    float text_x = box_min.x + pad;
+    const ImVec2 thumb(scaled(tok::subthumb_w), scaled(tok::subthumb_h));
+    const bool show_thumb =
+        distinct_thumbs && (box_max.x - actions_w - scaled(tok::space_xs) - (text_x + thumb.x + scaled(tok::space_sm)) >=
+                            scaled(tok::row_text_min_w));
+    if (show_thumb) {
+        thumbnail_image(app, item.m_thumbnail, ImVec2(text_x, std::floor(pos.y + (row_h - thumb.y) * 0.5f)), thumb,
+                        item.m_is_live);
+        text_x += thumb.x + scaled(tok::space_sm);
+    }
+    const float text_max = std::max(1.0f, box_max.x - actions_w - scaled(tok::space_xs) - text_x);
+    push_role(text_role_t::body_strong);
+    const float title_h = ImGui::GetTextLineHeight();
+    ImGui::PopFont();
+    push_role(text_role_t::meta);
+    const float meta_h = ImGui::GetTextLineHeight();
+    ImGui::PopFont();
+    const float gap = scaled(tok::space_xs) * 0.5f;
+    const float y = std::floor(pos.y + (row_h - title_h - gap - meta_h) * 0.5f);
+    push_role(text_role_t::body_strong);
+    ImGui::RenderTextEllipsis(dl, ImVec2(text_x, y), ImVec2(text_x + text_max, y + title_h), text_x + text_max,
+                              label.c_str(), nullptr, nullptr);
+    const bool title_cut = text_w(label) > text_max;
+    ImGui::PopFont();
+    push_role(text_role_t::meta);
+    const std::string meta = media_meta(app, item, current);
+    ImGui::PushStyleColor(ImGuiCol_Text, p.m_text_dim);
+    ImGui::RenderTextEllipsis(dl, ImVec2(text_x, y + title_h + gap),
+                              ImVec2(text_x + text_max, y + title_h + gap + meta_h), text_x + text_max, meta.c_str(),
+                              nullptr, nullptr);
+    ImGui::PopStyleColor();
+    ImGui::PopFont();
+    if (hovered && title_cut && ImGui::IsMouseHoveringRect(ImVec2(text_x, y), ImVec2(text_x + text_max, y + title_h))) {
+        ImGui::SetTooltip("%s", item.m_title.empty() ? label.c_str() : item.m_title.c_str());
+    }
+}
+
 // Граница между строками списка.
 void row_divider(ImVec2 pos, float width) {
     ImGui::GetWindowDrawList()->AddRectFilled(pos, ImVec2(pos.x + width, pos.y + scaled(tok::line)), color(palette().m_border));
@@ -1590,7 +1726,7 @@ void draw_queue_tab(app_t& app, main_ui_state_t& state) {
     ImGui::SetNextItemWidth(width - btn - scaled(tok::space_sm));
     const bool enter = ImGui::InputTextWithHint("##add_link", "Вставьте ссылку на видео", state.m_add_link.data(),
                                                 state.m_add_link.size(), ImGuiInputTextFlags_EnterReturnsTrue);
-    ImGui::SetItemTooltip("YouTube, Twitch, X, VK, прямые ссылки .mp4 и .m3u8. Enter — в конец очереди");
+    ImGui::SetItemTooltip("YouTube (видео и плейлисты), Twitch, Kodik/AnimeGO, X, VK, прямые ссылки .mp4 и .m3u8. Enter — в конец очереди");
     ImGui::SameLine(0, scaled(tok::space_sm));
     const char* edit_reason = "Владелец комнаты не разрешил вам менять очередь";
     if (app.adding()) {
@@ -1665,20 +1801,25 @@ void draw_queue_tab(app_t& app, main_ui_state_t& state) {
         ImGui::PopTextWrapPos();
     }
     const float row_h = scaled(tok::media_row_h);
+    const float subrow_h = scaled(tok::media_subrow_h);
     // Быстрое удаление рядом с меню — если ширина списка оставляет место названию (как «+» в поиске).
     const bool show_remove = list_w >= scaled(tok::sidebar_min) - scaled(tok::space_md) * 2;
     const float menu_w = (btn + scaled(tok::space_xs)) * (show_remove ? 2 : 1);
-    for (size_t i = 0; i < items.size(); ++i) {
-        const auto& item = items[i];
+
+    const auto draw_queue_item = [&](size_t idx, bool in_group, size_t group_offset, bool distinct_thumbs,
+                                     bool show_divider) {
+        const auto& item = items[idx];
+        const float h = in_group ? subrow_h : row_h;
         ImGui::PushID(item.m_id.c_str());
         const ImVec2 row = ImGui::GetCursorScreenPos();
         const bool is_current = item.m_id == current;
         const bool can_start = can_control && !is_current;
-        if (i > 0) {
-            row_divider(row, list_w);
+        if (show_divider) {
+            row_divider(in_group ? ImVec2(row.x + scaled(tok::group_indent), row.y) : row,
+                        in_group ? list_w - scaled(tok::group_indent) : list_w);
         }
         // Вся строка, кроме кнопки меню — щелчок (запуск), перетаскивание и контекстное меню.
-        const bool released = ImGui::InvisibleButton("##row_hit", ImVec2(list_w - menu_w, row_h));
+        const bool released = ImGui::InvisibleButton("##row_hit", ImVec2(list_w - menu_w, h));
         const bool hovered = ImGui::IsItemHovered() && can_start;
         // Отпускание после перетаскивания — не щелчок.
         const float drag_threshold = ImGui::GetIO().MouseDragThreshold;
@@ -1690,7 +1831,7 @@ void draw_queue_tab(app_t& app, main_ui_state_t& state) {
         if (hovered) {
             ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         }
-        focus_ring(row, ImVec2(row.x + list_w - menu_w, row.y + row_h), scaled(tok::radius_sm));
+        focus_ring(row, ImVec2(row.x + list_w - menu_w, row.y + h), scaled(tok::radius_sm));
         ImGui::OpenPopupOnItemClick("##row_menu", ImGuiPopupFlags_MouseButtonRight);
         if (can_edit && ImGui::BeginDragDropSource()) {
             ImGui::SetDragDropPayload("PH_QUEUE_ITEM", item.m_id.c_str(), item.m_id.size() + 1);
@@ -1699,12 +1840,17 @@ void draw_queue_tab(app_t& app, main_ui_state_t& state) {
         }
         if (can_edit && ImGui::BeginDragDropTarget()) {
             if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("PH_QUEUE_ITEM")) {
-                room.queue_move(static_cast<const char*>(payload->Data), i);
+                room.queue_move(static_cast<const char*>(payload->Data), idx);
             }
             ImGui::EndDragDropTarget();
         }
-        draw_media_row(app, item, row, list_w, menu_w, is_current, hovered);
-        ImGui::SetCursorScreenPos(ImVec2(row.x + list_w - menu_w, std::floor(row.y + (row_h - btn) * 0.5f)));
+        if (in_group) {
+            draw_queue_subrow(app, item, group_child_title(item, group_offset), distinct_thumbs, row, list_w, menu_w,
+                              is_current, hovered);
+        } else {
+            draw_media_row(app, item, row, list_w, menu_w, is_current, hovered);
+        }
+        ImGui::SetCursorScreenPos(ImVec2(row.x + list_w - menu_w, std::floor(row.y + (h - btn) * 0.5f)));
         if (show_remove) {
             if (icon_button("##remove", icon_t::trash,
                             {.m_tooltip = "Удалить из очереди", .m_disabled_tooltip = edit_reason, .m_disabled = !can_edit})) {
@@ -1721,8 +1867,8 @@ void draw_queue_tab(app_t& app, main_ui_state_t& state) {
             const auto current_it = std::ranges::find(items, current, &media_item_t::m_id);
             const size_t current_index = static_cast<size_t>(current_it - items.begin());
             const bool has_current = current_it != items.end();
-            const size_t next_index = !has_current ? 0 : (i < current_index ? current_index : current_index + 1);
-            const bool already_next = has_current ? i == current_index + 1 : i == 0;
+            const size_t next_index = !has_current ? 0 : (idx < current_index ? current_index : current_index + 1);
+            const bool already_next = has_current ? idx == current_index + 1 : idx == 0;
             if (ImGui::MenuItem("Следующим", nullptr, false, can_edit && !is_current && !already_next)) {
                 room.queue_move(item.m_id, next_index);
             }
@@ -1737,10 +1883,127 @@ void draw_queue_tab(app_t& app, main_ui_state_t& state) {
             ImGui::PopStyleColor();
             ImGui::EndPopup();
         }
-        ImGui::SetCursorScreenPos(ImVec2(row.x, row.y + row_h));
+        ImGui::SetCursorScreenPos(ImVec2(row.x, row.y + h));
         ImGui::Dummy(ImVec2(0, 0));
-        ImGui::SetCursorScreenPos(ImVec2(row.x, row.y + row_h));
+        ImGui::SetCursorScreenPos(ImVec2(row.x, row.y + h));
         ImGui::PopID();
+    };
+
+    for (size_t i = 0; i < items.size();) {
+        size_t end = i + 1;
+        if (!items[i].m_group_id.empty()) {
+            while (end < items.size() && items[end].m_group_id == items[i].m_group_id) {
+                ++end;
+            }
+        }
+        if (end - i >= 2) {
+            const std::string group_key = items[i].m_group_id;
+            const size_t count = end - i;
+            std::optional<size_t> active_offset;
+            bool distinct_thumbs = false;
+            const std::string& first_thumb = items[i].m_thumbnail;
+            for (size_t j = i; j < end; ++j) {
+                if (items[j].m_id == current) {
+                    active_offset = j - i;
+                }
+                if (!items[j].m_thumbnail.empty() && items[j].m_thumbnail != first_thumb) {
+                    distinct_thumbs = true;
+                }
+            }
+            const bool expanded = state.m_expanded_groups.contains(group_key);
+
+            ImGui::PushID(static_cast<int>(i));
+            ImGui::PushID(group_key.c_str());
+            const ImVec2 row = ImGui::GetCursorScreenPos();
+            if (i > 0) {
+                row_divider(row, list_w);
+            }
+            const bool clicked = ImGui::InvisibleButton("##group_hit", ImVec2(list_w - menu_w, row_h));
+            const bool hovered = ImGui::IsItemHovered();
+            if (clicked) {
+                if (expanded) {
+                    state.m_expanded_groups.erase(group_key);
+                } else {
+                    state.m_expanded_groups.insert(group_key);
+                }
+            }
+            if (hovered) {
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            }
+            focus_ring(row, ImVec2(row.x + list_w - menu_w, row.y + row_h), scaled(tok::radius_sm));
+            ImGui::OpenPopupOnItemClick("##group_menu", ImGuiPopupFlags_MouseButtonRight);
+            if (can_edit && ImGui::BeginDragDropTarget()) {
+                if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("PH_QUEUE_ITEM")) {
+                    room.queue_move(static_cast<const char*>(payload->Data), i);
+                }
+                ImGui::EndDragDropTarget();
+            }
+            draw_queue_group_header(app, items[i], count, active_offset, expanded, row, list_w, menu_w, hovered);
+
+            bool group_removed = false;
+            const auto remove_group = [&]() {
+                std::vector<std::string> ids;
+                ids.reserve(count);
+                for (size_t j = i; j < end; ++j) {
+                    ids.push_back(items[j].m_id);
+                }
+                for (const auto& id : ids) {
+                    room.queue_remove(id);
+                }
+                state.m_expanded_groups.erase(group_key);
+                group_removed = true;
+            };
+
+            ImGui::SetCursorScreenPos(ImVec2(row.x + list_w - menu_w, std::floor(row.y + (row_h - btn) * 0.5f)));
+            if (show_remove) {
+                if (icon_button("##remove_group", icon_t::trash,
+                                {.m_tooltip = "Удалить весь блок из очереди",
+                                 .m_disabled_tooltip = edit_reason,
+                                 .m_disabled = !can_edit})) {
+                    remove_group();
+                }
+                ImGui::SameLine(0, scaled(tok::space_xs));
+            }
+            if (menu_button("##group_menu", "Действия с блоком")) {
+                if (ImGui::MenuItem(expanded ? "Свернуть список" : "Развернуть список")) {
+                    if (expanded) {
+                        state.m_expanded_groups.erase(group_key);
+                    } else {
+                        state.m_expanded_groups.insert(group_key);
+                    }
+                }
+                const bool can_play_first = can_control && items[i].m_id != current;
+                if (ImGui::MenuItem("Смотреть с начала", nullptr, false, can_play_first)) {
+                    app.note_local_watch_action();
+                    room.queue_play(items[i].m_id);
+                }
+                ImGui::Separator();
+                ImGui::PushStyleColor(ImGuiCol_Text, p.m_danger);
+                if (ImGui::MenuItem("Удалить весь блок", nullptr, false, can_edit)) {
+                    remove_group();
+                }
+                ImGui::PopStyleColor();
+                ImGui::EndPopup();
+            }
+            ImGui::SetCursorScreenPos(ImVec2(row.x, row.y + row_h));
+            ImGui::Dummy(ImVec2(0, 0));
+            ImGui::SetCursorScreenPos(ImVec2(row.x, row.y + row_h));
+            ImGui::PopID();
+            ImGui::PopID();
+
+            if (group_removed) {
+                break;
+            }
+            if (expanded) {
+                for (size_t j = i; j < end; ++j) {
+                    draw_queue_item(j, true, j - i, distinct_thumbs, j > i);
+                }
+            }
+            i = end;
+        } else {
+            draw_queue_item(i, false, 0, true, i > 0);
+            ++i;
+        }
     }
     ImGui::EndChild();
 }

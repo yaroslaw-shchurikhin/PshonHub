@@ -106,8 +106,11 @@ source_twitch_lib = static_library('ph_source_twitch',
 source_kick_lib = static_library('ph_source_kick',
   'sources/kick/kick_chat.cpp',
   dependencies : [ytdlp_formats_dep, net_dep, source_chat_common_dep])
+source_kodik_lib = static_library('ph_source_kodik', 'sources/kodik/kodik_source.cpp',
+  dependencies : [media_dep, net_dep, json_dep])
+source_kodik_dep = declare_dependency(link_with : source_kodik_lib, dependencies : [media_dep, net_dep, json_dep])
 source_web_lib = static_library('ph_source_web', 'sources/web/web_source.cpp',
-  dependencies : [ytdlp_formats_dep, tools_dep])
+  dependencies : [ytdlp_formats_dep, tools_dep, source_kodik_dep])
 source_direct_lib = static_library('ph_source_direct', 'sources/direct/direct_source.cpp',
   dependencies : [media_dep])
 source_local_lib = static_library('ph_source_local', 'sources/local/local_source.cpp',
@@ -115,8 +118,8 @@ source_local_lib = static_library('ph_source_local', 'sources/local/local_source
 source_live_lib = static_library('ph_source_live', 'sources/live/live_source.cpp',
   dependencies : [media_dep])
 sources_dep = declare_dependency(
-  link_with : [source_youtube_lib, source_twitch_lib, source_kick_lib, source_web_lib, source_direct_lib,
-    source_local_lib, source_live_lib, ytdlp_formats_lib, source_chat_common_lib],
+  link_with : [source_youtube_lib, source_twitch_lib, source_kick_lib, source_kodik_lib, source_web_lib,
+    source_direct_lib, source_local_lib, source_live_lib, ytdlp_formats_lib, source_chat_common_lib],
   dependencies : [tools_dep, media_dep, json_dep])
 
 # --- player: интерфейс и бэкенд libmpv --------------------------------------------

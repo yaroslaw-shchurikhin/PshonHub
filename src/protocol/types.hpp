@@ -24,6 +24,7 @@ inline constexpr size_t k_max_id = 64;
 inline constexpr size_t k_max_source = 32;
 inline constexpr size_t k_max_locator = 2048;
 inline constexpr size_t k_max_title = 300;
+inline constexpr size_t k_max_group_id = 512;
 inline constexpr size_t k_max_thumbnail = 2048;
 inline constexpr size_t k_max_items_per_add = 50;
 inline constexpr size_t k_max_queue = 500;
