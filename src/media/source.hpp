@@ -30,6 +30,7 @@ enum class capability_t : uint32_t {
     network = 1u << 9,      // работает через сеть (к нему применим прокси)
     local_files = 1u << 10, // контент должен быть у каждого участника локально
     skip_segments = 1u << 11, // отрезки для пропуска (рекламные вставки и т. п.), см. skip_segments()
+    lazy_thumbnail = 1u << 12, // уточнённый кадр отдельного элемента (превью конкретной серии), см. resolve_thumbnail()
 };
 
 class capabilities_t {
@@ -63,6 +64,9 @@ struct track_option_t {
     std::string m_id;
     std::string m_label;
     std::string m_language;
+    // Для внешних аудиодорожек (локальных или P2P): URL/путь для загрузки по запросу через audio-add.
+    // Пусто для дорожек, требующих повторного resolve_playback (например, разные потоки YouTube).
+    std::string m_url;
 };
 
 struct subtitle_option_t {
@@ -218,6 +222,14 @@ public:
         (void)item;
         (void)ctx;
         return make_error(errc_t::unsupported, "источник не знает отрезков для пропуска");
+    }
+
+    // Уточнённый кадр-превью элемента (только при capability_t::lazy_thumbnail), подгружаемый в фоне
+    // для видимых строк очереди без замедления добавления всего сериала.
+    virtual result_t<std::string> resolve_thumbnail(const media_item_t& item, const source_context_t& ctx) {
+        (void)item;
+        (void)ctx;
+        return std::string{};
     }
 
     // Сбросить закэшированные потоки элемента (например, после ошибки HTTP 403).

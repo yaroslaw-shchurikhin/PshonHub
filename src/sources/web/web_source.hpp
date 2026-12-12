@@ -12,12 +12,15 @@
 
 namespace ph::sources {
 
+class kodik_source_t;
+
 // Прочие сайты через yt-dlp (X/Twitter, Vimeo, VK, Reddit и ещё сотни): страница с видео
 // превращается в поток. Принимает любые http(s)-ссылки, кроме ссылок на медиафайлы
 // (их обрабатывает источник прямых ссылок), поэтому регистрируется после специализированных.
+// Если yt-dlp не поддерживает сайт, дополнительно проверяет страницу на встроенный плеер Kodik.
 class web_source_t final : public media::source_t {
 public:
-    explicit web_source_t(std::shared_ptr<tools::ytdlp_t> ytdlp);
+    explicit web_source_t(std::shared_ptr<tools::ytdlp_t> ytdlp, kodik_source_t* kodik = nullptr);
 
     const media::source_info_t& info() const override { return m_info; }
     bool accepts(std::string_view input) const override;
@@ -36,6 +39,7 @@ private:
 
     media::source_info_t m_info;
     std::shared_ptr<tools::ytdlp_t> m_ytdlp;
+    kodik_source_t* m_kodik = nullptr;
     std::mutex m_mutex;
     std::map<std::string, std::pair<nlohmann::json, int64_t>> m_cache;
 };

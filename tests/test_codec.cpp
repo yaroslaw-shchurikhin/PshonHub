@@ -12,6 +12,9 @@ TEST_CASE("parse_message validation") {
     CHECK_FALSE(parse_message(R"([1,2,3])"));
     CHECK_FALSE(parse_message(R"({"kind":"x"})"));
     CHECK_FALSE(parse_message(std::string(limits::k_max_message_bytes + 1, ' ')));
+    const std::string big = R"({"type":"queue_changed","pad":")" + std::string(limits::k_max_message_bytes, 'x') + R"("})";
+    CHECK_FALSE(parse_message(big));
+    CHECK(parse_message(big, limits::k_max_message_bytes * 16));
     std::string deep = R"({"type":"x","a":)" + std::string(100, '[') + std::string(100, ']') + "}";
     CHECK_FALSE(parse_message(deep));
 }
@@ -44,11 +47,16 @@ TEST_CASE("media item round trip and validation") {
     item.m_title = "Тест";
     item.m_thumbnail = "https://i.ytimg.com/vi/x/hq.jpg";
     item.m_duration = 212;
+    item.m_group_id = "yt:PL123456";
+    item.m_group_title = "Мой плейлист";
     auto parsed = parse_media_item(to_json(item));
     REQUIRE(parsed);
     CHECK(*parsed == item);
 
     json_t bad = to_json(item);
+    bad["group_id"] = std::string(limits::k_max_group_id + 1, 'a');
+    CHECK_FALSE(parse_media_item(bad));
+    bad = to_json(item);
     bad["thumbnail"] = "javascript:alert(1)";
     CHECK_FALSE(parse_media_item(bad));
     bad = to_json(item);

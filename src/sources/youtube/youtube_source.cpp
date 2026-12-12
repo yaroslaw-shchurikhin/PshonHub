@@ -22,7 +22,7 @@ namespace {
 constexpr size_t k_max_cache = 64;
 constexpr int64_t k_default_ttl_ms = 3 * 3600 * 1000;
 constexpr int64_t k_expiry_margin_ms = 10 * 60 * 1000;
-constexpr int k_max_playlist = 200;
+constexpr int k_max_playlist = 500;
 
 bool valid_id_char(char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
@@ -30,6 +30,12 @@ bool valid_id_char(char c) {
 
 bool is_video_id(std::string_view id) {
     return id.size() == 11 && std::ranges::all_of(id, valid_id_char);
+}
+
+// Автоматические миксы YouTube (RD..., LM...) бесконечны — для них открываем одно видео,
+// а пользовательские плейлисты (PL..., OLAK..., UU...) разворачиваем в группу очереди.
+bool is_real_playlist(std::string_view list_id) {
+    return !list_id.empty() && !list_id.starts_with("RD") && !list_id.starts_with("LM");
 }
 
 bool youtube_host(std::string_view host) {
@@ -227,7 +233,7 @@ result_t<std::vector<media_item_t>> youtube_source_t::resolve_input(std::string_
                                                                     const source_context_t& ctx) {
     const auto vid = video_id(input);
     const auto list = playlist_id(input);
-    if (vid) {
+    if (vid && !(list && is_real_playlist(*list))) {
         auto info = fetch_info(*vid, ctx);
         if (!info) {
             return info.error();
@@ -245,6 +251,13 @@ result_t<std::vector<media_item_t>> youtube_source_t::resolve_input(std::string_
     if (!info) {
         return info.error();
     }
+    std::string group_title = str::truncate_utf8(json_string(*info, "title"), 200);
+    if (group_title.empty()) {
+        group_title = "Плейлист YouTube";
+    }
+    const std::string group_key = list ? *list : json_string(*info, "id");
+    const std::string group_id =
+        "yt:" + str::truncate_utf8(group_key.empty() ? url : group_key, 200);
     std::vector<media_item_t> items;
     if (const auto entries = info->find("entries"); entries != info->end() && entries->is_array()) {
         for (const auto& entry : *entries) {
@@ -257,6 +270,17 @@ result_t<std::vector<media_item_t>> youtube_source_t::resolve_input(std::string_
             items.push_back(std::move(item));
         }
     }
+    if (items.size() > 1) {
+        for (auto& item : items) {
+            // Сохраняем &list= в локаторе: так группировка плейлиста в блок работает даже через
+            // старые серверы комнат, которые ещё не передают отдельные поля group_id/group_title.
+            if (list && item.m_locator.find("list=") == std::string::npos) {
+                item.m_locator += "&list=" + *list;
+            }
+            item.m_group_id = group_id;
+            item.m_group_title = group_title;
+        }
+    }
     if (items.empty()) {
         return make_error(errc_t::not_found, "в плейлисте нет доступных видео");
     }
@@ -264,6 +288,9 @@ result_t<std::vector<media_item_t>> youtube_source_t::resolve_input(std::string_
 }
 
 std::optional<media_item_t> youtube_source_t::quick_item(std::string_view input) const {
+    if (const auto list = playlist_id(input); list && is_real_playlist(*list)) {
+        return std::nullopt;
+    }
     const auto vid = video_id(input);
     if (!vid) {
         return std::nullopt;

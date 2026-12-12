@@ -1353,6 +1353,12 @@ struct service_t::impl_t {
             item.m_author = update->m_author;
             item.m_thumbnail = update->m_thumbnail;
             item.m_duration = update->m_duration;
+            if (!update->m_group_id.empty()) {
+                item.m_group_id = update->m_group_id;
+            }
+            if (!update->m_group_title.empty()) {
+                item.m_group_title = str::truncate_utf8(update->m_group_title, limits::k_max_title);
+            }
             if (item.m_is_live != update->m_is_live && item.m_id == room.m_playback.m_timeline.m_item_id) {
                 current_live_changed = true;
             }

@@ -252,6 +252,7 @@ void apply_theme(config::theme_t theme, float scale) {
     c[ImGuiCol_TableBorderStrong] = p.m_border;
     c[ImGuiCol_TextSelectedBg] = blend(p.m_panel, p.m_accent, 0.45f);
     c[ImGuiCol_NavCursor] = p.m_text; // фокус — нейтральный, оранжевый остаётся за активными элементами
+    c[ImGuiCol_DragDropTarget] = ImVec4(0, 0, 0, 0); // зоны сброса рисуют собственный предпросмотр без жёлтой рамки ImGui
     c[ImGuiCol_ModalWindowDimBg] = ImVec4(0, 0, 0, theme == config::theme_t::light ? 0.25f : 0.55f);
     c[ImGuiCol_PlotHistogram] = p.m_accent;
 

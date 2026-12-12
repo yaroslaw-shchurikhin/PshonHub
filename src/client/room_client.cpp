@@ -241,7 +241,9 @@ void room_client_t::send(json_t message) {
 }
 
 void room_client_t::handle_message(const std::string& text) {
-    auto parsed = parse_message(text);
+    // Сообщения от сервера (room_state, queue_changed с сотнями элементов) могут превышать 64 КиБ —
+    // предел совпадает с ws_client.cpp (read_message_max = 16 * k_max_message_bytes).
+    auto parsed = parse_message(text, limits::k_max_message_bytes * 16);
     if (!parsed) {
         log::warn(k_log, "bad message from server: {}", parsed.error().m_message);
         return;

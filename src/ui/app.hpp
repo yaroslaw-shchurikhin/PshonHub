@@ -33,6 +33,7 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <set>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -180,6 +181,8 @@ public:
     // Открыть чужой эфир сразу в отдельном окне (или вынести уже открытый), не меняя вкладку.
     bool open_stream_detached(const std::string& stream_id);
     thumbnail_cache_t& thumbnails() { return *m_thumbnails; }
+    // Возвращает кадр-превью элемента (для серий с capability_t::lazy_thumbnail лениво подгружает кадр конкретной серии).
+    const std::string& effective_thumbnail(const media_item_t& item);
     const paths_t& paths() const { return m_paths; }
 
     // Подключение и комнаты
@@ -209,6 +212,12 @@ public:
     int64_t adding_elapsed_ms() const; // сколько ждёт самая старая операция добавления
     void cancel_adding();
     void add_items(const std::vector<media_item_t>& items, std::string_view mode);
+    void remove_queue_items(const std::vector<std::string>& ids);
+    void move_queue_group(size_t src_begin, size_t src_end, size_t insert_before);
+    void detach_from_group(const std::string& item_id);
+    void attach_to_group(const std::string& item_id, const std::string& group_id, const std::string& group_title = {});
+    std::optional<std::string> item_group_override(const std::string& item_id) const;
+    std::string group_title_hint(const std::string& group_id) const;
     void run_search();
     search_state_t& search() { return m_search; }
 
@@ -365,6 +374,24 @@ private:
     std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
     cancel_source_t m_shutdown_cancel;
     bool m_shutdown_prepared = false;
+    // Локальные названия групп (на случай старого сервера комнат, отбрасывающего group_title).
+    std::map<std::string, std::string> m_group_titles;
+    // Явная привязка элемента к блоку или вынос из блока (пустая строка — отдельное видео вне блока).
+    std::map<std::string, std::string> m_group_overrides;
+    // Ленивая подгрузка индивидуальных кадров серий для видимых строк очереди.
+    struct lazy_thumb_entry_t {
+        std::string m_url;
+        bool m_pending = true;
+    };
+    std::map<std::string, lazy_thumb_entry_t> m_lazy_thumbs;
+    std::deque<media_item_t> m_lazy_thumb_queue;
+    std::vector<std::shared_ptr<cancel_source_t>> m_lazy_thumb_cancels;
+    int m_lazy_thumbs_in_flight = 0;
+    void pump_lazy_thumbnails();
+    // Порционное удаление/перенос больших блоков, чтобы не упереться в лимит частоты сервера.
+    std::deque<std::string> m_pending_removes;
+    std::deque<std::pair<std::string, size_t>> m_pending_moves;
+    int64_t m_next_queue_op_ms = 0;
 
     struct update_proxy_t {
         std::mutex m_mutex;

@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 
 namespace ph::ui {
@@ -124,6 +125,17 @@ struct main_ui_state_t {
     std::optional<uint64_t> m_hovered_watch;    // плитка эфира под указателем на сцене «Эфиров»
     bool m_in_pip = false;
     std::string m_drag_item;
+    // Предпросмотр места вставки при перетаскивании видео или блока в очереди.
+    struct queue_drop_preview_t {
+        size_t m_insert_before = 0;
+        bool m_in_group = false;
+        std::string m_target_group_key;
+        std::string m_target_group_title;
+        std::string m_caption;
+    };
+    std::optional<queue_drop_preview_t> m_queue_drop;
+    std::set<std::string> m_expanded_groups; // раскрытые блоки плейлистов и сериалов в очереди
+    std::map<std::string, std::array<char, 128>> m_group_filters; // быстрый фильтр внутри больших блоков очереди
     int64_t m_click_pause_at_ms = 0; // отложенная пауза по одиночному щелчку на видео
     bool m_chat_follow = true;
     uint64_t m_chat_seen_revision = 0;

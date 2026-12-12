@@ -1436,32 +1436,23 @@ void draw_video_area(app_t& app, main_ui_state_t& state, const video_frame_t& fr
     // Двойной щелчок — полноэкранный режим, одиночный — пауза. Пауза ждёт, не станет ли щелчок
     // двойным: иначе двойной щелчок дважды переключал бы паузу у всей комнаты.
     const float fs_controls = scaled(tok::fullscreen_controls_h);
-    ImGui::SetCursorScreenPos(min);
-    ImGui::InvisibleButton("##video_click", ImVec2(size.x, std::max(1.0f, size.y - (state.m_fullscreen ? fs_controls : 0))));
-    const int64_t click_ms = time::steady_ms();
-    if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-        if (!state.m_fullscreen) {
-            state.m_fullscreen_watch.reset();
-        }
-        requests.m_toggle_fullscreen = true;
-        state.m_click_pause_at_ms = 0;
-    } else if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
-        state.m_click_pause_at_ms = click_ms + static_cast<int64_t>(ImGui::GetIO().MouseDoubleClickTime * 1000.0f);
-    }
-    if (state.m_click_pause_at_ms != 0 && click_ms >= state.m_click_pause_at_ms) {
-        state.m_click_pause_at_ms = 0;
-        app.note_local_watch_action();
-        app.playback().toggle_pause();
-    }
-
-    // В полноэкранном режиме панель управления поверх видео и скрывается сама.
     const int64_t now_ms = time::steady_ms();
     const ImVec2 mouse = ImGui::GetIO().MousePos;
     if (mouse.x != state.m_last_mouse.x || mouse.y != state.m_last_mouse.y) {
         state.m_last_mouse = mouse;
         state.m_controls_until_ms = now_ms + k_controls_hide_ms;
     }
-    if (state.m_fullscreen && now_ms < state.m_controls_until_ms) {
+    const bool fs_controls_shown = state.m_fullscreen && now_ms < state.m_controls_until_ms;
+
+    ImGui::SetCursorScreenPos(min);
+    ImGui::InvisibleButton("##video_click", ImVec2(size.x, std::max(1.0f, size.y - (state.m_fullscreen ? fs_controls : 0))),
+                           ImGuiButtonFlags_AllowOverlap);
+    const bool video_hovered = ImGui::IsItemHovered();
+    const bool video_double_clicked = video_hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+    const bool video_single_clicked = ImGui::IsItemClicked(ImGuiMouseButton_Left);
+
+    // В полноэкранном режиме панель управления поверх видео и скрывается сама.
+    if (fs_controls_shown) {
         // Подложка поверх кадра: растушёвка и сплошная полоса под элементами — читается и на светлом кадре.
         ImDrawList* dl = ImGui::GetWindowDrawList();
         const ImU32 solid = color(p.m_overlay);
@@ -1483,7 +1474,54 @@ void draw_video_area(app_t& app, main_ui_state_t& state, const video_frame_t& fr
         }
         draw_controls(app, state, requests, true);
         ImGui::EndChild();
-    } else if (state.m_fullscreen) {
+    }
+
+    // Всплывающая кнопка пропуска опенинга и эндинга поверх правого нижнего угла кадра:
+    // остаётся доступной даже тогда, когда нижняя панель полного экрана скрылась.
+    bool skip_hovered = false;
+    bool skip_shown = false;
+    if (showing_video && !app.playback().is_live()) {
+        auto& pb = app.playback();
+        const double pos_sec = pb.display_position(time::steady_us());
+        if (const auto skip = active_skip_chapter(pb.chapters(), pos_sec)) {
+            skip_shown = true;
+            const bool can_skip = app.room().can_control() && pb.can_seek();
+            const double dur = pb.duration();
+            const double target_sec = (dur > 1.0 && skip->m_end >= dur - 0.5) ? std::max(pos_sec, dur - 0.5) : skip->m_end;
+            const std::string tip = can_skip ? std::format("Перемотать к {}", str::format_duration(target_sec))
+                                             : std::string("Управляет владелец комнаты");
+            const float pad_x = scaled(state.m_fullscreen ? tok::space_xl : tok::space_lg);
+            const float bottom_y = fs_controls_shown ? (max.y - fs_controls - scaled(tok::space_md))
+                                                     : (max.y - scaled(state.m_fullscreen ? tok::space_xl : tok::space_lg));
+            if (skip_chapter_overlay_button("##skip_chapter", skip->m_label, ImVec2(max.x - pad_x, bottom_y),
+                                            std::max(1.0f, size.x - pad_x * 2), false, can_skip, tip.c_str(),
+                                            &skip_hovered)) {
+                state.m_click_pause_at_ms = 0;
+                app.note_local_watch_action();
+                pb.seek(target_sec);
+            }
+        }
+    }
+
+    if (!skip_hovered) {
+        if (video_double_clicked) {
+            if (!state.m_fullscreen) {
+                state.m_fullscreen_watch.reset();
+            }
+            requests.m_toggle_fullscreen = true;
+            state.m_click_pause_at_ms = 0;
+        } else if (video_single_clicked) {
+            state.m_click_pause_at_ms = now_ms + static_cast<int64_t>(ImGui::GetIO().MouseDoubleClickTime * 1000.0f);
+        }
+    } else {
+        state.m_click_pause_at_ms = 0;
+    }
+    if (state.m_click_pause_at_ms != 0 && now_ms >= state.m_click_pause_at_ms) {
+        state.m_click_pause_at_ms = 0;
+        app.note_local_watch_action();
+        app.playback().toggle_pause();
+    }
+    if (state.m_fullscreen && !fs_controls_shown && !skip_shown) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_None);
     }
     ImGui::EndChild();
@@ -1547,8 +1585,8 @@ void draw_media_row(app_t& app, const media_item_t& item, ImVec2 pos, float widt
     // В узкой панели название важнее миниатюры: без неё строка остаётся читаемой.
     const bool show_thumb = width - actions_w - pad * 2 - thumb.x >= scaled(tok::row_text_min_w);
     if (show_thumb) {
-        thumbnail_image(app, item.m_thumbnail, ImVec2(pos.x + pad, std::floor(pos.y + (row_h - thumb.y) * 0.5f)), thumb,
-                        item.m_is_live);
+        thumbnail_image(app, app.effective_thumbnail(item), ImVec2(pos.x + pad, std::floor(pos.y + (row_h - thumb.y) * 0.5f)),
+                        thumb, item.m_is_live);
     }
     const float text_x = pos.x + pad + (show_thumb ? thumb.x + scaled(tok::space_sm) : 0.0f);
     const float text_max = std::max(1.0f, max.x - actions_w - scaled(tok::space_xs) - text_x);
@@ -1578,9 +1616,215 @@ void draw_media_row(app_t& app, const media_item_t& item, ImVec2 pos, float widt
     }
 }
 
+// Определяем ключ группы элемента: явный group_id от нового сервера, либо выводим из
+// канонического локатора (&list= у YouTube или ?episode= у Kodik), чтобы сворачиваемые
+// блоки работали одинаково даже на старых серверах комнат.
+std::string effective_group_id(const app_t& app, const media_item_t& item) {
+    if (const auto ov = app.item_group_override(item.m_id)) {
+        return *ov;
+    }
+    if (!item.m_group_id.empty()) {
+        return item.m_group_id;
+    }
+    const auto url = str::parse_url(item.m_locator);
+    if (!url) {
+        return {};
+    }
+    if (item.m_source == "youtube") {
+        if (const auto list = str::query_param(url->m_target, "list");
+            list && !list->empty() && !list->starts_with("RD") && !list->starts_with("LM")) {
+            return "yt:" + *list;
+        }
+    } else if (item.m_source == "kodik") {
+        if (str::query_param(url->m_target, "episode").has_value()) {
+            const size_t q = item.m_locator.find('?');
+            return q == std::string::npos ? item.m_locator : item.m_locator.substr(0, q);
+        }
+    }
+    return {};
+}
+
+std::string effective_group_title(app_t& app, std::span<const media_item_t> group_items, const std::string& group_id) {
+    for (const auto& item : group_items) {
+        if (!item.m_group_title.empty()) {
+            return item.m_group_title;
+        }
+    }
+    if (const std::string hint = app.group_title_hint(group_id); !hint.empty()) {
+        return hint;
+    }
+    for (const auto& item : group_items) {
+        if (item.m_source == "kodik") {
+            if (const size_t sep = item.m_title.find(" — "); sep != std::string::npos && sep + 5 < item.m_title.size()) {
+                return item.m_title.substr(sep + 5);
+            }
+        }
+    }
+    for (const auto& item : group_items) {
+        if (item.m_source == "youtube") {
+            return "Плейлист YouTube";
+        }
+    }
+    const auto& first = group_items.front();
+    return first.m_title.empty() ? first.m_locator : first.m_title;
+}
+
+// Короткая подпись элемента внутри раскрытого блока: убираем повторяющееся название сериала,
+// а для видео из плейлиста добавляем порядковый номер в группе.
+std::string group_child_title(const media_item_t& item, const std::string& group_title, size_t offset) {
+    const std::string& raw = item.m_title.empty() ? item.m_locator : item.m_title;
+    if (!group_title.empty()) {
+        const std::string suffix = " — " + group_title;
+        if (raw.size() > suffix.size() && raw.ends_with(suffix)) {
+            return raw.substr(0, raw.size() - suffix.size());
+        }
+        const std::string prefix = group_title + " — ";
+        if (raw.size() > prefix.size() && raw.starts_with(prefix)) {
+            return raw.substr(prefix.size());
+        }
+    }
+    return std::format("{}. {}", offset + 1, raw);
+}
+
+// Заголовок сворачиваемого блока плейлиста или сериала в очереди.
+void draw_queue_group_header(app_t& app, const media_item_t& first, const std::string& group_title, size_t count,
+                             std::optional<size_t> active_offset, bool expanded, ImVec2 pos, float width,
+                             float actions_w, bool hovered) {
+    const palette_t& p = palette();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float row_h = scaled(tok::media_row_h);
+    const ImVec2 max(pos.x + width, pos.y + row_h);
+    if (hovered || active_offset.has_value()) {
+        dl->AddRectFilled(pos, max, color(p.m_elevated), scaled(tok::radius_sm));
+    }
+    if (active_offset.has_value() && !expanded) {
+        dl->AddRectFilled(pos, ImVec2(pos.x + scaled(tok::marker), max.y), color(p.m_accent));
+    }
+    const float pad = scaled(tok::space_sm);
+    const float chev = scaled(tok::icon_sm);
+    const ImVec2 chev_pos(pos.x + pad, std::floor(pos.y + (row_h - chev) * 0.5f));
+    draw_icon(dl, expanded ? icon_t::chevron_down : icon_t::chevron_right, chev_pos, chev,
+              color(active_offset.has_value() ? p.m_accent : p.m_text_dim));
+
+    float cursor_x = chev_pos.x + chev + scaled(tok::space_xs);
+    const ImVec2 thumb(scaled(tok::thumb_w), scaled(tok::thumb_h));
+    const bool show_thumb = max.x - actions_w - scaled(tok::space_xs) - (cursor_x + thumb.x + scaled(tok::space_sm)) >=
+                            scaled(tok::row_text_min_w);
+    if (show_thumb) {
+        const std::string& hdr_thumb = first.m_thumbnail.empty() ? app.effective_thumbnail(first) : first.m_thumbnail;
+        thumbnail_image(app, hdr_thumb, ImVec2(cursor_x, std::floor(pos.y + (row_h - thumb.y) * 0.5f)), thumb,
+                        false);
+        cursor_x += thumb.x + scaled(tok::space_sm);
+    }
+    const float text_max = std::max(1.0f, max.x - actions_w - scaled(tok::space_xs) - cursor_x);
+    push_role(text_role_t::body_strong);
+    const float title_h = ImGui::GetTextLineHeight();
+    ImGui::PopFont();
+    push_role(text_role_t::meta);
+    const float meta_h = ImGui::GetTextLineHeight();
+    ImGui::PopFont();
+    const float gap = scaled(tok::space_xs);
+    const float y = std::floor(pos.y + (row_h - title_h - gap - meta_h) * 0.5f);
+    const std::string& title = group_title.empty() ? first.m_title : group_title;
+    push_role(text_role_t::body_strong);
+    ImGui::RenderTextEllipsis(dl, ImVec2(cursor_x, y), ImVec2(cursor_x + text_max, y + title_h), cursor_x + text_max,
+                              title.c_str(), nullptr, nullptr);
+    const bool title_cut = text_w(title) > text_max;
+    ImGui::PopFont();
+
+    std::string meta = active_offset.has_value()
+                           ? std::format("Сейчас играет ({}/{})", *active_offset + 1, count)
+                           : std::format("{} видео", count);
+    if (const auto* m = app.room().member(first.m_added_by)) {
+        meta += " · " + m->m_name;
+    }
+    push_role(text_role_t::meta);
+    ImGui::PushStyleColor(ImGuiCol_Text, p.m_text_dim);
+    ImGui::RenderTextEllipsis(dl, ImVec2(cursor_x, y + title_h + gap),
+                              ImVec2(cursor_x + text_max, y + title_h + gap + meta_h), cursor_x + text_max, meta.c_str(),
+                              nullptr, nullptr);
+    ImGui::PopStyleColor();
+    ImGui::PopFont();
+    if (hovered && title_cut && ImGui::IsMouseHoveringRect(ImVec2(cursor_x, y), ImVec2(cursor_x + text_max, y + title_h))) {
+        ImGui::SetTooltip("%s", title.c_str());
+    }
+}
+
+// Вложенная строка элемента внутри раскрытого блока очереди.
+void draw_queue_subrow(app_t& app, const media_item_t& item, const std::string& label, bool distinct_thumbs, ImVec2 pos,
+                       float width, float actions_w, bool current, bool hovered) {
+    const palette_t& p = palette();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float row_h = scaled(tok::media_subrow_h);
+    const float indent = scaled(tok::group_indent);
+    // Вертикальная направляющая слева связывает подэлементы с заголовком блока.
+    const float guide_x = std::floor(pos.x + indent * 0.5f);
+    dl->AddRectFilled(ImVec2(guide_x, pos.y), ImVec2(guide_x + scaled(tok::line), pos.y + row_h), color(p.m_border));
+
+    const ImVec2 box_min(pos.x + indent, pos.y);
+    const ImVec2 box_max(pos.x + width, pos.y + row_h);
+    if (current || hovered) {
+        dl->AddRectFilled(box_min, box_max, color(p.m_elevated), scaled(tok::radius_sm));
+    }
+    if (current) {
+        dl->AddRectFilled(box_min, ImVec2(box_min.x + scaled(tok::marker), box_max.y), color(p.m_accent));
+    }
+    const float pad = scaled(tok::space_sm);
+    float text_x = box_min.x + pad;
+    const ImVec2 thumb(scaled(tok::subthumb_w), scaled(tok::subthumb_h));
+    const bool show_thumb =
+        distinct_thumbs && (box_max.x - actions_w - scaled(tok::space_xs) - (text_x + thumb.x + scaled(tok::space_sm)) >=
+                            scaled(tok::row_text_min_w));
+    if (show_thumb) {
+        thumbnail_image(app, app.effective_thumbnail(item), ImVec2(text_x, std::floor(pos.y + (row_h - thumb.y) * 0.5f)),
+                        thumb, item.m_is_live);
+        text_x += thumb.x + scaled(tok::space_sm);
+    }
+    const float text_max = std::max(1.0f, box_max.x - actions_w - scaled(tok::space_xs) - text_x);
+    push_role(text_role_t::body_strong);
+    const float title_h = ImGui::GetTextLineHeight();
+    ImGui::PopFont();
+    push_role(text_role_t::meta);
+    const float meta_h = ImGui::GetTextLineHeight();
+    ImGui::PopFont();
+    const float gap = scaled(tok::space_xs) * 0.5f;
+    const float y = std::floor(pos.y + (row_h - title_h - gap - meta_h) * 0.5f);
+    push_role(text_role_t::body_strong);
+    ImGui::RenderTextEllipsis(dl, ImVec2(text_x, y), ImVec2(text_x + text_max, y + title_h), text_x + text_max,
+                              label.c_str(), nullptr, nullptr);
+    const bool title_cut = text_w(label) > text_max;
+    ImGui::PopFont();
+    push_role(text_role_t::meta);
+    const std::string meta = media_meta(app, item, current);
+    ImGui::PushStyleColor(ImGuiCol_Text, p.m_text_dim);
+    ImGui::RenderTextEllipsis(dl, ImVec2(text_x, y + title_h + gap),
+                              ImVec2(text_x + text_max, y + title_h + gap + meta_h), text_x + text_max, meta.c_str(),
+                              nullptr, nullptr);
+    ImGui::PopStyleColor();
+    ImGui::PopFont();
+    if (hovered && title_cut && ImGui::IsMouseHoveringRect(ImVec2(text_x, y), ImVec2(text_x + text_max, y + title_h))) {
+        ImGui::SetTooltip("%s", item.m_title.empty() ? label.c_str() : item.m_title.c_str());
+    }
+}
+
 // Граница между строками списка.
 void row_divider(ImVec2 pos, float width) {
     ImGui::GetWindowDrawList()->AddRectFilled(pos, ImVec2(pos.x + width, pos.y + scaled(tok::line)), color(palette().m_border));
+}
+
+// Пунктирная рамка зоны переноса: нейтральный контур показывает будущее место карточки без кричащей заливки.
+void draw_dashed_rect(ImDrawList* dl, ImVec2 min, ImVec2 max, ImU32 col, float thickness, float dash, float gap) {
+    const float step = std::max(2.0f, dash + gap);
+    for (float x = min.x; x < max.x; x += step) {
+        const float x2 = std::min(x + dash, max.x);
+        dl->AddRectFilled(ImVec2(x, min.y), ImVec2(x2, min.y + thickness), col);
+        dl->AddRectFilled(ImVec2(x, max.y - thickness), ImVec2(x2, max.y), col);
+    }
+    for (float y = min.y; y < max.y; y += step) {
+        const float y2 = std::min(y + dash, max.y);
+        dl->AddRectFilled(ImVec2(min.x, y), ImVec2(min.x + thickness, y2), col);
+        dl->AddRectFilled(ImVec2(max.x - thickness, y), ImVec2(max.x, y2), col);
+    }
 }
 
 // Строка «счётчик слева — действия справа» (36 px).
@@ -1593,7 +1837,7 @@ float header_row_start(std::string_view label) {
     return y;
 }
 
-void draw_queue_tab(app_t& app, main_ui_state_t& state) {
+void draw_queue_tab(app_t& app, main_ui_state_t& state, window_requests_t& requests) {
     const palette_t& p = palette();
     auto& room = app.room();
     const bool can_edit = room.can_edit_queue();
@@ -1606,7 +1850,7 @@ void draw_queue_tab(app_t& app, main_ui_state_t& state) {
     ImGui::SetNextItemWidth(width - btn - scaled(tok::space_sm));
     const bool enter = ImGui::InputTextWithHint("##add_link", "Вставьте ссылку на видео", state.m_add_link.data(),
                                                 state.m_add_link.size(), ImGuiInputTextFlags_EnterReturnsTrue);
-    ImGui::SetItemTooltip("YouTube, Twitch, X, VK, прямые ссылки .mp4 и .m3u8. Enter — в конец очереди");
+    ImGui::SetItemTooltip("YouTube (видео и плейлисты), Twitch, Kodik/AnimeGO, X, VK, прямые ссылки .mp4 и .m3u8. Enter — в конец очереди");
     ImGui::SameLine(0, scaled(tok::space_sm));
     const char* edit_reason = "Владелец комнаты не разрешил вам менять очередь";
     if (app.adding()) {
@@ -1629,51 +1873,235 @@ void draw_queue_tab(app_t& app, main_ui_state_t& state) {
         ImGui::PopTextWrapPos();
     }
 
-    // Режимы очереди: перемешать, повтор, меню. Кнопки режимов — если сервер их поддерживает.
+    // Режимы очереди: перемешать, повтор, меню. Во время перетаскивания эта же полоса без сдвига списка
+    // превращается в быструю зону переноса в самое начало очереди (особенно удобно из глубины большого плейлиста).
     const auto& items = room.room().m_queue.m_items;
     const std::string& current = room.room().m_playback.m_timeline.m_item_id;
-    const float row_y = header_row_start(items.empty() ? std::string("Очередь пуста") : std::format("{} видео", items.size()));
-    const bool repeat_supported = room.server_supports("repeat");
-    const bool shuffle_supported = room.server_supports("queue_shuffle");
-    const float actions_w = btn * (1 + (repeat_supported ? 1 : 0) + (shuffle_supported ? 1 : 0)) +
-                            gap * ((repeat_supported ? 1 : 0) + (shuffle_supported ? 1 : 0));
-    ImGui::SameLine(ImGui::GetCursorStartPos().x + width - actions_w);
-    ImGui::SetCursorPosY(row_y);
-    if (shuffle_supported) {
-        if (icon_button("##shuffle", icon_t::shuffle,
-                        {.m_tooltip = "Перемешать: текущее видео — первым, остальные вразнобой",
-                         .m_disabled_tooltip = !can_edit ? edit_reason : "Перемешивать нечего: нужно хотя бы три видео",
-                         .m_disabled = !can_edit || items.size() < 3})) {
-            room.queue_shuffle();
+
+    struct group_drag_payload_t {
+        size_t m_begin = 0;
+        size_t m_end = 0;
+    };
+
+    struct active_drag_t {
+        bool m_is_group = false;
+        bool m_in_block = false;
+        size_t m_begin = 0;
+        size_t m_end = 0;
+        std::string m_item_id;
+        std::string m_group_key;
+        std::string m_title;
+        std::string m_thumbnail;
+        bool m_is_live = false;
+        size_t m_count = 1;
+    };
+
+    std::optional<active_drag_t> drag;
+    if (const ImGuiPayload* active_payload = can_edit ? ImGui::GetDragDropPayload() : nullptr;
+        active_payload && active_payload->Data) {
+        if (active_payload->IsDataType("PH_QUEUE_ITEM")) {
+            const std::string drag_id(static_cast<const char*>(active_payload->Data));
+            if (const auto it = std::ranges::find(items, drag_id, &media_item_t::m_id); it != items.end()) {
+                const size_t idx = static_cast<size_t>(it - items.begin());
+                const std::string gk = effective_group_id(app, *it);
+                const bool in_block =
+                    !gk.empty() && ((idx > 0 && effective_group_id(app, items[idx - 1]) == gk) ||
+                                    (idx + 1 < items.size() && effective_group_id(app, items[idx + 1]) == gk));
+                drag = active_drag_t{
+                    .m_is_group = false,
+                    .m_in_block = in_block,
+                    .m_begin = idx,
+                    .m_end = idx + 1,
+                    .m_item_id = drag_id,
+                    .m_group_key = gk,
+                    .m_title = it->m_title.empty() ? it->m_locator : it->m_title,
+                    .m_thumbnail = app.effective_thumbnail(*it),
+                    .m_is_live = it->m_is_live,
+                    .m_count = 1,
+                };
+            }
+        } else if (active_payload->IsDataType("PH_QUEUE_GROUP") &&
+                   active_payload->DataSize == static_cast<int>(sizeof(group_drag_payload_t))) {
+            const auto* gp = static_cast<const group_drag_payload_t*>(active_payload->Data);
+            if (gp->m_begin < gp->m_end && gp->m_end <= items.size()) {
+                const std::string gk = effective_group_id(app, items[gp->m_begin]);
+                const std::span<const media_item_t> gspan(items.data() + gp->m_begin, gp->m_end - gp->m_begin);
+                drag = active_drag_t{
+                    .m_is_group = true,
+                    .m_in_block = false,
+                    .m_begin = gp->m_begin,
+                    .m_end = gp->m_end,
+                    .m_group_key = gk,
+                    .m_title = effective_group_title(app, gspan, gk),
+                    .m_thumbnail = items[gp->m_begin].m_thumbnail,
+                    .m_is_live = false,
+                    .m_count = gp->m_end - gp->m_begin,
+                };
+            }
         }
-        ImGui::SameLine(0, gap);
-        ImGui::SetCursorPosY(row_y);
     }
-    if (repeat_supported) {
-        const auto repeat = room.room().m_settings.m_repeat;
-        const char* tip = repeat == repeat_t::off ? "Повтор: выключен"
-                        : repeat == repeat_t::all ? "Повтор: вся очередь"
-                                                  : "Повтор: это видео";
-        if (icon_button("##repeat", repeat == repeat_t::one ? icon_t::repeat_one : icon_t::repeat,
-                        {.m_tooltip = tip, .m_disabled_tooltip = "Режим повтора меняет владелец комнаты",
-                         .m_active = repeat != repeat_t::off, .m_disabled = !can_control})) {
-            room.set_repeat(repeat == repeat_t::off ? repeat_t::all : repeat == repeat_t::all ? repeat_t::one : repeat_t::off);
-        }
-        ImGui::SameLine(0, gap);
-        ImGui::SetCursorPosY(row_y);
+    if (!drag) {
+        state.m_queue_drop.reset();
     }
-    if (menu_button("##queue_menu", "Действия с очередью")) {
-        ImGui::PushStyleColor(ImGuiCol_Text, p.m_danger);
-        if (ImGui::MenuItem("Очистить очередь", nullptr, false, can_edit && !items.empty())) {
-            room.queue_clear();
+
+    const auto is_noop_drop = [&](size_t insert_before, bool in_group, std::string_view target_group_key) {
+        if (!drag) {
+            return true;
         }
-        ImGui::PopStyleColor();
-        ImGui::EndPopup();
+        if (drag->m_is_group) {
+            return insert_before >= drag->m_begin && insert_before <= drag->m_end;
+        }
+        const std::string_view cur_gk = drag->m_in_block ? std::string_view(drag->m_group_key) : std::string_view{};
+        const std::string_view want_gk = in_group ? target_group_key : std::string_view{};
+        if (cur_gk != want_gk) {
+            return false;
+        }
+        return insert_before == drag->m_begin || insert_before == drag->m_end;
+    };
+
+    const auto move_single_to = [&](const std::string& drag_id, size_t insert_before) {
+        const auto it = std::ranges::find(items, drag_id, &media_item_t::m_id);
+        if (it == items.end()) {
+            return;
+        }
+        const size_t src = static_cast<size_t>(it - items.begin());
+        const size_t target = insert_before > src ? insert_before - 1 : insert_before;
+        if (target != src) {
+            room.queue_move(drag_id, target);
+        }
+    };
+
+    bool list_mutated = false;
+    const auto apply_drop = [&](const main_ui_state_t::queue_drop_preview_t& target) {
+        if (!drag || is_noop_drop(target.m_insert_before, target.m_in_group, target.m_target_group_key)) {
+            state.m_queue_drop.reset();
+            return;
+        }
+        if (drag->m_is_group) {
+            app.move_queue_group(drag->m_begin, drag->m_end, target.m_insert_before);
+        } else {
+            if (target.m_in_group && !target.m_target_group_key.empty()) {
+                app.attach_to_group(drag->m_item_id, target.m_target_group_key, target.m_target_group_title);
+            } else {
+                app.detach_from_group(drag->m_item_id);
+            }
+            move_single_to(drag->m_item_id, target.m_insert_before);
+        }
+        state.m_queue_drop.reset();
+        list_mutated = true;
+    };
+
+    constexpr ImGuiDragDropFlags k_accept_flags = ImGuiDragDropFlags_AcceptNoDrawDefaultRect;
+    std::optional<main_ui_state_t::queue_drop_preview_t> next_drop = state.m_queue_drop;
+    bool drop_zone_hovered = false;
+    const ImVec2 queue_area_min = ImGui::GetCursorScreenPos();
+
+    if (drag && !is_noop_drop(0, false, {})) {
+        const ImVec2 tmin = ImGui::GetCursorScreenPos();
+        const ImVec2 tmax(tmin.x + width, tmin.y + btn);
+        ImGui::InvisibleButton("##drop_top_bar", ImVec2(width, btn));
+        bool top_active = false;
+        if (ImGui::BeginDragDropTarget()) {
+            drop_zone_hovered = true;
+            top_active = true;
+            const main_ui_state_t::queue_drop_preview_t top_target{
+                .m_insert_before = 0,
+                .m_in_group = false,
+                .m_target_group_key = {},
+                .m_target_group_title = {},
+                .m_caption = drag->m_in_block ? "Вынесется из плейлиста — в самое начало очереди"
+                                              : "Встанет первым — в самое начало очереди",
+            };
+            next_drop = top_target;
+            if (ImGui::AcceptDragDropPayload("PH_QUEUE_ITEM", k_accept_flags) ||
+                ImGui::AcceptDragDropPayload("PH_QUEUE_GROUP", k_accept_flags)) {
+                apply_drop(top_target);
+            }
+            ImGui::EndDragDropTarget();
+        }
+        ImDrawList* tdl = ImGui::GetWindowDrawList();
+        tdl->AddRectFilled(tmin, tmax, color(p.m_elevated, top_active ? 0.95f : 0.55f), scaled(tok::radius_md));
+        draw_dashed_rect(tdl, tmin, tmax, color(top_active ? p.m_text : p.m_text_dim, top_active ? 0.85f : 0.45f),
+                         scaled(tok::line), scaled(tok::drop_dash), scaled(tok::drop_gap));
+        const float ic = scaled(tok::icon_sm);
+        const char* label = drag->m_in_block ? "Вынести из блока в начало очереди" : "Поставить в самое начало очереди";
+        push_role(text_role_t::meta);
+        const float tw = text_w(label);
+        const float total_w = ic + scaled(tok::space_xs) + tw;
+        const float lx = std::max(tmin.x + scaled(tok::space_sm), std::floor(tmin.x + (width - total_w) * 0.5f));
+        draw_icon(tdl, drag->m_in_block ? icon_t::detach : icon_t::move,
+                  ImVec2(lx, std::floor(tmin.y + (btn - ic) * 0.5f)), ic, color(top_active ? p.m_text : p.m_text_dim));
+        tdl->AddText(ImVec2(lx + ic + scaled(tok::space_xs), std::floor(tmin.y + (btn - ImGui::GetTextLineHeight()) * 0.5f)),
+                     color(top_active ? p.m_text : p.m_text_dim), label);
+        ImGui::PopFont();
+    } else {
+        const float row_y = header_row_start(items.empty() ? std::string("Очередь пуста") : std::format("{} видео", items.size()));
+        const bool repeat_supported = room.server_supports("repeat");
+        const bool shuffle_supported = room.server_supports("queue_shuffle");
+        const float actions_w = btn * (1 + (repeat_supported ? 1 : 0) + (shuffle_supported ? 1 : 0)) +
+                                gap * ((repeat_supported ? 1 : 0) + (shuffle_supported ? 1 : 0));
+        ImGui::SameLine(ImGui::GetCursorStartPos().x + width - actions_w);
+        ImGui::SetCursorPosY(row_y);
+        if (shuffle_supported) {
+            if (icon_button("##shuffle", icon_t::shuffle,
+                            {.m_tooltip = "Перемешать: текущее видео — первым, остальные вразнобой",
+                             .m_disabled_tooltip = !can_edit ? edit_reason : "Перемешивать нечего: нужно хотя бы три видео",
+                             .m_disabled = !can_edit || items.size() < 3})) {
+                room.queue_shuffle();
+            }
+            ImGui::SameLine(0, gap);
+            ImGui::SetCursorPosY(row_y);
+        }
+        if (repeat_supported) {
+            const auto repeat = room.room().m_settings.m_repeat;
+            const char* tip = repeat == repeat_t::off ? "Повтор: выключен"
+                            : repeat == repeat_t::all ? "Повтор: вся очередь"
+                                                      : "Повтор: это видео";
+            if (icon_button("##repeat", repeat == repeat_t::one ? icon_t::repeat_one : icon_t::repeat,
+                            {.m_tooltip = tip, .m_disabled_tooltip = "Режим повтора меняет владелец комнаты",
+                             .m_active = repeat != repeat_t::off, .m_disabled = !can_control})) {
+                room.set_repeat(repeat == repeat_t::off ? repeat_t::all : repeat == repeat_t::all ? repeat_t::one : repeat_t::off);
+            }
+            ImGui::SameLine(0, gap);
+            ImGui::SetCursorPosY(row_y);
+        }
+        if (menu_button("##queue_menu", "Действия с очередью")) {
+            ImGui::PushStyleColor(ImGuiCol_Text, p.m_danger);
+            if (ImGui::MenuItem("Очистить очередь", nullptr, false, can_edit && !items.empty())) {
+                room.queue_clear();
+            }
+            ImGui::PopStyleColor();
+            ImGui::EndPopup();
+        }
     }
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     ImGui::BeginChild("##queue_list", ImVec2(0, 0), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
     ImGui::PopStyleVar();
+    const ImVec2 list_min = ImGui::GetWindowPos();
+    const ImVec2 list_size = ImGui::GetWindowSize();
+    const ImVec2 list_max(list_min.x + list_size.x, list_min.y + list_size.y);
+    if (drag && ImGui::IsMouseHoveringRect(list_min, list_max, false)) {
+        const float edge = std::min(scaled(tok::autoscroll_zone), list_size.y * 0.25f);
+        const float my = ImGui::GetIO().MousePos.y;
+        float scroll_delta = 0.0f;
+        if (edge > 1.0f && my < list_min.y + edge) {
+            const float t = (list_min.y + edge - my) / edge;
+            scroll_delta = -scaled(tok::autoscroll_speed) * t * ImGui::GetIO().DeltaTime;
+        } else if (edge > 1.0f && my > list_max.y - edge) {
+            const float t = (my - (list_max.y - edge)) / edge;
+            scroll_delta = scaled(tok::autoscroll_speed) * t * ImGui::GetIO().DeltaTime;
+        }
+        if (scroll_delta != 0.0f) {
+            const float cur_scroll = ImGui::GetScrollY();
+            const float next_scroll = std::clamp(cur_scroll + scroll_delta, 0.0f, ImGui::GetScrollMaxY());
+            if (next_scroll != cur_scroll) {
+                ImGui::SetScrollY(next_scroll);
+                requests.m_redraw_at_ms = 1;
+            }
+        }
+    }
+
     const float list_w = ImGui::GetContentRegionAvail().x;
     if (items.empty()) {
         ImGui::PushTextWrapPos(0);
@@ -1681,21 +2109,121 @@ void draw_queue_tab(app_t& app, main_ui_state_t& state) {
         ImGui::PopTextWrapPos();
     }
     const float row_h = scaled(tok::media_row_h);
+    const float subrow_h = scaled(tok::media_subrow_h);
     // Быстрое удаление рядом с меню — если ширина списка оставляет место названию (как «+» в поиске).
     const bool show_remove = list_w >= scaled(tok::sidebar_min) - scaled(tok::space_md) * 2;
     const float menu_w = (btn + scaled(tok::space_xs)) * (show_remove ? 2 : 1);
-    for (size_t i = 0; i < items.size(); ++i) {
-        const auto& item = items[i];
+
+    // Наглядная зона будущего места карточки: внутри раскрытого плейлиста она сдвинута вправо и связана
+    // с веткой дерева плейлиста, а снаружи рисуется во всю ширину очереди — перепутать невозможно.
+    const auto draw_drop_preview_zone = [&](const main_ui_state_t::queue_drop_preview_t& preview, bool distinct_thumbs) {
+        if (!drag) {
+            return;
+        }
+        const float slot_h = preview.m_in_group ? subrow_h : row_h;
+        const float indent = preview.m_in_group ? scaled(tok::group_indent) : 0.0f;
+        ImGui::PushID("##queue_drop_slot");
+        const ImVec2 pos = ImGui::GetCursorScreenPos();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const float inset_y = scaled(tok::space_hair);
+        const ImVec2 box_min(pos.x + indent, pos.y + inset_y);
+        const ImVec2 box_max(pos.x + list_w - (preview.m_in_group ? scaled(tok::space_xs) : 0.0f), pos.y + slot_h - inset_y);
+        if (preview.m_in_group) {
+            // Явная ветка дерева ├─ показывает, что карточка попадёт именно ВНУТРЬ этого плейлиста.
+            const float guide_x = std::floor(pos.x + indent * 0.5f);
+            const float mid_y = std::floor(pos.y + slot_h * 0.5f);
+            dl->AddRectFilled(ImVec2(guide_x, pos.y), ImVec2(guide_x + scaled(tok::line), pos.y + slot_h), color(p.m_accent, 0.75f));
+            dl->AddRectFilled(ImVec2(guide_x, mid_y), ImVec2(box_min.x, mid_y + scaled(tok::line)), color(p.m_accent, 0.75f));
+        }
+        ImGui::InvisibleButton("##slot_hit", ImVec2(list_w, slot_h));
+        if (ImGui::BeginDragDropTarget()) {
+            drop_zone_hovered = true;
+            next_drop = preview;
+            if (ImGui::AcceptDragDropPayload("PH_QUEUE_ITEM", k_accept_flags) ||
+                ImGui::AcceptDragDropPayload("PH_QUEUE_GROUP", k_accept_flags)) {
+                apply_drop(preview);
+            }
+            ImGui::EndDragDropTarget();
+        }
+        dl->AddRectFilled(box_min, box_max, color(p.m_elevated, 0.85f), scaled(tok::radius_md));
+        draw_dashed_rect(dl, box_min, box_max, color(p.m_text_dim, 0.72f), scaled(tok::line), scaled(tok::drop_dash),
+                         scaled(tok::drop_gap));
+
+        float cx = box_min.x + scaled(tok::space_sm);
+        const float ic = scaled(tok::icon_sm);
+        const bool leaving_block = !preview.m_in_group && !drag->m_is_group && drag->m_in_block;
+        if (drag->m_is_group || preview.m_in_group || leaving_block) {
+            const icon_t slot_icon = drag->m_is_group ? icon_t::chevron_right
+                                   : preview.m_in_group ? icon_t::queue
+                                                        : icon_t::detach;
+            draw_icon(dl, slot_icon, ImVec2(cx, std::floor(pos.y + (slot_h - ic) * 0.5f)), ic, color(p.m_text_dim));
+            cx += ic + scaled(tok::space_xs);
+        }
+        const ImVec2 thumb = preview.m_in_group ? ImVec2(scaled(tok::subthumb_w), scaled(tok::subthumb_h))
+                                                : ImVec2(scaled(tok::thumb_w), scaled(tok::thumb_h));
+        const bool show_thumb = (!preview.m_in_group || distinct_thumbs) &&
+                                (box_max.x - scaled(tok::space_sm) - (cx + thumb.x + scaled(tok::space_sm)) >=
+                                 scaled(tok::row_text_min_w));
+        if (show_thumb) {
+            thumbnail_image(app, drag->m_thumbnail, ImVec2(cx, std::floor(pos.y + (slot_h - thumb.y) * 0.5f)), thumb,
+                            drag->m_is_live);
+            cx += thumb.x + scaled(tok::space_sm);
+        }
+        const float text_max = std::max(1.0f, box_max.x - scaled(tok::space_sm) - cx);
+        push_role(text_role_t::body_strong);
+        const float title_h = ImGui::GetTextLineHeight();
+        ImGui::PopFont();
+        push_role(text_role_t::meta);
+        const float meta_h = ImGui::GetTextLineHeight();
+        ImGui::PopFont();
+        const float vgap = preview.m_in_group ? scaled(tok::space_xs) * 0.5f : scaled(tok::space_xs);
+        const float ty = std::floor(pos.y + (slot_h - title_h - vgap - meta_h) * 0.5f);
+        const std::string preview_title =
+            drag->m_is_group ? std::format("{} ({} видео)", drag->m_title, drag->m_count) : drag->m_title;
+        push_role(text_role_t::body_strong);
+        ImGui::PushStyleColor(ImGuiCol_Text, color(p.m_text, 0.92f));
+        ImGui::RenderTextEllipsis(dl, ImVec2(cx, ty), ImVec2(cx + text_max, ty + title_h), cx + text_max,
+                                  preview_title.c_str(), nullptr, nullptr);
+        ImGui::PopStyleColor();
+        ImGui::PopFont();
+        push_role(text_role_t::meta);
+        ImGui::PushStyleColor(ImGuiCol_Text, p.m_text_dim);
+        ImGui::RenderTextEllipsis(dl, ImVec2(cx, ty + title_h + vgap),
+                                  ImVec2(cx + text_max, ty + title_h + vgap + meta_h), cx + text_max,
+                                  preview.m_caption.c_str(), nullptr, nullptr);
+        ImGui::PopStyleColor();
+        ImGui::PopFont();
+
+        ImGui::SetCursorScreenPos(ImVec2(pos.x, pos.y + slot_h));
+        ImGui::Dummy(ImVec2(0, 0));
+        ImGui::SetCursorScreenPos(ImVec2(pos.x, pos.y + slot_h));
+        ImGui::PopID();
+    };
+
+    const auto draw_drag_tooltip = [&](std::string_view title) {
+        push_role(text_role_t::body_strong);
+        ImGui::TextUnformatted(title.data(), title.data() + title.size());
+        ImGui::PopFont();
+        text_meta(state.m_queue_drop ? state.m_queue_drop->m_caption : std::string_view("Перетащите выше или ниже нужной строки"));
+    };
+
+    const auto draw_queue_item = [&](size_t idx, bool in_group, const std::string& group_key_cur,
+                                     const std::string& group_title, size_t group_offset, bool distinct_thumbs,
+                                     bool show_divider) {
+        const auto& item = items[idx];
+        const float h = in_group ? subrow_h : row_h;
         ImGui::PushID(item.m_id.c_str());
         const ImVec2 row = ImGui::GetCursorScreenPos();
         const bool is_current = item.m_id == current;
         const bool can_start = can_control && !is_current;
-        if (i > 0) {
-            row_divider(row, list_w);
+        if (show_divider) {
+            row_divider(in_group ? ImVec2(row.x + scaled(tok::group_indent), row.y) : row,
+                        in_group ? list_w - scaled(tok::group_indent) : list_w);
         }
-        // Вся строка, кроме кнопки меню — щелчок (запуск), перетаскивание и контекстное меню.
-        const bool released = ImGui::InvisibleButton("##row_hit", ImVec2(list_w - menu_w, row_h));
-        const bool hovered = ImGui::IsItemHovered() && can_start;
+        // Во время перетаскивания зона сброса покрывает всю ширину строки без мёртвой зоны над кнопками справа.
+        const float hit_w = drag.has_value() ? list_w : (list_w - menu_w);
+        const bool released = ImGui::InvisibleButton("##row_hit", ImVec2(hit_w, h));
+        const bool hovered = !drag.has_value() && ImGui::IsItemHovered() && can_start;
         // Отпускание после перетаскивания — не щелчок.
         const float drag_threshold = ImGui::GetIO().MouseDragThreshold;
         const bool dragged = ImGui::GetIO().MouseDragMaxDistanceSqr[ImGuiMouseButton_Left] >= drag_threshold * drag_threshold;
@@ -1706,25 +2234,106 @@ void draw_queue_tab(app_t& app, main_ui_state_t& state) {
         if (hovered) {
             ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         }
-        focus_ring(row, ImVec2(row.x + list_w - menu_w, row.y + row_h), scaled(tok::radius_sm));
+        focus_ring(row, ImVec2(row.x + list_w - menu_w, row.y + h), scaled(tok::radius_sm));
         ImGui::OpenPopupOnItemClick("##row_menu", ImGuiPopupFlags_MouseButtonRight);
+        const std::string child_label = in_group ? group_child_title(item, group_title, group_offset) : std::string();
         if (can_edit && ImGui::BeginDragDropSource()) {
             ImGui::SetDragDropPayload("PH_QUEUE_ITEM", item.m_id.c_str(), item.m_id.size() + 1);
-            ImGui::TextUnformatted(item.m_title.c_str());
+            const std::string& src_title = in_group ? child_label : (item.m_title.empty() ? item.m_locator : item.m_title);
+            draw_drag_tooltip(src_title);
             ImGui::EndDragDropSource();
         }
-        if (can_edit && ImGui::BeginDragDropTarget()) {
-            if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("PH_QUEUE_ITEM")) {
-                room.queue_move(static_cast<const char*>(payload->Data), i);
+        if (in_group) {
+            draw_queue_subrow(app, item, child_label, distinct_thumbs, row, list_w, menu_w, is_current, hovered);
+        } else {
+            draw_media_row(app, item, row, list_w, menu_w, is_current, hovered);
+        }
+        // Исходная строка, которую сейчас несут, приглушается, чтобы акцент был на новой зоне вставки.
+        if (drag && !drag->m_is_group && drag->m_begin == idx) {
+            const float lx = in_group ? row.x + scaled(tok::group_indent) : row.x;
+            ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(lx, row.y), ImVec2(row.x + list_w, row.y + h),
+                                                      color(p.m_panel, 0.58f), scaled(tok::radius_sm));
+        }
+        if (can_edit && drag && ImGui::BeginDragDropTarget()) {
+            drop_zone_hovered = true;
+            const bool top_half = ImGui::GetIO().MousePos.y < row.y + h * 0.5f;
+            if (!in_group) {
+                const size_t insert_before = top_half ? idx : idx + 1;
+                const bool leaving = !drag->m_is_group && drag->m_in_block;
+                const std::string& ntitle = item.m_title.empty() ? item.m_locator : item.m_title;
+                const main_ui_state_t::queue_drop_preview_t row_target{
+                    .m_insert_before = insert_before,
+                    .m_in_group = false,
+                    .m_target_group_key = {},
+                    .m_target_group_title = {},
+                    .m_caption = leaving
+                                     ? std::format("Вынесется из плейлиста — {} «{}»", top_half ? "сверху" : "снизу", ntitle)
+                                     : std::format("Встанет {} «{}»", top_half ? "сверху — перед" : "снизу — после", ntitle),
+                };
+                if (is_noop_drop(insert_before, false, {})) {
+                    next_drop.reset();
+                } else {
+                    next_drop = row_target;
+                }
+                if (ImGui::AcceptDragDropPayload("PH_QUEUE_ITEM", k_accept_flags) ||
+                    ImGui::AcceptDragDropPayload("PH_QUEUE_GROUP", k_accept_flags)) {
+                    apply_drop(row_target);
+                }
+            } else if (!drag->m_is_group) {
+                // Раскрытый плейлист — это просто группировка: любое перетаскиваемое видео (как внутри него,
+                // так и снаружи) можно вставить ровно в начало, между любыми сериями или в конец открытого блока.
+                const size_t insert_before = top_half ? idx : idx + 1;
+                const size_t pos_num = (top_half ? group_offset : group_offset + 1) + 1;
+                const std::string caption =
+                    (top_half && group_offset == 0)
+                        ? std::format("В начало плейлиста «{}» — перед «{}»", group_title, child_label)
+                        : std::format("В плейлист «{}» (#{}) — {} «{}»", group_title, pos_num,
+                                      top_half ? "сверху" : "снизу", child_label);
+                const main_ui_state_t::queue_drop_preview_t sub_target{
+                    .m_insert_before = insert_before,
+                    .m_in_group = true,
+                    .m_target_group_key = group_key_cur,
+                    .m_target_group_title = group_title,
+                    .m_caption = caption,
+                };
+                if (is_noop_drop(insert_before, true, group_key_cur)) {
+                    next_drop.reset();
+                } else {
+                    next_drop = sub_target;
+                }
+                if (ImGui::AcceptDragDropPayload("PH_QUEUE_ITEM", k_accept_flags)) {
+                    apply_drop(sub_target);
+                }
+            } else {
+                // Целый блок плейлиста внутрь другого раскрытого плейлиста не вкладывается — он встаёт после него.
+                size_t group_end = idx + 1;
+                while (group_end < items.size() && effective_group_id(app, items[group_end]) == group_key_cur) {
+                    ++group_end;
+                }
+                const main_ui_state_t::queue_drop_preview_t after_group_target{
+                    .m_insert_before = group_end,
+                    .m_in_group = false,
+                    .m_target_group_key = {},
+                    .m_target_group_title = {},
+                    .m_caption = std::format("Встанет снизу — после плейлиста «{}»", group_title),
+                };
+                if (is_noop_drop(group_end, false, {})) {
+                    next_drop.reset();
+                } else {
+                    next_drop = after_group_target;
+                }
+                if (ImGui::AcceptDragDropPayload("PH_QUEUE_GROUP", k_accept_flags)) {
+                    apply_drop(after_group_target);
+                }
             }
             ImGui::EndDragDropTarget();
         }
-        draw_media_row(app, item, row, list_w, menu_w, is_current, hovered);
-        ImGui::SetCursorScreenPos(ImVec2(row.x + list_w - menu_w, std::floor(row.y + (row_h - btn) * 0.5f)));
+        ImGui::SetCursorScreenPos(ImVec2(row.x + list_w - menu_w, std::floor(row.y + (h - btn) * 0.5f)));
         if (show_remove) {
             if (icon_button("##remove", icon_t::trash,
                             {.m_tooltip = "Удалить из очереди", .m_disabled_tooltip = edit_reason, .m_disabled = !can_edit})) {
                 room.queue_remove(item.m_id);
+                list_mutated = true;
             }
             ImGui::SameLine(0, scaled(tok::space_xs));
         }
@@ -1737,10 +2346,63 @@ void draw_queue_tab(app_t& app, main_ui_state_t& state) {
             const auto current_it = std::ranges::find(items, current, &media_item_t::m_id);
             const size_t current_index = static_cast<size_t>(current_it - items.begin());
             const bool has_current = current_it != items.end();
-            const size_t next_index = !has_current ? 0 : (i < current_index ? current_index : current_index + 1);
-            const bool already_next = has_current ? i == current_index + 1 : i == 0;
+            const size_t next_index = !has_current ? 0 : (idx < current_index ? current_index : current_index + 1);
+            const bool already_next = has_current ? idx == current_index + 1 : idx == 0;
             if (ImGui::MenuItem("Следующим", nullptr, false, can_edit && !is_current && !already_next)) {
+                if (in_group) {
+                    app.detach_from_group(item.m_id);
+                }
                 room.queue_move(item.m_id, next_index);
+                list_mutated = true;
+            }
+            if (in_group && ImGui::MenuItem("Вынести из блока наверх", nullptr, false, can_edit)) {
+                app.detach_from_group(item.m_id);
+                room.queue_move(item.m_id, 0);
+                list_mutated = true;
+            }
+            if (can_edit) {
+                struct block_entry_t {
+                    std::string m_key;
+                    std::string m_title;
+                    size_t m_begin = 0;
+                    size_t m_end = 0;
+                };
+                std::vector<block_entry_t> blocks;
+                for (size_t bi = 0; bi < items.size();) {
+                    const std::string bk = effective_group_id(app, items[bi]);
+                    size_t be = bi + 1;
+                    if (!bk.empty()) {
+                        while (be < items.size() && effective_group_id(app, items[be]) == bk) {
+                            ++be;
+                        }
+                    }
+                    if (be - bi >= 2) {
+                        const std::span<const media_item_t> bspan(items.data() + bi, be - bi);
+                        blocks.push_back({bk, effective_group_title(app, bspan, bk), bi, be});
+                    }
+                    bi = be;
+                }
+                if (!blocks.empty() && ImGui::BeginMenu("В плейлист")) {
+                    for (size_t bi = 0; bi < blocks.size(); ++bi) {
+                        const auto& b = blocks[bi];
+                        ImGui::PushID(static_cast<int>(bi));
+                        const bool same = in_group && b.m_key == group_key_cur;
+                        if (ImGui::MenuItem(std::format("«{}» — в начало", b.m_title).c_str(), nullptr, false,
+                                            !same || idx > b.m_begin)) {
+                            app.attach_to_group(item.m_id, b.m_key, b.m_title);
+                            move_single_to(item.m_id, b.m_begin);
+                            list_mutated = true;
+                        }
+                        if (ImGui::MenuItem(std::format("«{}» — в самое дно", b.m_title).c_str(), nullptr, false,
+                                            !same || idx + 1 < b.m_end)) {
+                            app.attach_to_group(item.m_id, b.m_key, b.m_title);
+                            move_single_to(item.m_id, b.m_end);
+                            list_mutated = true;
+                        }
+                        ImGui::PopID();
+                    }
+                    ImGui::EndMenu();
+                }
             }
             if (ImGui::MenuItem("Копировать ссылку", nullptr, false, item_link(app, item).has_value())) {
                 copy_item_link(app, item);
@@ -1749,16 +2411,468 @@ void draw_queue_tab(app_t& app, main_ui_state_t& state) {
             ImGui::PushStyleColor(ImGuiCol_Text, p.m_danger);
             if (ImGui::MenuItem("Удалить", nullptr, false, can_edit)) {
                 room.queue_remove(item.m_id);
+                list_mutated = true;
             }
             ImGui::PopStyleColor();
             ImGui::EndPopup();
         }
-        ImGui::SetCursorScreenPos(ImVec2(row.x, row.y + row_h));
+        ImGui::SetCursorScreenPos(ImVec2(row.x, row.y + h));
         ImGui::Dummy(ImVec2(0, 0));
-        ImGui::SetCursorScreenPos(ImVec2(row.x, row.y + row_h));
+        ImGui::SetCursorScreenPos(ImVec2(row.x, row.y + h));
         ImGui::PopID();
+    };
+
+    const auto active_preview = state.m_queue_drop;
+    bool top_slot_drawn = false;
+    size_t visual_top_rows = 0;
+
+    for (size_t i = 0; i < items.size() && !list_mutated;) {
+        if (active_preview && !active_preview->m_in_group && !top_slot_drawn && i >= active_preview->m_insert_before) {
+            draw_drop_preview_zone(*active_preview, true);
+            top_slot_drawn = true;
+            ++visual_top_rows;
+            if (list_mutated) {
+                break;
+            }
+        }
+        const std::string group_key = effective_group_id(app, items[i]);
+        size_t end = i + 1;
+        if (!group_key.empty()) {
+            while (end < items.size() && effective_group_id(app, items[end]) == group_key) {
+                ++end;
+            }
+        }
+        if (end - i >= 2) {
+            const std::span<const media_item_t> group_span(items.data() + i, end - i);
+            const std::string group_title = effective_group_title(app, group_span, group_key);
+            const size_t count = end - i;
+            std::optional<size_t> active_offset;
+            bool distinct_thumbs = false;
+            const std::string& first_thumb = items[i].m_thumbnail;
+            for (size_t j = i; j < end; ++j) {
+                if (items[j].m_id == current) {
+                    active_offset = j - i;
+                }
+                if (!items[j].m_thumbnail.empty() && items[j].m_thumbnail != first_thumb) {
+                    distinct_thumbs = true;
+                }
+                if (!distinct_thumbs) {
+                    if (const auto* src = app.media().registry().find(items[j].m_source);
+                        src && src->info().m_caps.has(media::capability_t::lazy_thumbnail)) {
+                        distinct_thumbs = true;
+                    }
+                }
+            }
+            const bool expanded = state.m_expanded_groups.contains(group_key);
+
+            ImGui::PushID(static_cast<int>(i));
+            ImGui::PushID(group_key.c_str());
+            const ImVec2 row = ImGui::GetCursorScreenPos();
+            if (visual_top_rows > 0 && !expanded) {
+                row_divider(row, list_w);
+            }
+            const float hit_w = drag.has_value() ? list_w : (list_w - menu_w);
+            const bool released = ImGui::InvisibleButton("##group_hit", ImVec2(hit_w, row_h));
+            const bool hovered = !drag.has_value() && ImGui::IsItemHovered();
+            const float drag_threshold = ImGui::GetIO().MouseDragThreshold;
+            const bool dragged = ImGui::GetIO().MouseDragMaxDistanceSqr[ImGuiMouseButton_Left] >= drag_threshold * drag_threshold;
+            if (released && !dragged) {
+                if (expanded) {
+                    state.m_expanded_groups.erase(group_key);
+                } else {
+                    state.m_expanded_groups.insert(group_key);
+                }
+            }
+            if (hovered) {
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            }
+            focus_ring(row, ImVec2(row.x + list_w - menu_w, row.y + row_h), scaled(tok::radius_sm));
+            ImGui::OpenPopupOnItemClick("##group_menu", ImGuiPopupFlags_MouseButtonRight);
+            if (can_edit && ImGui::BeginDragDropSource()) {
+                const group_drag_payload_t gp{i, end};
+                ImGui::SetDragDropPayload("PH_QUEUE_GROUP", &gp, sizeof(gp));
+                draw_drag_tooltip(std::format("{} ({} видео)", group_title, count));
+                ImGui::EndDragDropSource();
+            }
+            draw_queue_group_header(app, items[i], group_title, count, active_offset, expanded, row, list_w, menu_w,
+                                    hovered);
+            if (drag && drag->m_is_group && drag->m_begin == i) {
+                ImGui::GetWindowDrawList()->AddRectFilled(row, ImVec2(row.x + list_w, row.y + row_h),
+                                                          color(p.m_panel, 0.58f), scaled(tok::radius_sm));
+            }
+            if (can_edit && drag && ImGui::BeginDragDropTarget()) {
+                drop_zone_hovered = true;
+                const bool top_half = ImGui::GetIO().MousePos.y < row.y + row_h * 0.5f;
+                main_ui_state_t::queue_drop_preview_t hdr_target;
+                if (!expanded || drag->m_is_group) {
+                    // Закрытый плейлист никогда не затягивает видео внутрь: верхняя половина ставит видео/блок
+                    // ПЕРЕД плейлистом, нижняя половина — строго ПОСЛЕ плейлиста (отдельно вне блока).
+                    const size_t insert_before = top_half ? i : end;
+                    const bool leaving = !drag->m_is_group && drag->m_in_block;
+                    hdr_target = main_ui_state_t::queue_drop_preview_t{
+                        .m_insert_before = insert_before,
+                        .m_in_group = false,
+                        .m_target_group_key = {},
+                        .m_target_group_title = {},
+                        .m_caption = leaving
+                                         ? std::format("Вынесется из плейлиста — {} «{}» (вне блока)",
+                                                       top_half ? "сверху перед" : "снизу после", group_title)
+                                         : std::format("Отдельно (вне блока) — {} «{}»",
+                                                       top_half ? "сверху перед" : "снизу после", group_title),
+                    };
+                } else if (top_half) {
+                    // Верхняя половина шапки открытого плейлиста — ПЕРЕД плейлистом (снаружи рамки блока).
+                    const bool leaving = drag->m_in_block;
+                    hdr_target = main_ui_state_t::queue_drop_preview_t{
+                        .m_insert_before = i,
+                        .m_in_group = false,
+                        .m_target_group_key = {},
+                        .m_target_group_title = {},
+                        .m_caption = leaving
+                                         ? std::format("Вынесется из плейлиста — сверху перед «{}»", group_title)
+                                         : std::format("Отдельно (вне блока) — сверху перед «{}»", group_title),
+                    };
+                } else {
+                    // Нижняя половина шапки открытого плейлиста — сразу 1-м номером В НАЧАЛО плейлиста.
+                    hdr_target = main_ui_state_t::queue_drop_preview_t{
+                        .m_insert_before = i,
+                        .m_in_group = true,
+                        .m_target_group_key = group_key,
+                        .m_target_group_title = group_title,
+                        .m_caption = std::format("В начало плейлиста «{}» (1-м внутрь блока)", group_title),
+                    };
+                }
+                if (is_noop_drop(hdr_target.m_insert_before, hdr_target.m_in_group, hdr_target.m_target_group_key)) {
+                    next_drop.reset();
+                } else {
+                    next_drop = hdr_target;
+                }
+                if (ImGui::AcceptDragDropPayload("PH_QUEUE_ITEM", k_accept_flags) ||
+                    ImGui::AcceptDragDropPayload("PH_QUEUE_GROUP", k_accept_flags)) {
+                    apply_drop(hdr_target);
+                }
+                ImGui::EndDragDropTarget();
+            }
+
+            const auto remove_group = [&]() {
+                std::vector<std::string> ids;
+                ids.reserve(count);
+                for (size_t j = i; j < end; ++j) {
+                    ids.push_back(items[j].m_id);
+                }
+                app.remove_queue_items(ids);
+                state.m_expanded_groups.erase(group_key);
+                state.m_group_filters.erase(group_key);
+                list_mutated = true;
+            };
+
+            ImGui::SetCursorScreenPos(ImVec2(row.x + list_w - menu_w, std::floor(row.y + (row_h - btn) * 0.5f)));
+            if (show_remove) {
+                if (icon_button("##remove_group", icon_t::trash,
+                                {.m_tooltip = "Удалить весь блок из очереди",
+                                 .m_disabled_tooltip = edit_reason,
+                                 .m_disabled = !can_edit})) {
+                    remove_group();
+                }
+                ImGui::SameLine(0, scaled(tok::space_xs));
+            }
+            if (menu_button("##group_menu", "Действия с блоком")) {
+                if (ImGui::MenuItem(expanded ? "Свернуть список" : "Развернуть список")) {
+                    if (expanded) {
+                        state.m_expanded_groups.erase(group_key);
+                    } else {
+                        state.m_expanded_groups.insert(group_key);
+                    }
+                }
+                const bool can_play_first = can_control && items[i].m_id != current;
+                if (ImGui::MenuItem("Смотреть с начала", nullptr, false, can_play_first)) {
+                    app.note_local_watch_action();
+                    room.queue_play(items[i].m_id);
+                }
+                if (ImGui::MenuItem("Переместить в начало", nullptr, false, can_edit && i > 0)) {
+                    app.move_queue_group(i, end, 0);
+                    list_mutated = true;
+                }
+                ImGui::Separator();
+                ImGui::PushStyleColor(ImGuiCol_Text, p.m_danger);
+                if (ImGui::MenuItem("Удалить весь блок", nullptr, false, can_edit)) {
+                    remove_group();
+                }
+                ImGui::PopStyleColor();
+                ImGui::EndPopup();
+            }
+            ImGui::SetCursorScreenPos(ImVec2(row.x, row.y + row_h));
+            ImGui::Dummy(ImVec2(0, 0));
+            ImGui::SetCursorScreenPos(ImVec2(row.x, row.y + row_h));
+            ImGui::PopID();
+            ImGui::PopID();
+            ++visual_top_rows;
+
+            if (list_mutated) {
+                break;
+            }
+            if (expanded) {
+                std::string needle;
+                if (count > 12) {
+                    auto& filter_buf = state.m_group_filters[group_key];
+                    const float indent = scaled(tok::group_indent);
+                    const ImVec2 fpos = ImGui::GetCursorScreenPos();
+                    const float guide_x = std::floor(fpos.x + indent * 0.5f);
+                    const float bar_h = btn + scaled(tok::space_xs) * 2;
+                    ImGui::GetWindowDrawList()->AddRectFilled(
+                        ImVec2(guide_x, fpos.y), ImVec2(guide_x + scaled(tok::line), fpos.y + bar_h), color(p.m_border));
+                    ImGui::PushID(static_cast<int>(i));
+                    ImGui::PushID(group_key.c_str());
+                    if (drag && !drag->m_is_group) {
+                        ImGui::InvisibleButton("##filter_drop", ImVec2(list_w, bar_h));
+                        if (ImGui::BeginDragDropTarget()) {
+                            drop_zone_hovered = true;
+                            const main_ui_state_t::queue_drop_preview_t start_target{
+                                .m_insert_before = i,
+                                .m_in_group = true,
+                                .m_target_group_key = group_key,
+                                .m_target_group_title = group_title,
+                                .m_caption = std::format("В начало плейлиста «{}» (1-м внутрь блока)", group_title),
+                            };
+                            if (is_noop_drop(i, true, group_key)) {
+                                next_drop.reset();
+                            } else {
+                                next_drop = start_target;
+                            }
+                            if (ImGui::AcceptDragDropPayload("PH_QUEUE_ITEM", k_accept_flags)) {
+                                apply_drop(start_target);
+                            }
+                            ImGui::EndDragDropTarget();
+                        }
+                    }
+                    ImGui::SetCursorScreenPos(ImVec2(fpos.x + indent, fpos.y + scaled(tok::space_xs)));
+                    ImGui::SetNextItemWidth(std::max(1.0f, list_w - indent - scaled(tok::space_sm)));
+                    ImGui::InputTextWithHint("##group_filter", "Поиск в блоке…", filter_buf.data(), filter_buf.size());
+                    ImGui::PopID();
+                    ImGui::PopID();
+                    ImGui::SetCursorScreenPos(ImVec2(fpos.x, fpos.y + bar_h));
+                    ImGui::Dummy(ImVec2(0, 0));
+                    ImGui::SetCursorScreenPos(ImVec2(fpos.x, fpos.y + bar_h));
+                    needle = str::to_lower_utf8(str::trim(filter_buf.data()));
+                }
+                const bool group_has_slot =
+                    active_preview && active_preview->m_in_group && active_preview->m_target_group_key == group_key;
+                bool sub_slot_drawn = false;
+                size_t shown = 0;
+                for (size_t j = i; j < end && !list_mutated; ++j) {
+                    if (!needle.empty()) {
+                        const std::string hay = str::to_lower_utf8(
+                            std::format("{} {} {}", j - i + 1, items[j].m_title, items[j].m_author));
+                        if (hay.find(needle) == std::string::npos) {
+                            continue;
+                        }
+                    }
+                    if (group_has_slot && !sub_slot_drawn && j >= active_preview->m_insert_before) {
+                        draw_drop_preview_zone(*active_preview, distinct_thumbs);
+                        sub_slot_drawn = true;
+                        ++shown;
+                        if (list_mutated) {
+                            break;
+                        }
+                    }
+                    draw_queue_item(j, true, group_key, group_title, j - i, distinct_thumbs, shown > 0);
+                    ++shown;
+                }
+                if (group_has_slot && !sub_slot_drawn && !list_mutated) {
+                    draw_drop_preview_zone(*active_preview, distinct_thumbs);
+                    sub_slot_drawn = true;
+                }
+                if (!needle.empty() && shown == 0 && !list_mutated) {
+                    const float indent = scaled(tok::group_indent);
+                    const ImVec2 epos = ImGui::GetCursorScreenPos();
+                    ImGui::SetCursorScreenPos(ImVec2(epos.x + indent + scaled(tok::space_sm), epos.y + scaled(tok::space_xs)));
+                    text_meta("В этом блоке ничего не найдено");
+                }
+
+                // Явное «дно плейлиста» ВНУТРИ рамки раскрытого блока: вставка последним номером именно в плейлист.
+                if (!list_mutated && drag && !drag->m_is_group && !is_noop_drop(end, true, group_key)) {
+                    ImGui::PushID(static_cast<int>(i));
+                    ImGui::PushID("##group_bottom_inside");
+                    const float indent = scaled(tok::group_indent);
+                    const ImVec2 ipos = ImGui::GetCursorScreenPos();
+                    const float strip_h = btn;
+                    ImGui::InvisibleButton("##inside_end_hit", ImVec2(list_w, strip_h));
+                    bool inside_active = false;
+                    if (ImGui::BeginDragDropTarget()) {
+                        drop_zone_hovered = true;
+                        inside_active = true;
+                        const main_ui_state_t::queue_drop_preview_t end_inside_target{
+                            .m_insert_before = end,
+                            .m_in_group = true,
+                            .m_target_group_key = group_key,
+                            .m_target_group_title = group_title,
+                            .m_caption = std::format("В конец плейлиста «{}» (внутрь блока)", group_title),
+                        };
+                        next_drop = end_inside_target;
+                        if (ImGui::AcceptDragDropPayload("PH_QUEUE_ITEM", k_accept_flags)) {
+                            apply_drop(end_inside_target);
+                        }
+                        ImGui::EndDragDropTarget();
+                    }
+                    ImDrawList* gdl = ImGui::GetWindowDrawList();
+                    const float guide_x = std::floor(ipos.x + indent * 0.5f);
+                    const float mid_y = std::floor(ipos.y + strip_h * 0.5f);
+                    gdl->AddRectFilled(ImVec2(guide_x, ipos.y), ImVec2(guide_x + scaled(tok::line), mid_y + scaled(tok::line)),
+                                       color(p.m_border));
+                    gdl->AddRectFilled(ImVec2(guide_x, mid_y), ImVec2(ipos.x + indent, mid_y + scaled(tok::line)),
+                                       color(p.m_border));
+                    const ImVec2 bmin(ipos.x + indent, ipos.y + scaled(tok::space_hair));
+                    const ImVec2 bmax(ipos.x + list_w - scaled(tok::space_xs), ipos.y + strip_h - scaled(tok::space_hair));
+                    gdl->AddRectFilled(bmin, bmax, color(p.m_elevated, inside_active ? 0.90f : 0.45f), scaled(tok::radius_sm));
+                    draw_dashed_rect(gdl, bmin, bmax,
+                                     color(inside_active ? p.m_text : p.m_text_dim, inside_active ? 0.80f : 0.40f),
+                                     scaled(tok::line), scaled(tok::drop_dash), scaled(tok::drop_gap));
+                    const std::string ilabel = std::format("+ В конец плейлиста «{}» (внутрь)", group_title);
+                    push_role(text_role_t::meta);
+                    ImGui::PushStyleColor(ImGuiCol_Text, inside_active ? p.m_text : p.m_text_dim);
+                    const float text_y = std::floor(ipos.y + (strip_h - ImGui::GetTextLineHeight()) * 0.5f);
+                    ImGui::RenderTextEllipsis(gdl, ImVec2(bmin.x + scaled(tok::space_sm), text_y),
+                                              ImVec2(bmax.x - scaled(tok::space_sm), text_y + ImGui::GetTextLineHeight()),
+                                              bmax.x - scaled(tok::space_sm), ilabel.c_str(), nullptr, nullptr);
+                    ImGui::PopStyleColor();
+                    ImGui::PopFont();
+                    ImGui::SetCursorScreenPos(ImVec2(ipos.x, ipos.y + strip_h));
+                    ImGui::Dummy(ImVec2(0, 0));
+                    ImGui::SetCursorScreenPos(ImVec2(ipos.x, ipos.y + strip_h));
+                    ImGui::PopID();
+                    ImGui::PopID();
+                }
+
+                // Общая рамка вокруг всего раскрытого плейлиста наглядно отделяет «внутри блока» от «после блока».
+                if (!list_mutated) {
+                    const float pad_bottom = scaled(tok::space_xs);
+                    const ImVec2 end_pos = ImGui::GetCursorScreenPos();
+                    ImGui::GetWindowDrawList()->AddRect(row, ImVec2(row.x + list_w, end_pos.y + pad_bottom * 0.5f),
+                                                        color(p.m_border), scaled(tok::radius_md));
+                    ImGui::SetCursorScreenPos(ImVec2(end_pos.x, end_pos.y + pad_bottom));
+                    ImGui::Dummy(ImVec2(0, 0));
+                    ImGui::SetCursorScreenPos(ImVec2(end_pos.x, end_pos.y + pad_bottom));
+                }
+
+                // Отдельная зона СНАРУЖИ под рамкой раскрытого плейлиста: ставит видео/блок строго ПОСЛЕ плейлиста.
+                if (!list_mutated && drag && !is_noop_drop(end, false, {})) {
+                    ImGui::PushID(static_cast<int>(i));
+                    ImGui::PushID("##group_after_outside");
+                    const ImVec2 opos = ImGui::GetCursorScreenPos();
+                    const float strip_h = btn;
+                    ImGui::InvisibleButton("##outside_after_hit", ImVec2(list_w, strip_h));
+                    bool outside_active = false;
+                    if (ImGui::BeginDragDropTarget()) {
+                        drop_zone_hovered = true;
+                        outside_active = true;
+                        const bool leaving = !drag->m_is_group && drag->m_in_block;
+                        const main_ui_state_t::queue_drop_preview_t after_outside_target{
+                            .m_insert_before = end,
+                            .m_in_group = false,
+                            .m_target_group_key = {},
+                            .m_target_group_title = {},
+                            .m_caption = leaving
+                                             ? std::format("Вынесется после плейлиста «{}» (отдельным видео)", group_title)
+                                             : std::format("Отдельно (вне блока) — после плейлиста «{}»", group_title),
+                        };
+                        next_drop = after_outside_target;
+                        if (ImGui::AcceptDragDropPayload("PH_QUEUE_ITEM", k_accept_flags) ||
+                            ImGui::AcceptDragDropPayload("PH_QUEUE_GROUP", k_accept_flags)) {
+                            apply_drop(after_outside_target);
+                        }
+                        ImGui::EndDragDropTarget();
+                    }
+                    ImDrawList* odl = ImGui::GetWindowDrawList();
+                    const ImVec2 omin(opos.x, opos.y + scaled(tok::space_hair));
+                    const ImVec2 omax(opos.x + list_w, opos.y + strip_h - scaled(tok::space_hair));
+                    odl->AddRectFilled(omin, omax, color(p.m_elevated, outside_active ? 0.90f : 0.38f), scaled(tok::radius_sm));
+                    draw_dashed_rect(odl, omin, omax,
+                                     color(outside_active ? p.m_text : p.m_text_dim, outside_active ? 0.80f : 0.38f),
+                                     scaled(tok::line), scaled(tok::drop_dash), scaled(tok::drop_gap));
+                    const std::string olabel = (!drag->m_is_group && drag->m_group_key == group_key)
+                                                   ? std::format("Вынести после плейлиста «{}» (отдельно)", group_title)
+                                                   : std::format("После плейлиста «{}» — отдельным видео вне блока", group_title);
+                    push_role(text_role_t::meta);
+                    ImGui::PushStyleColor(ImGuiCol_Text, outside_active ? p.m_text : p.m_text_dim);
+                    const float text_y = std::floor(opos.y + (strip_h - ImGui::GetTextLineHeight()) * 0.5f);
+                    ImGui::RenderTextEllipsis(odl, ImVec2(omin.x + scaled(tok::space_sm), text_y),
+                                              ImVec2(omax.x - scaled(tok::space_sm), text_y + ImGui::GetTextLineHeight()),
+                                              omax.x - scaled(tok::space_sm), olabel.c_str(), nullptr, nullptr);
+                    ImGui::PopStyleColor();
+                    ImGui::PopFont();
+                    ImGui::SetCursorScreenPos(ImVec2(opos.x, opos.y + strip_h));
+                    ImGui::Dummy(ImVec2(0, 0));
+                    ImGui::SetCursorScreenPos(ImVec2(opos.x, opos.y + strip_h));
+                    ImGui::PopID();
+                    ImGui::PopID();
+                }
+            }
+            i = end;
+        } else {
+            draw_queue_item(i, false, {}, {}, 0, true, visual_top_rows > 0);
+            ++visual_top_rows;
+            ++i;
+        }
     }
+
+    if (!list_mutated && active_preview && !active_preview->m_in_group && !top_slot_drawn) {
+        draw_drop_preview_zone(*active_preview, true);
+        top_slot_drawn = true;
+    }
+
+    // Свободное место под списком (в самом конце очереди — всегда вне любого плейлиста).
+    if (!list_mutated && drag && !items.empty()) {
+        const bool detach_end = !drag->m_is_group && drag->m_in_block;
+        if (!is_noop_drop(items.size(), false, {})) {
+            const float tail_h = std::max(row_h, ImGui::GetContentRegionAvail().y);
+            const ImVec2 bpos = ImGui::GetCursorScreenPos();
+            ImGui::InvisibleButton("##bottom_drop_tail", ImVec2(list_w, tail_h));
+            if (ImGui::BeginDragDropTarget()) {
+                drop_zone_hovered = true;
+                const main_ui_state_t::queue_drop_preview_t tail_target{
+                    .m_insert_before = items.size(),
+                    .m_in_group = false,
+                    .m_target_group_key = {},
+                    .m_target_group_title = {},
+                    .m_caption = detach_end ? "Вынесется из плейлиста — в самый конец очереди (отдельно)"
+                                            : "Встанет последним — в конец очереди",
+                };
+                next_drop = tail_target;
+                if (ImGui::AcceptDragDropPayload("PH_QUEUE_ITEM", k_accept_flags) ||
+                    ImGui::AcceptDragDropPayload("PH_QUEUE_GROUP", k_accept_flags)) {
+                    apply_drop(tail_target);
+                }
+                ImGui::EndDragDropTarget();
+            }
+            if (!top_slot_drawn) {
+                const float hint_h = std::min(tail_h, subrow_h);
+                const float inset_y = scaled(tok::space_hair);
+                const ImVec2 hmin(bpos.x, bpos.y + inset_y);
+                const ImVec2 hmax(bpos.x + list_w, bpos.y + hint_h - inset_y);
+                ImDrawList* bdl = ImGui::GetWindowDrawList();
+                bdl->AddRectFilled(hmin, hmax, color(p.m_elevated, 0.35f), scaled(tok::radius_md));
+                draw_dashed_rect(bdl, hmin, hmax, color(p.m_text_dim, 0.35f), scaled(tok::line),
+                                 scaled(tok::drop_dash), scaled(tok::drop_gap));
+                const char* blabel = detach_end ? "Вынести из плейлиста в конец очереди (отдельно)" : "Поставить в конец очереди";
+                push_role(text_role_t::meta);
+                const float btw = text_w(blabel);
+                bdl->AddText(ImVec2(std::max(hmin.x + scaled(tok::space_sm), std::floor(hmin.x + (list_w - btw) * 0.5f)),
+                                    std::floor(bpos.y + (hint_h - ImGui::GetTextLineHeight()) * 0.5f)),
+                             color(p.m_text_dim), blabel);
+                ImGui::PopFont();
+            }
+        }
+    }
+
     ImGui::EndChild();
+
+    if (!drag || list_mutated) {
+        state.m_queue_drop.reset();
+    } else if (drop_zone_hovered) {
+        state.m_queue_drop = std::move(next_drop);
+    } else if (!ImGui::IsMouseHoveringRect(queue_area_min, list_max, false)) {
+        state.m_queue_drop.reset();
+    }
 }
 
 // Список результатов поиска или истории: кнопка «В конец очереди» (если хватает места) и меню.
@@ -2767,7 +3881,7 @@ void draw_tab_strip(app_t& app, main_ui_state_t& state, float width) {
     ImGui::SetCursorScreenPos(ImVec2(origin.x, bottom + scaled(tok::line)));
 }
 
-void draw_sidebar(app_t& app, main_ui_state_t& state, ImVec2 size) {
+void draw_sidebar(app_t& app, main_ui_state_t& state, window_requests_t& requests, ImVec2 size) {
     if (state.m_tab == sidebar_tab_t::chat && !app.chat().active()) {
         state.m_tab = sidebar_tab_t::queue;
     }
@@ -2784,7 +3898,7 @@ void draw_sidebar(app_t& app, main_ui_state_t& state, ImVec2 size) {
                       ImGuiWindowFlags_NoBackground | (own_list ? ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse : 0));
     ImGui::PopStyleVar();
     switch (state.m_tab) {
-    case sidebar_tab_t::queue: draw_queue_tab(app, state); break;
+    case sidebar_tab_t::queue: draw_queue_tab(app, state, requests); break;
     case sidebar_tab_t::search: draw_search_tab(app, state); break;
     case sidebar_tab_t::history: draw_history_tab(app, state); break;
     case sidebar_tab_t::members: draw_members_tab(app, state); break;
@@ -3157,7 +4271,7 @@ void draw_watch_controls(app_t& app, main_ui_state_t& state, window_requests_t& 
 
 // Очередь под плеером в широком режиме: заголовок «Очередь · N» сворачивает и раскрывает панель,
 // раскрытая панель — та же вкладка очереди, что и в боковой панели (те же действия и права).
-void draw_wide_queue(app_t& app, main_ui_state_t& state, ImVec2 size) {
+void draw_wide_queue(app_t& app, main_ui_state_t& state, window_requests_t& requests, ImVec2 size) {
     const palette_t& p = palette();
     auto& layout = state.m_watch;
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
@@ -3193,7 +4307,7 @@ void draw_wide_queue(app_t& app, main_ui_state_t& state, ImVec2 size) {
         ImGui::BeginChild("##wide_queue_body", ImVec2(0, 0), ImGuiChildFlags_AlwaysUseWindowPadding,
                           ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
         ImGui::PopStyleVar();
-        draw_queue_tab(app, state);
+        draw_queue_tab(app, state, requests);
         ImGui::EndChild();
     }
     ImGui::EndChild();
@@ -3233,7 +4347,7 @@ void draw_watch_wide(app_t& app, main_ui_state_t& state, const video_frame_t& fr
     draw_watch_controls(app, state, requests, width, controls_block - gap, show_meta);
     ImGui::SetCursorPosY(ImGui::GetCursorPosY() - ImGui::GetStyle().ItemSpacing.y + gap);
     const bool was_open = layout.m_queue_open;
-    draw_wide_queue(app, state, ImVec2(width, queue_h));
+    draw_wide_queue(app, state, requests, ImVec2(width, queue_h));
     if (layout.m_queue_open && !was_open) {
         ImGui::SetScrollHereY(1.0f); // раскрытая очередь — в поле зрения, даже если область прокручивается
     }
@@ -3260,7 +4374,7 @@ void draw_watch_section(app_t& app, main_ui_state_t& state, const video_frame_t&
     draw_watch_controls(app, state, requests, left_w, body.y - video_h - scaled(tok::space_sm), true);
     ImGui::EndGroup();
     ImGui::SameLine(0, gap);
-    draw_sidebar(app, state, ImVec2(sidebar_w, body.y));
+    draw_sidebar(app, state, requests, ImVec2(sidebar_w, body.y));
 }
 
 // «Эфиры»: ряд над сценой (раскладка, «В эфире · N» со списком эфиров поверх сцены, общее видео, свой

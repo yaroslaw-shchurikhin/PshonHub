@@ -17,6 +17,8 @@ struct media_item_t {
     double m_duration = 0.0; // секунды, 0 — неизвестно
     bool m_is_live = false;
     std::string m_added_by;  // id участника
+    std::string m_group_id;    // общий id плейлиста/сериала для сворачивания в блок очереди
+    std::string m_group_title; // название плейлиста/сериала (заголовок блока)
 
     bool operator==(const media_item_t&) const = default;
 };

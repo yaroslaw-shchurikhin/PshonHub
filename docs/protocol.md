@@ -40,7 +40,7 @@
 | `seek` | `item`, `pos` или `edge`: true | перемотка; эфир — только с расширением `live_seek` (`edge` — «К эфиру» для всех) |
 | `set_rate` | `item`, `rate` (0.25…4) | общая скорость |
 | `item_ended` | `item` | отчёт о конце элемента (сервер проверяет правдоподобие) |
-| `queue_add` | `items`: [media_item], `mode` (`end`/`next`/`play`) | добавление; право `queue` |
+| `queue_add` | `items`: [media_item], `mode` (`end`/`next`/`play`) | добавление; право `queue`. Необязательные поля `media_item`: `group_id` (≤ 512 Б) и `group_title` (≤ 300 Б) объединяют подряд идущие элементы плейлиста/сериала в сворачиваемый блок очереди |
 | `queue_remove` | `item` | удаление |
 | `queue_move` | `item`, `index` | перестановка |
 | `queue_play` | `item` | включить элемент; права `queue` и `control` |

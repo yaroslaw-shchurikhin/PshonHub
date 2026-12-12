@@ -89,9 +89,11 @@ int main(int argc, char** argv) {
     std::printf("js runtime: %s %s %s\n", js_status.m_name.c_str(), js_status.m_working ? "ok" : "MISSING",
                 js_status.m_version.c_str());
 
+    net::net_thread_t net;
+    net::http_client_t http(net.io());
     auto ytdlp = std::make_shared<tools::ytdlp_t>([&deps] { return deps.ytdlp_config(); });
     media::source_registry_t registry;
-    app::register_sources(registry, ytdlp);
+    app::register_sources(registry, ytdlp, &http);
     media::source_t* source = registry.match(url);
     if (!source) {
         std::fprintf(stderr, "no source accepts this input\n");
@@ -118,8 +120,6 @@ int main(int argc, char** argv) {
         std::printf("chat provider: %.*s\n", static_cast<int>(provider->display_name().size()),
                     provider->display_name().data());
 
-        net::net_thread_t net;
-        net::http_client_t http(net.io());
         std::atomic<bool> ever_connected{false};
         std::atomic<bool> failed{false};
         std::atomic<bool> ended{false};
@@ -244,7 +244,6 @@ int main(int argc, char** argv) {
         std::printf("  %s: itag %s, %s\n", kind, itag.c_str(), hls ? "HLS" : "direct");
     }
 
-    net::net_thread_t net;
     std::unique_ptr<net::http_socks_bridge_t> bridge;
     std::string http_proxy;
     if (proxy && request->m_use_proxy) {

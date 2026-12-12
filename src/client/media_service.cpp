@@ -104,6 +104,22 @@ std::shared_ptr<cancel_source_t> media_service_t::skip_segments(media_item_t ite
         std::move(callback));
 }
 
+std::shared_ptr<cancel_source_t> media_service_t::resolve_thumbnail(media_item_t item, thumbnail_callback_t callback) {
+    using result_type = result_t<std::string>;
+    media::source_t* source = m_registry.find(item.m_source);
+    if (!source || !source->info().m_caps.has(media::capability_t::lazy_thumbnail)) {
+        callback(std::string{});
+        return std::make_shared<cancel_source_t>();
+    }
+    auto ctx = m_context_factory(*source);
+    return run<result_type>(
+        [source, item = std::move(item), ctx](const cancel_token_t& token) mutable -> result_type {
+            ctx.m_cancel = token;
+            return source->resolve_thumbnail(item, ctx);
+        },
+        std::move(callback));
+}
+
 std::shared_ptr<cancel_source_t> media_service_t::search(std::string source_id, std::string query, size_t limit,
                                                          items_callback_t callback) {
     using result_type = result_t<std::vector<media_item_t>>;

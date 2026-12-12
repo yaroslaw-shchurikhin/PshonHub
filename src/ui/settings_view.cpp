@@ -332,7 +332,7 @@ void tab_network(app_t& app, main_ui_state_t& state) {
     section_title("Через прокси идут");
     for (auto* source : app.media().registry().with(media::capability_t::network)) {
         const auto& id = source->info().m_id;
-        bool on = !s.m_proxy_for_source.contains(id) || s.m_proxy_for_source[id];
+        bool on = s.proxy_source_enabled(id);
         if (setting_toggle(("##proxy_src_" + id).c_str(), source->info().m_display_name.c_str(), &on)) {
             s.m_proxy_for_source[id] = on;
         }
