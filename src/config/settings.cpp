@@ -73,6 +73,8 @@ std::string serialize(const settings_t& s) {
         {"ui_scale", s.m_ui_scale},
         {"server_url", s.m_server_url},
         {"recent_rooms", recent},
+        {"auto_rejoin_room", s.m_auto_rejoin_room},
+        {"rejoin_last_room", s.m_rejoin_last_room},
         {"volume", s.m_volume},
         {"muted", s.m_muted},
         {"max_height", s.m_max_height},
@@ -120,6 +122,8 @@ std::string serialize(const settings_t& s) {
         {"update_download_automatically", s.m_update_download_automatically},
         {"notify_room_activity", s.m_notify_room_activity},
         {"notify_in_fullscreen", s.m_notify_in_fullscreen},
+        {"notify_sounds", s.m_notify_sounds},
+        {"notify_volume", s.m_notify_volume},
     };
     return j.dump(2);
 }
@@ -138,6 +142,9 @@ settings_t deserialize(std::string_view text) {
     s.m_theme = theme == "light" ? theme_t::light : theme_t::dark;
     read(j, "notify_room_activity", s.m_notify_room_activity);
     read(j, "notify_in_fullscreen", s.m_notify_in_fullscreen);
+    read(j, "notify_sounds", s.m_notify_sounds);
+    read(j, "notify_volume", s.m_notify_volume);
+    s.m_notify_volume = std::clamp(s.m_notify_volume, 0, 100);
     read(j, "ui_scale", s.m_ui_scale);
     s.m_ui_scale = std::clamp(s.m_ui_scale, 0.0f, 4.0f);
     read(j, "server_url", s.m_server_url);
@@ -157,6 +164,8 @@ settings_t deserialize(std::string_view text) {
             }
         }
     }
+    read(j, "auto_rejoin_room", s.m_auto_rejoin_room);
+    read(j, "rejoin_last_room", s.m_rejoin_last_room);
     read(j, "volume", s.m_volume);
     s.m_volume = std::clamp(s.m_volume, 0.0, 130.0);
     read(j, "muted", s.m_muted);

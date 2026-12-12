@@ -161,3 +161,69 @@ TEST_CASE("pip keeps main window visible by default and migrates v1 settings") {
     CHECK(config::deserialize(config::serialize(s)).m_pip_hide_main);
     CHECK_FALSE(config::deserialize(R"({"version":2,"pip_hide_main":"yes"})").m_pip_hide_main);
 }
+
+TEST_CASE("auto-rejoin room setting defaults, round trip and target selection") {
+    const config::settings_t defaults;
+    CHECK_FALSE(defaults.m_auto_rejoin_room);
+    CHECK_FALSE(defaults.m_rejoin_last_room);
+    CHECK(defaults.auto_rejoin_target() == nullptr);
+
+    config::settings_t s;
+    s.m_auto_rejoin_room = true;
+    s.m_rejoin_last_room = true;
+    s.m_recent_rooms.push_back({"wss://watch.example.com/ws", "abc123", "Room", "m1", "tok"});
+    const auto restored = config::deserialize(config::serialize(s));
+    CHECK(restored.m_auto_rejoin_room);
+    CHECK(restored.m_rejoin_last_room);
+    REQUIRE(restored.auto_rejoin_target() != nullptr);
+    CHECK(restored.auto_rejoin_target()->m_server == "wss://watch.example.com/ws");
+    CHECK(restored.auto_rejoin_target()->m_room == "abc123");
+
+    config::settings_t disabled = restored;
+    disabled.m_auto_rejoin_room = false;
+    CHECK(disabled.auto_rejoin_target() == nullptr);
+
+    config::settings_t left = restored;
+    left.m_rejoin_last_room = false;
+    CHECK(left.auto_rejoin_target() == nullptr);
+
+    config::settings_t empty = restored;
+    empty.m_recent_rooms.clear();
+    CHECK(empty.auto_rejoin_target() == nullptr);
+
+    config::settings_t no_server = restored;
+    no_server.m_recent_rooms[0].m_server.clear();
+    CHECK(no_server.auto_rejoin_target() == nullptr);
+
+    const auto old_file = config::deserialize(R"({"version":2,"volume":50})");
+    CHECK_FALSE(old_file.m_auto_rejoin_room);
+    CHECK_FALSE(old_file.m_rejoin_last_room);
+
+    const auto broken = config::deserialize(R"({"auto_rejoin_room":"yes","rejoin_last_room":1})");
+    CHECK_FALSE(broken.m_auto_rejoin_room);
+    CHECK_FALSE(broken.m_rejoin_last_room);
+}
+
+TEST_CASE("notification sound settings defaults, round trip, clamping and old files") {
+    const config::settings_t defaults;
+    CHECK(defaults.m_notify_sounds);
+    CHECK(defaults.m_notify_volume == 70);
+
+    config::settings_t s;
+    s.m_notify_sounds = false;
+    s.m_notify_volume = 35;
+    const auto restored = config::deserialize(config::serialize(s));
+    CHECK_FALSE(restored.m_notify_sounds);
+    CHECK(restored.m_notify_volume == 35);
+
+    CHECK(config::deserialize(R"({"notify_volume":-10})").m_notify_volume == 0);
+    CHECK(config::deserialize(R"({"notify_volume":150})").m_notify_volume == 100);
+
+    const auto old_file = config::deserialize(R"({"version":2,"volume":50})");
+    CHECK(old_file.m_notify_sounds);
+    CHECK(old_file.m_notify_volume == 70);
+
+    const auto broken = config::deserialize(R"({"notify_sounds":"yes","notify_volume":"loud"})");
+    CHECK(broken.m_notify_sounds);
+    CHECK(broken.m_notify_volume == 70);
+}

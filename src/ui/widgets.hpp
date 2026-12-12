@@ -18,7 +18,7 @@ enum class icon_t {
     users, link, plus, close, trash, copy, refresh, live, lock, crown, chevron_down, expand_main, drag, play_next,
     info, warning, repeat, repeat_one, shuffle, history, sliders, ellipsis, log_out, alert, chevron_right, wide,
     layout_grid, layout_focus, make_main, film, move, resize, detach, pin, return_to_room, eye, eye_off,
-    chat, shield, star,
+    chat, shield, star, clock,
     count_
 };
 
@@ -46,6 +46,7 @@ struct icon_text_button_options_t {
     const char* m_disabled_tooltip = nullptr;
     bool m_active = false;            // выбранное состояние: подложка с оттенком акцента и акцентная иконка
     bool m_primary = false;           // основное действие: акцентная заливка
+    bool m_secondary = false;         // второстепенное действие: нейтральная серая подложка
     bool m_live = false;              // идёт свой эфир: подложка с оттенком m_danger
     bool m_dot = false;               // точка эфира перед подписью
     bool m_chevron = false;           // стрелка вниз после подписи: кнопка открывает список

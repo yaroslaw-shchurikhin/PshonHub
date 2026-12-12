@@ -660,3 +660,23 @@
 | Протокол и сервер: опциональные поля `room_summary_t` (`playback_state`, `queue_size`, `persistent`, `member_names`, `streams`), сохранена совместимость с `k_protocol_version = 1` | ✅ | `server_tests` (`test_codec.cpp`, `test_room_service.cpp`) |
 | Прямое переключение комнат в клиенте: сброс контроллера воспроизведения при совпадении `item_id`, локальное закрытие эфиров/просмотров прошлой комнаты, обновление списка | ✅ | `client_tests` (`test_integration.cpp` «direct room switch reloads playback even when item id matches») |
 | Поповер в шапке (`Ctrl/Cmd+K`): поиск, статус воспроизведения и эфиров, имена участников, inline-пароль, недавние на сервере, вход по ID и создание комнаты | ✅ | `pshonhub --selftest` (локальный и `--selftest-server` против многокомнатного `pshonhub-server`: `00-lobby.png`, `01-main-playing.png`, `30-room-switcher.png`) |
+
+## Звуки уведомлений, вход участника и автовход в комнату (1.3.1)
+
+Развитие [ADR 0033](adr/0033-room-activity-notifications-and-streams-hub.md) и восстановления сеанса ([sync.md](sync.md)).
+
+| Область | Состояние | Проверка |
+|---|---|---|
+| Детектор `room_activity_t`: событие `member_joined` (без браузерных компаньонов, переключения комнат и кратковременных переподключений) | ✅ | `client_tests` (`test_room_activity.cpp`) |
+| Звуки уведомлений (`ui::sound_player_t` поверх SDL3 Audio, ресурсы `assets/sounds/` и упаковка во всех `scripts/package-*.sh`) | 🟡 | сборка и вёрстка настроек проверены (`pshonhub --selftest`, `04a-settings-general.png`); воспроизведение звука вживую на macOS/Windows и проверка пакетов в CI — по тегу |
+| Настройка «Автовход в последнюю комнату» (`m_auto_rejoin_room`, `m_rejoin_last_room`) и «Настройки → Общие» | ✅ | `client_tests` (`test_config.cpp`) и `pshonhub --selftest` (`04a-settings-general.png`) |
+
+## Создание постоянных и временных комнат из интерфейса (1.3.2)
+
+Развитие постоянных комнат и быстрого переключения комнат (1.3.0): постоянные комнаты можно создавать прямо из клиента с сохранением состояния на сервере, а рядом остаётся кнопка для временных комнат.
+
+| Область | Состояние | Проверка |
+|---|---|---|
+| Протокол и сервер: расширение `persistent_rooms`, поле `persistent` в `create_room`, лимит `m_max_persistent_rooms` (`--max-persistent-rooms`) и загрузка динамических комнат из `<data_dir>/rooms/*.state.json` | ✅ | `server_tests` (`test_room_service.cpp`) и `client_tests` (`test_background.cpp`) |
+| Клиент и UI: `create_room_options_t::m_persistent`, серая кнопка «Временная» и оранжевая «Создать комнату» в поповере комнат (вариант 1) и на экране лобби | ✅ | `pshonhub --selftest` (`00-lobby.png`), вёрстка поповера проверена по раскладке кода |
+

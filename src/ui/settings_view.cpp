@@ -119,14 +119,36 @@ void tab_general(app_t& app, window_requests_t& requests) {
         app.room().set_name(s.m_display_name);
     }
     section_gap();
+    section_title("Запуск");
+    if (setting_toggle("##auto_rejoin_room", "Автовход в последнюю комнату", &s.m_auto_rejoin_room,
+                       "Автоматически возвращаться в комнату при запуске, если перед закрытием приложения вы из неё не вышли.")) {
+        app.save_settings();
+    }
+    section_gap();
     section_title("Уведомления");
-    setting_toggle("##notify_room_activity", "Уведомлять о новых эфирах и видео в другой вкладке",
+    setting_toggle("##notify_room_activity", "Уведомлять о событиях в комнате",
                    &s.m_notify_room_activity,
-                   "Показывать интерактивную карточку, когда кто-то начал эфир или включил видео в комнате.");
+                   "Показывать карточку, когда кто-то вошёл в комнату, начал эфир или включил видео в другой вкладке.");
     ImGui::BeginDisabled(!s.m_notify_room_activity);
     setting_toggle("##notify_in_fullscreen", "Показывать компактные уведомления в полноэкранном режиме",
                    &s.m_notify_in_fullscreen,
                    "В полноэкранном режиме уведомления сжимаются до одной строки поверх видео и не забирают фокус.");
+    setting_toggle("##notify_sounds", "Звук уведомлений", &s.m_notify_sounds,
+                   "Короткий сигнал при входе участника, начале эфира или запуске видео.");
+    ImGui::BeginDisabled(!s.m_notify_sounds);
+    field_label("Громкость уведомлений");
+    field_width(tok::field_lg);
+    if (ImGui::SliderInt("##notify_volume", &s.m_notify_volume, 0, 100, "%d%%")) {
+        app.apply_notification_volume();
+    }
+    if (ImGui::IsItemDeactivatedAfterEdit() && s.m_notify_volume > 0) {
+        app.preview_notification_sound();
+    }
+    ImGui::SameLine(0, scaled(tok::space_sm));
+    if (ImGui::Button("Проверить")) {
+        app.preview_notification_sound();
+    }
+    ImGui::EndDisabled();
     ImGui::EndDisabled();
 }
 

@@ -13,12 +13,13 @@ namespace ph::client {
 enum class room_activity_kind_t {
     stream_started, // другой участник начал трансляцию
     watch_started,  // в «Смотреть вместе» включили новое видео или сняли паузу после простоя
+    member_joined,  // другой участник вошёл в комнату
 };
 
 struct room_activity_event_t {
     room_activity_kind_t m_kind = room_activity_kind_t::stream_started;
     std::string m_stream_id; // для stream_started
-    std::string m_actor;     // имя автора эфира (для stream_started)
+    std::string m_actor;     // имя автора эфира или вошедшего участника
     std::string m_title;     // название эфира или видео
     bool m_is_live = false;  // для watch_started: прямой эфир площадки
 };
@@ -61,6 +62,7 @@ private:
     int64_t m_paused_since_ms = 0;
     int64_t m_local_watch_action_ms = -100000;
     std::set<std::string> m_stream_ids;
+    std::set<std::string> m_member_ids;
     bool m_unseen_watch = false;
     bool m_unseen_streams = false;
 };

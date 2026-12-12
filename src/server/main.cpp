@@ -27,6 +27,7 @@ void print_usage() {
         "  --data-dir <dir>       каталог данных: изображения фонов (по умолчанию ./data, env PSHONHUB_DATA_DIR)\n"
         "  --room <id>:<название> постоянная комната (можно несколько раз), например abc123:Кино\n"
         "  --max-rooms <n>        лимит комнат (по умолчанию 1000)\n"
+        "  --max-persistent-rooms <n> лимит постоянных комнат (по умолчанию 100)\n"
         "  --max-members <n>      лимит участников комнаты (по умолчанию 50)\n"
         "  --stun-port <n>        UDP-порт STUN для трансляций (по умолчанию = --port; 0 — выключить,\n"
         "                         env PSHONHUB_STUN_PORT)\n"
@@ -115,6 +116,8 @@ int main(int argc, char** argv) {
             config.m_service.m_persistent_rooms.push_back(*room);
         } else if (arg == "--max-rooms") {
             ok = parse_number(next(), config.m_service.m_max_rooms);
+        } else if (arg == "--max-persistent-rooms") {
+            ok = parse_number(next(), config.m_service.m_max_persistent_rooms);
         } else if (arg == "--max-members") {
             ok = parse_number(next(), config.m_service.m_max_members_per_room);
         } else if (arg == "--stun-port") {

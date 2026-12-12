@@ -53,6 +53,7 @@ void room_activity_t::reset() {
     m_paused_since_ms = 0;
     m_local_watch_action_ms = -100000;
     m_stream_ids.clear();
+    m_member_ids.clear();
     m_unseen_watch = false;
     m_unseen_streams = false;
 }
@@ -85,6 +86,12 @@ std::vector<room_activity_event_t> room_activity_t::update(const protocol::room_
         m_stream_ids.clear();
         for (const auto& s : streams) {
             m_stream_ids.insert(s.m_id);
+        }
+        m_member_ids.clear();
+        for (const auto& m : room.m_members) {
+            if (!m.m_companion) {
+                m_member_ids.insert(m.m_id);
+            }
         }
         m_unseen_watch = false;
         m_unseen_streams = false;
@@ -153,6 +160,24 @@ std::vector<room_activity_event_t> room_activity_t::update(const protocol::room_
 
     m_item_id = item_id;
     m_playing = playing;
+
+    // 3. Вход новых участников (без браузерных компаньонов и кратковременных переподключений).
+    std::set<std::string> next_members;
+    for (const auto& m : room.m_members) {
+        if (m.m_companion) {
+            continue;
+        }
+        next_members.insert(m.m_id);
+        if (m_member_ids.contains(m.m_id) || m.m_id == self_member_id || !m.m_connected) {
+            continue;
+        }
+        room_activity_event_t ev;
+        ev.m_kind = room_activity_kind_t::member_joined;
+        ev.m_actor = m.m_name.empty() ? "Участник" : m.m_name;
+        events.push_back(std::move(ev));
+    }
+    m_member_ids = std::move(next_members);
+
     return events;
 }
 
