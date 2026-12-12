@@ -6,6 +6,7 @@
 #include "protocol/types.hpp"
 #include "sync/clock_sync.hpp"
 
+#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -92,9 +93,11 @@ public:
     void item_ended(const std::string& item_id);
     void send_status(const protocol::member_status_t& status);
 
-    void queue_add(const std::vector<media_item_t>& items, std::string_view mode);
+    bool queue_add(const std::vector<media_item_t>& items, std::string_view mode);
     void queue_remove(const std::string& item_id);
-    void queue_move(const std::string& item_id, size_t index);
+    void queue_move(const std::string& item_id, size_t index, std::optional<std::string_view> group_id = {});
+    void defer_queue_edit(std::string item_id, std::optional<size_t> destination = {});
+    int64_t next_queue_edit_ms() const { return m_pending_edits.empty() ? 0 : m_next_edit_ms; }
     void queue_play(const std::string& item_id);
     void queue_next();
     void queue_clear();
@@ -173,6 +176,13 @@ private:
     void send_ping(int64_t now_us);
     void apply_snapshot(const protocol::room_snapshot_t& snapshot);
     void reset_room();
+
+    struct queue_edit_t {
+        std::string m_item_id;
+        std::optional<size_t> m_destination; // без позиции — удаление
+    };
+    std::deque<queue_edit_t> m_pending_edits;
+    int64_t m_next_edit_ms = 0;
 
     callbacks_t m_callbacks;
     transport_factory_t m_factory;

@@ -106,7 +106,7 @@ struct ws_client_t::impl_t : std::enable_shared_from_this<impl_t> {
             m_ws.set_option(websocket::stream_base::timeout::suggested(beast::role_type::client));
             m_ws.set_option(websocket::stream_base::decorator(
                 [](websocket::request_type& req) { req.set(beast::http::field::user_agent, "PshonHub/0.2"); }));
-            m_ws.read_message_max(protocol::limits::k_max_message_bytes * 16);
+            m_ws.read_message_max(protocol::limits::k_max_server_message_bytes);
             m_ws.text(true);
             beast::get_lowest_layer(m_ws).expires_after(k_connect_timeout);
             if (auto [ec] = co_await m_ws.async_handshake(host, target, use_nothrow); ec) {

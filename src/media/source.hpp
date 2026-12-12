@@ -193,6 +193,9 @@ public:
     // Быстрая проверка без сети: распознаёт ли модуль введённую строку.
     virtual bool accepts(std::string_view input) const = 0;
 
+    // Локатор может содержать контекст плейлиста, лишний при копировании одного видео.
+    virtual std::string item_url(const media_item_t& item) const { return item.m_locator; }
+
     // Строка пользователя -> элементы очереди (одно видео или содержимое плейлиста).
     virtual result_t<std::vector<media_item_t>> resolve_input(std::string_view input, const source_context_t& ctx) = 0;
 

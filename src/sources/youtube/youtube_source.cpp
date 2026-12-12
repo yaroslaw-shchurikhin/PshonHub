@@ -287,6 +287,11 @@ result_t<std::vector<media_item_t>> youtube_source_t::resolve_input(std::string_
     return items;
 }
 
+std::string youtube_source_t::item_url(const media_item_t& item) const {
+    const auto id = video_id(item.m_locator);
+    return id ? canonical_url(*id) : item.m_locator;
+}
+
 std::optional<media_item_t> youtube_source_t::quick_item(std::string_view input) const {
     if (const auto list = playlist_id(input); list && is_real_playlist(*list)) {
         return std::nullopt;

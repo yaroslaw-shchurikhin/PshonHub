@@ -396,27 +396,6 @@ void app_t::tick(int64_t now_us) {
             ++it;
         }
     }
-    if ((!m_pending_removes.empty() || !m_pending_moves.empty()) && now_ms >= m_next_queue_op_ms) {
-        if (!m_room->in_room() || !m_room->can_edit_queue()) {
-            m_pending_removes.clear();
-            m_pending_moves.clear();
-        } else {
-            constexpr size_t k_batch = 10;
-            size_t sent = 0;
-            while (sent < k_batch && !m_pending_removes.empty()) {
-                m_room->queue_remove(m_pending_removes.front());
-                m_pending_removes.pop_front();
-                ++sent;
-            }
-            while (sent < k_batch && !m_pending_moves.empty()) {
-                const auto [id, idx] = m_pending_moves.front();
-                m_pending_moves.pop_front();
-                m_room->queue_move(id, idx);
-                ++sent;
-            }
-            m_next_queue_op_ms = now_ms + 600;
-        }
-    }
 }
 
 int64_t app_t::next_wakeup_ms(int64_t now_us) const {
@@ -431,8 +410,8 @@ int64_t app_t::next_wakeup_ms(int64_t now_us) const {
     if (m_room->state() != client::connection_state_t::offline) {
         wake = std::min<int64_t>(wake, 500); // пинги и переподключение
     }
-    if (!m_pending_removes.empty() || !m_pending_moves.empty()) {
-        wake = std::min<int64_t>(wake, std::max<int64_t>(1, m_next_queue_op_ms - now_ms));
+    if (const auto next = m_room->next_queue_edit_ms()) {
+        wake = std::min<int64_t>(wake, std::max<int64_t>(1, next - now_ms));
     }
     for (const auto& t : m_toasts) {
         if (!t.m_hovered) {
@@ -543,6 +522,11 @@ void app_t::on_room_error(const std::string& code, const std::string& message) {
             m_room->join_room(m_pending_join->m_room, m_pending_join->m_password);
             m_pending_join.reset();
         }
+        return;
+    }
+    if (code == protocol::error_code::k_limit && message == "queue is full") {
+        const auto free_slots = protocol::limits::k_max_queue - m_room->room().m_queue.m_items.size();
+        notify(std::format("Недостаточно места в очереди. Свободных мест: {}", free_slots), toast_level_t::warning);
         return;
     }
     const std::string text = error_text(code, message);
@@ -730,7 +714,9 @@ bool app_t::add_external_link(std::string_view text) {
 // Элемент попадает в очередь сразу (ссылка и превью), а заголовок, автор и длительность
 // приходят следом сообщением queue_update: разбор видео через yt-dlp занимает секунды.
 void app_t::add_instantly(const std::string& input, media_item_t placeholder, std::string_view mode) {
-    m_room->queue_add({placeholder}, mode);
+    if (!m_room->queue_add({placeholder}, mode)) {
+        return;
+    }
     const uint64_t id = m_next_add++;
     auto cancel = m_media->resolve_input(input, [this, id, placeholder, alive = m_alive](
                                                     result_t<std::vector<media_item_t>> items) {
@@ -842,18 +828,9 @@ void app_t::add_items(const std::vector<media_item_t>& items, std::string_view m
         notify("Нет прав на изменение очереди", toast_level_t::warning);
         return;
     }
-    for (const auto& item : items) {
-        if (!item.m_group_id.empty() && !item.m_group_title.empty()) {
-            if (m_group_titles.size() >= 64) {
-                m_group_titles.clear();
-            }
-            m_group_titles[item.m_group_id] = item.m_group_title;
-        }
-    }
-    if (mode == "play") {
+    if (m_room->queue_add(items, mode) && mode == "play") {
         note_local_watch_action();
     }
-    m_room->queue_add(items, mode);
 }
 
 void app_t::remove_queue_items(const std::vector<std::string>& ids) {
@@ -861,7 +838,6 @@ void app_t::remove_queue_items(const std::vector<std::string>& ids) {
         return;
     }
     if (ids.size() >= m_room->room().m_queue.m_items.size()) {
-        m_pending_removes.clear();
         m_room->queue_clear();
         return;
     }
@@ -872,9 +848,8 @@ void app_t::remove_queue_items(const std::vector<std::string>& ids) {
         return;
     }
     for (const auto& id : ids) {
-        m_pending_removes.push_back(id);
+        m_room->defer_queue_edit(id);
     }
-    m_next_queue_op_ms = 0;
 }
 
 void app_t::move_queue_group(size_t src_begin, size_t src_end, size_t insert_before) {
@@ -903,39 +878,8 @@ void app_t::move_queue_group(size_t src_begin, size_t src_end, size_t insert_bef
         return;
     }
     for (auto& op : ops) {
-        m_pending_moves.push_back(std::move(op));
+        m_room->defer_queue_edit(std::move(op.first), op.second);
     }
-    m_next_queue_op_ms = 0;
-}
-
-void app_t::detach_from_group(const std::string& item_id) {
-    if (!item_id.empty()) {
-        m_group_overrides[item_id] = std::string{};
-    }
-}
-
-void app_t::attach_to_group(const std::string& item_id, const std::string& group_id, const std::string& group_title) {
-    if (!item_id.empty() && !group_id.empty()) {
-        m_group_overrides[item_id] = group_id;
-        if (!group_title.empty()) {
-            m_group_titles[group_id] = group_title;
-        }
-    }
-}
-
-std::optional<std::string> app_t::item_group_override(const std::string& item_id) const {
-    if (item_id.empty()) {
-        return std::nullopt;
-    }
-    if (const auto it = m_group_overrides.find(item_id); it != m_group_overrides.end()) {
-        return it->second;
-    }
-    return std::nullopt;
-}
-
-std::string app_t::group_title_hint(const std::string& group_id) const {
-    const auto it = m_group_titles.find(group_id);
-    return it != m_group_titles.end() ? it->second : std::string{};
 }
 
 const std::string& app_t::effective_thumbnail(const media_item_t& item) {

@@ -36,6 +36,7 @@ public:
                                                                const media::source_context_t& ctx) override;
     // Разбор ответа SponsorBlock — открыт для тестов.
     static std::vector<media::skip_segment_t> parse_sponsorblock(std::string_view body, std::string_view video_id);
+    std::string item_url(const media_item_t& item) const override;
     std::optional<media_item_t> quick_item(std::string_view input) const override;
 
     // Разбор ссылок — открыт для тестов.

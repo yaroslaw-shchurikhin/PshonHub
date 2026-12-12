@@ -775,6 +775,58 @@ TEST_CASE("welcome lists compatible protocol extensions") {
     }
 }
 
+TEST_CASE("queue groups survive updates, moves and a second participant resuming") {
+    harness_t h;
+    h.connect(1);
+    h.connect(2);
+    const auto room = h.create_room(1);
+    h.join(2, room);
+    const auto joined = *h.last(2, "joined");
+    auto a = harness_t::item("a");
+    a["group_id"] = "g";
+    a["group_title"] = "First";
+    h.send(1, {{"type", "queue_add"}, {"items", json_t::array({a, harness_t::item("b")})}});
+    const auto initial = h.queue(2).m_items;
+    REQUIRE(initial.size() == 2);
+    CHECK(initial[0].m_group_id == "g");
+    CHECK(initial[0].m_group_title == "First");
+    CHECK(initial[1].m_group_id.empty());
+    CHECK(initial[1].m_group_title.empty());
+
+    a["group_id"] = "new";
+    a["group_title"] = "Second";
+    h.send(1, {{"type", "queue_update"}, {"item", a}});
+    h.send(1, {{"type", "queue_update"}, {"item", harness_t::item("a")}});
+    CHECK(h.queue(2).m_items.at(0).m_group_id == "new");
+    CHECK(h.queue(2).m_items.at(0).m_group_title == "Second");
+
+    json_t move = {{"type", "queue_move"}, {"item", initial[1].m_id}, {"index", 1}, {"group_id", "new"}};
+    h.send(1, move);
+    for (auto id : {1, 2}) {
+        const auto items = h.queue(id).m_items;
+        CHECK(items.at(1).m_group_id == "new");
+        CHECK(items.at(1).m_group_title == "Second");
+    }
+    h.m_service.disconnect(2, h.m_now_us);
+    h.pump();
+    h.connect(3);
+    h.send(3, {{"type", "resume"}, {"room", room}, {"member_id", joined["member_id"]}, {"token", joined["token"]}});
+    REQUIRE(h.last(3, "joined"));
+    auto snapshot = parse_queue((*h.last(3, "joined"))["snapshot"]["queue"]);
+    REQUIRE(snapshot);
+    CHECK(snapshot->m_items == h.queue(1).m_items);
+
+    move.erase("group_id");
+    move["index"] = 0;
+    h.send(1, move);
+    CHECK(h.queue(3).m_items.at(0).m_id == initial[1].m_id);
+    CHECK(h.queue(3).m_items.at(0).m_group_id == "new");
+    move["group_id"] = "";
+    h.send(1, move);
+    CHECK(h.queue(3).m_items.at(0).m_group_id.empty());
+    CHECK(h.queue(3).m_items.at(0).m_group_title.empty());
+}
+
 TEST_CASE("queue_update fills in metadata of own placeholder items only") {
     harness_t h;
     h.connect(1);

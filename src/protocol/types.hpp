@@ -28,6 +28,9 @@ inline constexpr size_t k_max_group_id = 512;
 inline constexpr size_t k_max_thumbnail = 2048;
 inline constexpr size_t k_max_items_per_add = 50;
 inline constexpr size_t k_max_queue = 500;
+// Полный снимок включает до 500 элементов с экранированием JSON (до 6 байт на символ)
+// и состояние комнаты. Команды клиента по-прежнему ограничены 64 КиБ.
+inline constexpr size_t k_max_server_message_bytes = 20 * 1024 * 1024;
 inline constexpr size_t k_max_error_text = 200;
 inline constexpr double k_max_duration = 7 * 24 * 3600.0;
 inline constexpr double k_min_rate = 0.25;

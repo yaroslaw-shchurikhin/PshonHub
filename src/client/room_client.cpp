@@ -159,12 +159,14 @@ void room_client_t::reconnect_now() {
     }
     m_reconnect_attempt = 0;
     m_state = connection_state_t::connecting;
+    m_pending_edits.clear();
     log::info(k_log, "reconnecting now by user request");
     open_transport();
     changed();
 }
 
 void room_client_t::reset_room() {
+    m_pending_edits.clear();
     m_in_room = false;
     m_member_id.clear();
     m_token.clear();
@@ -182,6 +184,7 @@ void room_client_t::on_open() {
 }
 
 void room_client_t::on_close(const std::string& reason) {
+    m_pending_edits.clear();
     m_last_close_reason = reason;
     m_welcomed = false;
     if (!m_want_connected) {
@@ -210,6 +213,23 @@ void room_client_t::tick(int64_t now_us) {
     }
     if (m_welcomed && now_us >= m_next_ping_us) {
         send_ping(now_us);
+    }
+    if (!m_pending_edits.empty() && now_us / 1000 >= m_next_edit_ms) {
+        if (!m_welcomed || !m_in_room || !can_edit_queue()) {
+            m_pending_edits.clear();
+            return;
+        }
+        // Оставляем запас для статусов и пингов при лимите 20 команд в секунду.
+        for (int n = 0; n < 10 && !m_pending_edits.empty(); ++n) {
+            auto edit = std::move(m_pending_edits.front());
+            m_pending_edits.pop_front();
+            if (edit.m_destination) {
+                queue_move(edit.m_item_id, *edit.m_destination);
+            } else {
+                queue_remove(edit.m_item_id);
+            }
+        }
+        m_next_edit_ms = now_us / 1000 + 600;
     }
 }
 
@@ -241,9 +261,7 @@ void room_client_t::send(json_t message) {
 }
 
 void room_client_t::handle_message(const std::string& text) {
-    // Сообщения от сервера (room_state, queue_changed с сотнями элементов) могут превышать 64 КиБ —
-    // предел совпадает с ws_client.cpp (read_message_max = 16 * k_max_message_bytes).
-    auto parsed = parse_message(text, limits::k_max_message_bytes * 16);
+    auto parsed = parse_message(text, limits::k_max_server_message_bytes);
     if (!parsed) {
         log::warn(k_log, "bad message from server: {}", parsed.error().m_message);
         return;
@@ -352,6 +370,7 @@ void room_client_t::handle_message(const std::string& text) {
             log::warn(k_log, "bad snapshot: {}", snapshot.error().m_message);
             return;
         }
+        m_pending_edits.clear();
         m_member_id = member_id;
         m_token = token;
         m_in_room = true;
@@ -522,6 +541,7 @@ void room_client_t::list_rooms() {
 }
 
 void room_client_t::create_room(const create_room_options_t& options) {
+    m_pending_edits.clear();
     json_t m = make_message(msg::k_create_room);
     m["name"] = options.m_name;
     m["visibility"] = to_string(options.m_visibility);
@@ -539,6 +559,7 @@ void room_client_t::create_room(const create_room_options_t& options) {
 }
 
 void room_client_t::join_room(const std::string& room, const std::string& password) {
+    m_pending_edits.clear();
     json_t m = make_message(msg::k_join_room);
     m["room"] = room;
     if (!password.empty()) {
@@ -553,6 +574,7 @@ void room_client_t::join_room(const std::string& room, const std::string& passwo
 }
 
 void room_client_t::resume_room(const std::string& room, const std::string& member_id, const std::string& token) {
+    m_pending_edits.clear();
     json_t m = make_message(msg::k_resume);
     m["room"] = room;
     m["member_id"] = member_id;
@@ -635,21 +657,68 @@ void room_client_t::send_status(const member_status_t& status) {
     send(m);
 }
 
-void room_client_t::queue_add(const std::vector<media_item_t>& items, std::string_view mode) {
-    for (size_t offset = 0; offset < items.size(); offset += limits::k_max_items_per_add) {
-        json_t list = json_t::array();
-        for (size_t i = offset; i < std::min(items.size(), offset + limits::k_max_items_per_add); ++i) {
-            json_t item = to_json(items[i]);
-            item.erase("id");
-            item.erase("added_by");
-            list.push_back(std::move(item));
-        }
-        json_t m = make_message(msg::k_queue_add);
-        m["items"] = std::move(list);
-        // Только первая порция может запускать воспроизведение.
-        m["mode"] = offset == 0 ? mode : std::string_view(mode == "play" ? "next" : mode);
-        send(m);
+void room_client_t::defer_queue_edit(std::string item_id, std::optional<size_t> destination) {
+    if (m_pending_edits.empty()) {
+        m_next_edit_ms = time::steady_ms();
     }
+    m_pending_edits.push_back({std::move(item_id), destination});
+}
+
+bool room_client_t::queue_add(const std::vector<media_item_t>& items, std::string_view mode) {
+    const size_t available = limits::k_max_queue - m_room.m_queue.m_items.size();
+    if (items.size() > available) {
+        if (m_callbacks.m_on_error) {
+            m_callbacks.m_on_error(std::string(error_code::k_limit), "queue is full");
+        }
+        return false;
+    }
+    json_t envelope = make_message(msg::k_queue_add);
+    envelope["mode"] = mode;
+    envelope["items"] = json_t::array();
+    const size_t overhead = serialize(envelope).size();
+    std::vector<json_t> batches;
+    size_t bytes = overhead;
+    for (const auto& entry : items) {
+        json_t item = to_json(entry);
+        item.erase("id");
+        item.erase("added_by");
+        const size_t size = serialize(item).size();
+        if (overhead + size > limits::k_max_message_bytes) {
+            return false;
+        }
+        if (batches.empty() || batches.back().size() == limits::k_max_items_per_add ||
+            bytes + 1 + size > limits::k_max_message_bytes) {
+            batches.push_back(json_t::array());
+            bytes = overhead;
+        }
+        bytes += size + (batches.back().empty() ? 0 : 1);
+        batches.back().push_back(std::move(item));
+    }
+    const auto submit = [&](json_t list, std::string_view operation) {
+        json_t message = make_message(msg::k_queue_add);
+        message["mode"] = operation;
+        message["items"] = std::move(list);
+        send(std::move(message));
+    };
+    if (mode == "end" || batches.size() <= 1) {
+        for (auto& batch : batches) {
+            submit(std::move(batch), mode);
+        }
+        return true;
+    }
+    // next всегда вставляет сразу после текущего. При автозапуске сначала
+    // закрепляем первый элемент, затем вставляем остальные порции с конца.
+    if (!current_item() || (mode == "play" && can_control())) {
+        auto& first = batches.front();
+        submit(json_t::array({first.front()}), mode);
+        first.erase(first.begin());
+    }
+    for (auto it = batches.rbegin(); it != batches.rend(); ++it) {
+        if (!it->empty()) {
+            submit(std::move(*it), "next");
+        }
+    }
+    return true;
 }
 
 void room_client_t::queue_remove(const std::string& item_id) {
@@ -658,10 +727,14 @@ void room_client_t::queue_remove(const std::string& item_id) {
     send(m);
 }
 
-void room_client_t::queue_move(const std::string& item_id, size_t index) {
+void room_client_t::queue_move(const std::string& item_id, size_t index,
+                               std::optional<std::string_view> group_id) {
     json_t m = make_message(msg::k_queue_move);
     m["item"] = item_id;
     m["index"] = index;
+    if (group_id && server_supports("queue_groups")) {
+        m["group_id"] = *group_id;
+    }
     send(m);
 }
 
@@ -678,6 +751,7 @@ void room_client_t::queue_next() {
 }
 
 void room_client_t::queue_clear() {
+    m_pending_edits.clear();
     send(make_message(msg::k_queue_clear));
 }
 

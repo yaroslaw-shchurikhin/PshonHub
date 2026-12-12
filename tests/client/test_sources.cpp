@@ -2,8 +2,10 @@
 #include "client/media_service.hpp"
 #include "core/paths.hpp"
 #include "player/mpv_player.hpp"
+#include "protocol/codec.hpp"
 #include "sources/direct/direct_source.hpp"
 #include "sources/kodik/kodik_source.hpp"
+#include "sources/queue_groups.hpp"
 #include "sources/twitch/twitch_source.hpp"
 #include "sources/web/web_source.hpp"
 #include "sources/youtube/youtube_source.hpp"
@@ -18,6 +20,19 @@
 using namespace ph;
 using namespace ph::sources;
 using nlohmann::json;
+
+TEST_CASE("legacy group keys come from the source locator, never the room-local item id") {
+    media_item_t item;
+    item.m_id = "i1";
+    item.m_source = "youtube";
+    item.m_locator = "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL1234567890abc";
+    CHECK(legacy_group_id(item) == "yt:PL1234567890abc");
+    item.m_locator = "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RD1234567890abc";
+    CHECK(legacy_group_id(item).empty());
+    item.m_source = "kodik";
+    item.m_locator = "https://example.org/series/42?episode=3";
+    CHECK(legacy_group_id(item) == "https://example.org/series/42");
+}
 
 TEST_CASE("youtube link parsing") {
     using yt = youtube_source_t;
@@ -34,8 +49,46 @@ TEST_CASE("youtube link parsing") {
 
     auto tool = std::make_shared<tools::ytdlp_t>([] { return tools::ytdlp_config_t{}; });
     youtube_source_t source(tool);
+    media_item_t entry;
+    entry.m_locator = "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL1234567890abc";
+    const auto copied = source.item_url(entry);
+    CHECK(copied == "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+    CHECK(source.quick_item(copied).has_value());
+    CHECK_FALSE(source.quick_item(entry.m_locator).has_value());
     CHECK(source.accepts("https://www.youtube.com/@channel"));
     CHECK_FALSE(source.accepts("https://vimeo.com/123"));
+}
+
+TEST_CASE("Kodik validates explicit episodes and fits translated metadata into the queue") {
+    kodik_source_t source;
+    kodik_source_t::player_page_t page;
+    const std::string url = "https://example.org/serial/123";
+    kodik_source_t::serial_episode_t ep;
+    ep.m_season = 2;
+    ep.m_number = 3;
+    for (int i = 0; i < 100; ++i) {
+        ep.m_title += "Серия";
+        page.m_translation_title += "Студия";
+    }
+    page.m_episodes.push_back(ep);
+    CHECK_FALSE(source.player_items(page, url, 2, 4, "Сериал"));
+    CHECK_FALSE(source.player_items(page, url, 1, 3));
+    auto single = source.player_items(page, url, 2, 3, "Сериал");
+    REQUIRE(single);
+    REQUIRE(single->size() == 1);
+    CHECK(single->front().m_locator == url + "?season=2&episode=3");
+    CHECK(single->front().m_group_id.empty());
+    ep.m_number = 4;
+    page.m_episodes.push_back(ep);
+    CHECK_FALSE(source.player_items(page, url, 2, 5, "Сериал"));
+    auto items = source.player_items(page, url, 2, std::nullopt);
+    REQUIRE(items);
+    REQUIRE(items->size() == 2);
+    for (const auto& item : *items) {
+        CHECK_FALSE(item.m_group_title.empty());
+        CHECK_FALSE(item.m_author.empty());
+        CHECK(protocol::parse_media_item(protocol::to_json(item)));
+    }
 }
 
 TEST_CASE("twitch link parsing") {

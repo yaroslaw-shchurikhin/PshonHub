@@ -1,3 +1,4 @@
+#include "sources/queue_groups.hpp"
 #include "core/strings.hpp"
 #include "core/time.hpp"
 #include "ui/theme.hpp"
@@ -1520,10 +1521,11 @@ std::optional<std::string> item_link(app_t& app, const media_item_t& item) {
     if (!source || !source->info().m_caps.has(media::capability_t::network)) {
         return std::nullopt;
     }
-    if (!item.m_locator.starts_with("https://") && !item.m_locator.starts_with("http://")) {
+    const auto url = source->item_url(item);
+    if (!url.starts_with("https://") && !url.starts_with("http://")) {
         return std::nullopt;
     }
-    return item.m_locator;
+    return url;
 }
 
 void copy_item_link(app_t& app, const media_item_t& item) {
@@ -1600,57 +1602,20 @@ void draw_media_row(app_t& app, const media_item_t& item, ImVec2 pos, float widt
     }
 }
 
-// Определяем ключ группы элемента: явный group_id от нового сервера, либо выводим из
-// канонического локатора (&list= у YouTube или ?episode= у Kodik), чтобы сворачиваемые
-// блоки работали одинаково даже на старых серверах комнат.
-std::string effective_group_id(const app_t& app, const media_item_t& item) {
-    if (const auto ov = app.item_group_override(item.m_id)) {
-        return *ov;
-    }
-    if (!item.m_group_id.empty()) {
+std::string effective_group_id(app_t& app, const media_item_t& item) {
+    if (!item.m_group_id.empty() || app.room().server_supports("queue_groups")) {
         return item.m_group_id;
     }
-    const auto url = str::parse_url(item.m_locator);
-    if (!url) {
-        return {};
-    }
-    if (item.m_source == "youtube") {
-        if (const auto list = str::query_param(url->m_target, "list");
-            list && !list->empty() && !list->starts_with("RD") && !list->starts_with("LM")) {
-            return "yt:" + *list;
-        }
-    } else if (item.m_source == "kodik") {
-        if (str::query_param(url->m_target, "episode").has_value()) {
-            const size_t q = item.m_locator.find('?');
-            return q == std::string::npos ? item.m_locator : item.m_locator.substr(0, q);
-        }
-    }
-    return {};
+    return sources::legacy_group_id(item);
 }
 
-std::string effective_group_title(app_t& app, std::span<const media_item_t> group_items, const std::string& group_id) {
+std::string effective_group_title(std::span<const media_item_t> group_items) {
     for (const auto& item : group_items) {
         if (!item.m_group_title.empty()) {
             return item.m_group_title;
         }
     }
-    if (const std::string hint = app.group_title_hint(group_id); !hint.empty()) {
-        return hint;
-    }
-    for (const auto& item : group_items) {
-        if (item.m_source == "kodik") {
-            if (const size_t sep = item.m_title.find(" — "); sep != std::string::npos && sep + 5 < item.m_title.size()) {
-                return item.m_title.substr(sep + 5);
-            }
-        }
-    }
-    for (const auto& item : group_items) {
-        if (item.m_source == "youtube") {
-            return "Плейлист YouTube";
-        }
-    }
-    const auto& first = group_items.front();
-    return first.m_title.empty() ? first.m_locator : first.m_title;
+    return sources::fallback_group_title(group_items);
 }
 
 // Короткая подпись элемента внутри раскрытого блока: убираем повторяющееся название сериала,
@@ -1916,7 +1881,7 @@ void draw_queue_tab(app_t& app, main_ui_state_t& state, window_requests_t& reque
                     .m_begin = gp->m_begin,
                     .m_end = gp->m_end,
                     .m_group_key = gk,
-                    .m_title = effective_group_title(app, gspan, gk),
+                    .m_title = effective_group_title(gspan),
                     .m_thumbnail = items[gp->m_begin].m_thumbnail,
                     .m_is_live = false,
                     .m_count = gp->m_end - gp->m_begin,
@@ -1938,20 +1903,21 @@ void draw_queue_tab(app_t& app, main_ui_state_t& state, window_requests_t& reque
         const std::string_view cur_gk = drag->m_in_block ? std::string_view(drag->m_group_key) : std::string_view{};
         const std::string_view want_gk = in_group ? target_group_key : std::string_view{};
         if (cur_gk != want_gk) {
-            return false;
+            return !room.server_supports("queue_groups");
         }
         return insert_before == drag->m_begin || insert_before == drag->m_end;
     };
 
-    const auto move_single_to = [&](const std::string& drag_id, size_t insert_before) {
+    const auto move_single_to = [&](const std::string& drag_id, size_t insert_before,
+                                    std::string_view group_id) {
         const auto it = std::ranges::find(items, drag_id, &media_item_t::m_id);
         if (it == items.end()) {
             return;
         }
         const size_t src = static_cast<size_t>(it - items.begin());
         const size_t target = insert_before > src ? insert_before - 1 : insert_before;
-        if (target != src) {
-            room.queue_move(drag_id, target);
+        if (target != src || it->m_group_id != group_id) {
+            room.queue_move(drag_id, target, group_id);
         }
     };
 
@@ -1964,12 +1930,8 @@ void draw_queue_tab(app_t& app, main_ui_state_t& state, window_requests_t& reque
         if (drag->m_is_group) {
             app.move_queue_group(drag->m_begin, drag->m_end, target.m_insert_before);
         } else {
-            if (target.m_in_group && !target.m_target_group_key.empty()) {
-                app.attach_to_group(drag->m_item_id, target.m_target_group_key, target.m_target_group_title);
-            } else {
-                app.detach_from_group(drag->m_item_id);
-            }
-            move_single_to(drag->m_item_id, target.m_insert_before);
+            move_single_to(drag->m_item_id, target.m_insert_before,
+                           target.m_in_group ? std::string_view(target.m_target_group_key) : std::string_view{});
         }
         state.m_queue_drop.reset();
         list_mutated = true;
@@ -2333,18 +2295,14 @@ void draw_queue_tab(app_t& app, main_ui_state_t& state, window_requests_t& reque
             const size_t next_index = !has_current ? 0 : (idx < current_index ? current_index : current_index + 1);
             const bool already_next = has_current ? idx == current_index + 1 : idx == 0;
             if (ImGui::MenuItem("Следующим", nullptr, false, can_edit && !is_current && !already_next)) {
-                if (in_group) {
-                    app.detach_from_group(item.m_id);
-                }
-                room.queue_move(item.m_id, next_index);
+                room.queue_move(item.m_id, next_index, "");
                 list_mutated = true;
             }
-            if (in_group && ImGui::MenuItem("Вынести из блока наверх", nullptr, false, can_edit)) {
-                app.detach_from_group(item.m_id);
-                room.queue_move(item.m_id, 0);
+            if (in_group && room.server_supports("queue_groups") && ImGui::MenuItem("Вынести из блока наверх", nullptr, false, can_edit)) {
+                room.queue_move(item.m_id, 0, "");
                 list_mutated = true;
             }
-            if (can_edit) {
+            if (can_edit && room.server_supports("queue_groups")) {
                 struct block_entry_t {
                     std::string m_key;
                     std::string m_title;
@@ -2362,7 +2320,7 @@ void draw_queue_tab(app_t& app, main_ui_state_t& state, window_requests_t& reque
                     }
                     if (be - bi >= 2) {
                         const std::span<const media_item_t> bspan(items.data() + bi, be - bi);
-                        blocks.push_back({bk, effective_group_title(app, bspan, bk), bi, be});
+                        blocks.push_back({bk, effective_group_title(bspan), bi, be});
                     }
                     bi = be;
                 }
@@ -2373,14 +2331,12 @@ void draw_queue_tab(app_t& app, main_ui_state_t& state, window_requests_t& reque
                         const bool same = in_group && b.m_key == group_key_cur;
                         if (ImGui::MenuItem(std::format("«{}» — в начало", b.m_title).c_str(), nullptr, false,
                                             !same || idx > b.m_begin)) {
-                            app.attach_to_group(item.m_id, b.m_key, b.m_title);
-                            move_single_to(item.m_id, b.m_begin);
+                            move_single_to(item.m_id, b.m_begin, b.m_key);
                             list_mutated = true;
                         }
                         if (ImGui::MenuItem(std::format("«{}» — в самое дно", b.m_title).c_str(), nullptr, false,
                                             !same || idx + 1 < b.m_end)) {
-                            app.attach_to_group(item.m_id, b.m_key, b.m_title);
-                            move_single_to(item.m_id, b.m_end);
+                            move_single_to(item.m_id, b.m_end, b.m_key);
                             list_mutated = true;
                         }
                         ImGui::PopID();
@@ -2428,7 +2384,7 @@ void draw_queue_tab(app_t& app, main_ui_state_t& state, window_requests_t& reque
         }
         if (end - i >= 2) {
             const std::span<const media_item_t> group_span(items.data() + i, end - i);
-            const std::string group_title = effective_group_title(app, group_span, group_key);
+            const std::string group_title = effective_group_title(group_span);
             const size_t count = end - i;
             std::optional<size_t> active_offset;
             bool distinct_thumbs = false;

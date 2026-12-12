@@ -3,6 +3,7 @@
 #include "core/strings.hpp"
 #include "core/time.hpp"
 #include "net/address_policy.hpp"
+#include "protocol/types.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1282,6 +1283,57 @@ result_t<std::map<int, std::string>> kodik_source_t::fetch_streams(const player_
     return try_once();
 }
 
+result_t<std::vector<media_item_t>> kodik_source_t::player_items(
+    const player_page_t& page, const std::string& url, std::optional<int> season, std::optional<int> episode,
+    std::string_view site_title) const {
+    const auto base = strip_episode_params(url);
+    const auto author = str::truncate_utf8(page.m_translation_title, protocol::limits::k_max_name * 2);
+    const auto group_title = !site_title.empty() ? std::string(site_title)
+        : author.empty() ? std::format("Сериал Kodik ({})", page.m_media_id)
+                         : std::format("Сериал Kodik · {}", author);
+    std::vector<media_item_t> items;
+    // Даже для единственной серии проверяем явный выбор, иначе плеер может открыть первую.
+    if (episode || season || page.m_episodes.size() > 1) {
+        for (const auto& ep : page.m_episodes) {
+            if ((season && ep.m_season != *season) || (episode && ep.m_number != *episode)) {
+                continue;
+            }
+            media_item_t item;
+            item.m_source = m_info.m_id;
+            const auto loc = set_query_param(base, "season", std::to_string(ep.m_season));
+            item.m_locator = set_query_param(loc, "episode", std::to_string(ep.m_number));
+            item.m_title = site_title.empty() ? ep.m_title : std::format("Серия {} — {}", ep.m_number, site_title);
+            if (item.m_title.empty()) {
+                item.m_title = std::format("Серия {}", ep.m_number);
+            }
+            item.m_title = str::truncate_utf8(item.m_title, protocol::limits::k_max_title);
+            item.m_author = author;
+            item.m_thumbnail = page.m_thumbnail;
+            if (!episode && page.m_episodes.size() > 1) {
+                item.m_group_id = str::truncate_utf8(base, 400);
+                item.m_group_title = str::truncate_utf8(group_title, protocol::limits::k_max_title);
+            }
+            items.push_back(std::move(item));
+            if (episode || items.size() >= k_max_playlist) {
+                break;
+            }
+        }
+        if (items.empty()) {
+            return make_error(errc_t::not_found, "выбранный сезон или серия не найдены");
+        }
+        return items;
+    }
+
+    media_item_t item;
+    item.m_source = m_info.m_id;
+    item.m_locator = url;
+    item.m_title = str::truncate_utf8(site_title.empty() ? std::format("Kodik ({})", page.m_media_id)
+                                                         : std::string(site_title), protocol::limits::k_max_title);
+    item.m_author = author;
+    item.m_thumbnail = page.m_thumbnail;
+    return std::vector<media_item_t>{std::move(item)};
+}
+
 result_t<std::vector<media_item_t>> kodik_source_t::resolve_page(std::string_view input, const source_context_t& ctx) {
     const auto [req_season, req_episode] = requested_season_episode(input);
 
@@ -1305,39 +1357,7 @@ result_t<std::vector<media_item_t>> kodik_source_t::resolve_page(std::string_vie
         if (!page) {
             return page.error();
         }
-        if (!req_episode && page->m_episodes.size() > 1) {
-            const std::string clean_base = strip_episode_params(*direct_embed);
-            const std::string group_id = str::truncate_utf8(clean_base, 400);
-            const std::string group_title =
-                page->m_translation_title.empty() ? std::format("Сериал Kodik ({})", page->m_media_id)
-                                                  : std::format("Сериал Kodik · {}", page->m_translation_title);
-            std::vector<media_item_t> items;
-            for (const auto& ep : page->m_episodes) {
-                if (items.size() >= k_max_playlist) {
-                    break;
-                }
-                media_item_t item;
-                item.m_source = m_info.m_id;
-                std::string loc = set_query_param(clean_base, "season", std::to_string(ep.m_season));
-                loc = set_query_param(loc, "episode", std::to_string(ep.m_number));
-                item.m_locator = std::move(loc);
-                item.m_title = ep.m_title.empty() ? std::format("Серия {}", ep.m_number) : ep.m_title;
-                item.m_author = page->m_translation_title;
-                item.m_thumbnail = page->m_thumbnail;
-                item.m_group_id = group_id;
-                item.m_group_title = group_title;
-                items.push_back(std::move(item));
-            }
-            return items;
-        }
-        media_item_t item;
-        item.m_source = m_info.m_id;
-        item.m_locator = fetch_url;
-        item.m_title = req_episode ? std::format("Kodik — Серия {}", *req_episode)
-                                   : std::format("Kodik ({})", page->m_media_id);
-        item.m_author = page->m_translation_title;
-        item.m_thumbnail = page->m_thumbnail;
-        return std::vector<media_item_t>{std::move(item)};
+        return player_items(*page, fetch_url, req_season, req_episode);
     }
 
     // 2. Внешний сайт со встроенным плеером Kodik (AnimeGO и любые другие сайты).
@@ -1365,7 +1385,7 @@ result_t<std::vector<media_item_t>> kodik_source_t::resolve_page(std::string_vie
             item.m_locator = set_query_param(site->m_base_url, "episode", std::to_string(ep.m_number));
             // Номер серии в начале — остаётся видимым даже при обрезке длинного названия в узкой панели.
             item.m_title = multi ? str::truncate_utf8(std::format("Серия {} — {}", ep.m_number, site->m_title), 200)
-                                 : site->m_title;
+                                 : str::truncate_utf8(site->m_title, protocol::limits::k_max_title);
             item.m_thumbnail = site->m_thumbnail;
             if (multi && !req_episode) {
                 item.m_group_id = group_id;
@@ -1385,41 +1405,26 @@ result_t<std::vector<media_item_t>> kodik_source_t::resolve_page(std::string_vie
         if (req_season) {
             probe_embed = set_query_param(probe_embed, "season", std::to_string(*req_season));
         }
-        if (auto kpage = fetch_player_page(probe_embed, site->m_base_url, ctx); kpage && kpage->m_episodes.size() > 1) {
-            const std::string group_id = str::truncate_utf8(site->m_base_url, 400);
-            const std::string group_title = str::truncate_utf8(site->m_title, 200);
-            std::vector<media_item_t> items;
-            for (const auto& ep : kpage->m_episodes) {
-                if (req_episode && ep.m_number != *req_episode) {
-                    continue;
-                }
-                if (items.size() >= k_max_playlist) {
-                    break;
-                }
-                media_item_t item;
-                item.m_source = m_info.m_id;
-                std::string loc = set_query_param(site->m_base_url, "season", std::to_string(ep.m_season));
-                loc = set_query_param(loc, "episode", std::to_string(ep.m_number));
-                item.m_locator = std::move(loc);
-                item.m_title = str::truncate_utf8(std::format("Серия {} — {}", ep.m_number, site->m_title), 200);
-                item.m_thumbnail = site->m_thumbnail.empty() ? kpage->m_thumbnail : site->m_thumbnail;
-                if (!req_episode) {
-                    item.m_group_id = group_id;
-                    item.m_group_title = group_title;
-                }
-                items.push_back(std::move(item));
-            }
-            if (!items.empty()) {
-                return items;
-            }
+        auto page = fetch_player_page(probe_embed, site->m_base_url, ctx);
+        if (!page && (req_episode || req_season)) {
+            return page.error();
         }
+        if (page) {
+            if (!site->m_thumbnail.empty()) {
+                page->m_thumbnail = site->m_thumbnail;
+            }
+            return player_items(*page, site->m_base_url, req_season, req_episode, site->m_title);
+        }
+    }
+    if (req_episode || req_season) {
+        return make_error(errc_t::not_found, "не удалось определить выбранную серию");
     }
 
     // 2в. Одиночный фильм / серия.
     media_item_t item;
     item.m_source = m_info.m_id;
     item.m_locator = site->m_base_url;
-    item.m_title = site->m_title;
+    item.m_title = str::truncate_utf8(site->m_title, protocol::limits::k_max_title);
     item.m_thumbnail = site->m_thumbnail;
     return std::vector<media_item_t>{std::move(item)};
 }

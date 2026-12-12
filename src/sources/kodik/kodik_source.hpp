@@ -93,6 +93,9 @@ public:
     static std::optional<std::string> extract_embed_url(std::string_view html);
     static std::optional<std::string> decode_stream_url(std::string_view encoded, int shift = 18);
     static result_t<player_page_t> parse_player_page(std::string_view html, std::string_view player_url);
+    result_t<std::vector<media_item_t>> player_items(const player_page_t& page, const std::string& url,
+                                                     std::optional<int> season, std::optional<int> episode,
+                                                     std::string_view site_title = {}) const;
     static animego_player_t parse_animego_player(std::string_view html);
     static std::vector<media::chapter_t> parse_skip_chapters(std::string_view spec);
     static result_t<std::map<int, std::string>> parse_ftor_links(const nlohmann::json& response, int shift = 18);

@@ -632,7 +632,7 @@ struct service_t::impl_t {
                              {"max_queue", limits::k_max_queue},
                              {"max_members", m_config.m_max_members_per_room}};
         // Совместимые расширения протокола 1: клиент включает их, только если сервер их назвал.
-        welcome["features"] = {"queue_update", "queue_shuffle", "repeat", "skip_sponsors", "reload", "companion",
+        welcome["features"] = {"queue_groups", "queue_update", "queue_shuffle", "repeat", "skip_sponsors", "reload", "companion",
                                "request_id", "live", "live_seek"};
         if (seq) {
             welcome["seq"] = *seq;
@@ -1253,6 +1253,24 @@ struct service_t::impl_t {
             if (!index) {
                 send_error(session.m_id, error_code::k_not_found, "item not found", seq);
                 return;
+            }
+            if (j.contains("group_id")) {
+                const auto group = r.string("group_id", limits::k_max_group_id);
+                if (!r.ok()) {
+                    send_error(session.m_id, error_code::k_bad_message, r.error(), seq);
+                    return;
+                }
+                std::string title;
+                if (!group.empty()) {
+                    const auto it = std::ranges::find(items, group, &media_item_t::m_group_id);
+                    if (it == items.end()) {
+                        send_error(session.m_id, error_code::k_not_found, "group not found", seq);
+                        return;
+                    }
+                    title = it->m_group_title;
+                }
+                items[*index].m_group_id = group;
+                items[*index].m_group_title = std::move(title);
             }
             media_item_t item = std::move(items[*index]);
             items.erase(items.begin() + static_cast<std::ptrdiff_t>(*index));
