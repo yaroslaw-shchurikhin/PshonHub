@@ -680,3 +680,8 @@
 | Протокол и сервер: расширение `persistent_rooms`, поле `persistent` в `create_room`, лимит `m_max_persistent_rooms` (`--max-persistent-rooms`) и загрузка динамических комнат из `<data_dir>/rooms/*.state.json` | ✅ | `server_tests` (`test_room_service.cpp`) и `client_tests` (`test_background.cpp`) |
 | Клиент и UI: `create_room_options_t::m_persistent`, серая кнопка «Временная» и оранжевая «Создать комнату» в поповере комнат (вариант 1) и на экране лобби | ✅ | `pshonhub --selftest` (`00-lobby.png`), вёрстка поповера проверена по раскладке кода |
 
+## Kodik и группы в очереди (1.4.0)
+
+- Добавлена поддержка Kodik и AnimeGO с выбором серии, озвучки и качества. Воспроизведение AnimeGO проверено через `pshonhub-probe` на macOS.
+- Плейлисты и сериалы можно сворачивать и перемещать целиком. Сервер поддерживает расширение `queue_groups`.
+- Порядок серий, размер сообщений и синхронизацию групп после переподключения проверяют автоматические тесты.
