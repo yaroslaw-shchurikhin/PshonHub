@@ -73,18 +73,38 @@ void thumbnail_cache_t::pump_queue() {
     }
 }
 
-void thumbnail_cache_t::start(const std::string& url) {
+void thumbnail_cache_t::start(const std::string& url, bool allow_proxy) {
     ++m_in_flight;
     net::http_request_t request;
     request.m_url = url;
-    request.m_proxy = m_proxy ? m_proxy() : std::nullopt;
+    request.m_proxy = (allow_proxy && m_proxy) ? m_proxy() : std::nullopt;
+    const bool used_proxy = request.m_proxy.has_value();
     request.m_max_body = k_max_bytes;
     request.m_timeout = std::chrono::seconds(20);
+    request.m_headers.emplace_back(
+        "User-Agent",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
     auto* pool = &m_pool;
     auto* main = &m_main;
     const auto token = m_cancel.token();
-    m_http.get_async(std::move(request), token, [this, url, pool, main, alive = m_alive, token](result_t<net::http_response_t> r) {
+    m_http.get_async(std::move(request), token,
+                     [this, url, pool, main, alive = m_alive, token, used_proxy](result_t<net::http_response_t> r) {
         if (token.cancelled()) {
+            return;
+        }
+        // Если обложка не загрузилась через прокси (например, прокси настроен только под YouTube
+        // и обрывает соединение с CDN сторонних площадок), повторяем один раз напрямую.
+        if (used_proxy && (!r || r->m_status != 200 || r->m_body.empty())) {
+            main->post([this, url, alive]() {
+                if (*alive) {
+                    --m_in_flight;
+                    if (m_entries.contains(url)) {
+                        start(url, false);
+                    } else {
+                        pump_queue();
+                    }
+                }
+            });
             return;
         }
         // Декодирование — в пуле, не в сетевом потоке и не в GUI-потоке.

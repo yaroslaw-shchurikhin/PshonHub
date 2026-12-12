@@ -931,7 +931,7 @@ std::optional<double> seek_bar(const char* id, seek_bar_state_t& state, double p
             std::string label = marks.m_behind_end ? "−" + str::format_duration(std::max(0.0, duration - at_value))
                                                    : str::format_duration(at_value);
             for (auto it = marks.m_chapters.rbegin(); it != marks.m_chapters.rend(); ++it) {
-                if (at_value >= it->m_start) {
+                if (at_value >= it->m_start && (it->m_end <= it->m_start || at_value <= it->m_end)) {
                     label += " · " + it->m_title;
                     break;
                 }
@@ -940,6 +940,75 @@ std::optional<double> seek_bar(const char* id, seek_bar_state_t& state, double p
         }
     }
     return result;
+}
+
+std::optional<skip_chapter_t> active_skip_chapter(std::span<const media::chapter_t> chapters, double position) {
+    for (const auto& ch : chapters) {
+        if (ch.m_end <= ch.m_start + 3.0 || position < ch.m_start || position + 1.0 >= ch.m_end) {
+            continue;
+        }
+        const std::string t = str::to_lower_utf8(str::trim(ch.m_title));
+        const bool is_op = t == "опенинг" || t == "заставка" || t == "opening" || t == "op" || t == "intro" ||
+                           t.starts_with("опенинг ") || t.starts_with("opening ") || t.starts_with("op ");
+        if (is_op) {
+            return skip_chapter_t{"Пропустить опенинг", "Пропустить OP", ch.m_end};
+        }
+        const bool is_ed = t == "эндинг" || t == "титры" || t == "ending" || t == "ed" || t == "outro" ||
+                           t.starts_with("эндинг ") || t.starts_with("ending ") || t.starts_with("ed ");
+        if (is_ed) {
+            return skip_chapter_t{"Пропустить эндинг", "Пропустить ED", ch.m_end};
+        }
+    }
+    return std::nullopt;
+}
+
+bool skip_chapter_overlay_button(const char* id, const char* label, ImVec2 max_corner, float max_width, bool compact,
+                                 bool enabled, const char* tooltip, bool* out_hovered) {
+    const palette_t& p = palette();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float btn_h = scaled(compact ? tok::pip_button : tok::control_primary);
+    const float pad_x = scaled(compact ? tok::space_md : tok::space_lg);
+    const float ic = scaled(tok::icon_sm);
+    const float gap = scaled(tok::space_sm);
+
+    push_role(text_role_t::body_strong);
+    const float tw = ImGui::CalcTextSize(label).x;
+    const float text_h = ImGui::GetTextLineHeight();
+    const float btn_w = std::max(btn_h, std::min(max_width, std::ceil(pad_x * 2 + tw + gap + ic)));
+    const ImVec2 bmin(std::floor(max_corner.x - btn_w), std::floor(max_corner.y - btn_h));
+    const ImVec2 bmax(bmin.x + btn_w, bmin.y + btn_h);
+
+    ImGui::SetCursorScreenPos(bmin);
+    const bool pressed = ImGui::InvisibleButton(id, ImVec2(btn_w, btn_h));
+    const bool hovered = ImGui::IsItemHovered();
+    const bool active = ImGui::IsItemActive();
+    if (out_hovered) {
+        *out_hovered = hovered || active;
+    }
+    if (hovered) {
+        ImGui::SetMouseCursor(enabled ? ImGuiMouseCursor_Hand : ImGuiMouseCursor_Arrow);
+        if (tooltip && *tooltip) {
+            ImGui::SetTooltip("%s", tooltip);
+        }
+    }
+
+    const float rounding = scaled(tok::radius_md);
+    dl->AddRectFilled(bmin, bmax, color(p.m_overlay, hovered && enabled ? 0.94f : 0.84f), rounding);
+    dl->AddRect(bmin, bmax, color(hovered && enabled ? p.m_accent : p.m_on_video, hovered && enabled ? 0.95f : 0.42f),
+                rounding, scaled(hovered && enabled ? tok::marker : tok::line));
+
+    const float text_max_x = std::max(bmin.x + pad_x + 1.0f, bmax.x - pad_x - ic - gap);
+    const float ty = std::floor(bmin.y + (btn_h - text_h) * 0.5f);
+    ImGui::PushStyleColor(ImGuiCol_Text, color(p.m_on_video, enabled ? 1.0f : 0.55f));
+    ImGui::RenderTextEllipsis(dl, ImVec2(bmin.x + pad_x, ty), ImVec2(text_max_x, ty + text_h), text_max_x, label, nullptr,
+                              nullptr);
+    ImGui::PopStyleColor();
+    ImGui::PopFont();
+
+    draw_icon(dl, icon_t::next, ImVec2(bmax.x - pad_x - ic, std::floor(bmin.y + (btn_h - ic) * 0.5f)), ic,
+              color(hovered && enabled ? p.m_accent : p.m_on_video, enabled ? 1.0f : 0.55f));
+    focus_ring(bmin, bmax, rounding, true);
+    return pressed && enabled;
 }
 
 volume_control_result_t volume_control(const char* id, double volume, const volume_control_options_t& o) {

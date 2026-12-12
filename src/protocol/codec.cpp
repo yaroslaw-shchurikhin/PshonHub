@@ -50,8 +50,8 @@ error_t parse_error(std::string_view what, const std::string& detail) {
 
 } // namespace
 
-result_t<json_t> parse_message(std::string_view text) {
-    if (text.size() > limits::k_max_message_bytes) {
+result_t<json_t> parse_message(std::string_view text, size_t max_bytes) {
+    if (text.size() > max_bytes) {
         return make_error(errc_t::limit_exceeded, "message too large");
     }
     if (!depth_within_limit(text)) {

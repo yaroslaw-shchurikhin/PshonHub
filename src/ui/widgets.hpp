@@ -77,6 +77,16 @@ struct seek_marks_t {
 std::optional<double> seek_bar(const char* id, seek_bar_state_t& state, double position, double duration,
                                double buffered_until, bool enabled, bool on_overlay, const seek_marks_t& marks = {});
 
+// Активная заставка или титры по разметке глав (опенинг / эндинг) и кнопка быстрого пропуска поверх видео.
+struct skip_chapter_t {
+    const char* m_label = "";
+    const char* m_short_label = "";
+    double m_end = 0;
+};
+std::optional<skip_chapter_t> active_skip_chapter(std::span<const media::chapter_t> chapters, double position);
+bool skip_chapter_overlay_button(const char* id, const char* label, ImVec2 max_corner, float max_width, bool compact,
+                                 bool enabled, const char* tooltip, bool* out_hovered = nullptr);
+
 // Громкость в духе YouTube: кнопка динамика, справа от неё при наведении выдвигается тонкий
 // ползунок (значение — в подсказке). Колесо мыши над элементом меняет громкость на шаг.
 struct volume_control_options_t {

@@ -12,6 +12,9 @@ TEST_CASE("parse_message validation") {
     CHECK_FALSE(parse_message(R"([1,2,3])"));
     CHECK_FALSE(parse_message(R"({"kind":"x"})"));
     CHECK_FALSE(parse_message(std::string(limits::k_max_message_bytes + 1, ' ')));
+    const std::string big = R"({"type":"queue_changed","pad":")" + std::string(limits::k_max_message_bytes, 'x') + R"("})";
+    CHECK_FALSE(parse_message(big));
+    CHECK(parse_message(big, limits::k_max_message_bytes * 16));
     std::string deep = R"({"type":"x","a":)" + std::string(100, '[') + std::string(100, ']') + "}";
     CHECK_FALSE(parse_message(deep));
 }

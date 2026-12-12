@@ -79,6 +79,7 @@ public:
     result_t<media::playback_request_t> resolve_playback(const media_item_t& item,
                                                          const media::playback_preferences_t& prefs,
                                                          const media::source_context_t& ctx) override;
+    result_t<std::string> resolve_thumbnail(const media_item_t& item, const media::source_context_t& ctx) override;
     void invalidate(const media_item_t& item) override;
 
     // Попытка найти встроенный плеер Kodik на произвольной веб-странице (вызывается из web_source_t,
@@ -112,6 +113,11 @@ private:
         int64_t m_expires_at_ms = 0;
     };
 
+    struct thumb_cache_t {
+        std::string m_url;
+        int64_t m_expires_at_ms = 0;
+    };
+
     result_t<std::string> http_get(const std::string& url, const std::string& referer,
                                    bool ajax, const media::source_context_t& ctx);
     result_t<std::string> http_post_form(const std::string& url, const std::string& referer,
@@ -135,6 +141,7 @@ private:
     std::mutex m_mutex;
     std::map<std::string, site_page_cache_t> m_site_cache;
     std::map<std::string, stream_cache_t> m_stream_cache;
+    std::map<std::string, thumb_cache_t> m_episode_thumbs;
     std::string m_preferred_translation_id;
     std::string m_preferred_translation_title;
     std::string m_ftor_path = "/ftor";

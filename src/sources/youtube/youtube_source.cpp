@@ -22,7 +22,7 @@ namespace {
 constexpr size_t k_max_cache = 64;
 constexpr int64_t k_default_ttl_ms = 3 * 3600 * 1000;
 constexpr int64_t k_expiry_margin_ms = 10 * 60 * 1000;
-constexpr int k_max_playlist = 200;
+constexpr int k_max_playlist = 500;
 
 bool valid_id_char(char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
@@ -272,6 +272,11 @@ result_t<std::vector<media_item_t>> youtube_source_t::resolve_input(std::string_
     }
     if (items.size() > 1) {
         for (auto& item : items) {
+            // Сохраняем &list= в локаторе: так группировка плейлиста в блок работает даже через
+            // старые серверы комнат, которые ещё не передают отдельные поля group_id/group_title.
+            if (list && item.m_locator.find("list=") == std::string::npos) {
+                item.m_locator += "&list=" + *list;
+            }
             item.m_group_id = group_id;
             item.m_group_title = group_title;
         }

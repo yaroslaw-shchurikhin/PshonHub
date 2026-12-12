@@ -19,9 +19,10 @@ namespace {
 
 constexpr size_t k_max_site_cache = 32;
 constexpr size_t k_max_stream_cache = 64;
+constexpr size_t k_max_thumb_cache = 512;
 constexpr int64_t k_site_ttl_ms = 30 * 60 * 1000;
 constexpr int64_t k_stream_ttl_ms = 20 * 60 * 1000;
-constexpr size_t k_max_playlist = 200;
+constexpr size_t k_max_playlist = 500;
 constexpr std::string_view k_user_agent =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -505,7 +506,8 @@ kodik_source_t::kodik_source_t(net::http_client_t* http) : m_http(http) {
     m_info.m_id = "kodik";
     m_info.m_display_name = "Kodik";
     m_info.m_caps = {capability_t::metadata, capability_t::playlists,    capability_t::seek,
-                     capability_t::quality,  capability_t::audio_tracks, capability_t::network};
+                     capability_t::quality,  capability_t::audio_tracks, capability_t::network,
+                     capability_t::lazy_thumbnail};
     m_info.m_input_hint = "https://animego.me/anime/…, kodikplayer.com/…";
 }
 
@@ -695,7 +697,7 @@ std::vector<chapter_t> kodik_source_t::parse_skip_chapters(std::string_view spec
         chapters.push_back({r.m_start, r.m_end, label});
         cursor = r.m_end;
     }
-    if (chapters.size() == 1 && chapters.front().m_title == "Опенинг") {
+    if (!chapters.empty() && chapters.back().m_title == "Опенинг") {
         // Чтобы метка конца опенинга отображалась на полосе перемотки, добавляем основную часть серии.
         chapters.push_back({cursor, cursor + 3600.0, "Серия"});
     }
@@ -798,8 +800,8 @@ result_t<kodik_source_t::player_page_t> kodik_source_t::parse_player_page(std::s
         const size_t rb = lb != std::string_view::npos ? html.find(']', lb) : std::string_view::npos;
         if (rb != std::string_view::npos) {
             const std::string_view arr = html.substr(lb, rb - lb + 1);
-            const size_t q1 = arr.find('"');
-            const size_t q2 = q1 != std::string_view::npos ? arr.find('"', q1 + 1) : std::string_view::npos;
+            const size_t q1 = arr.find_first_of("\"'");
+            const size_t q2 = q1 != std::string_view::npos ? arr.find(arr[q1], q1 + 1) : std::string_view::npos;
             if (q2 != std::string_view::npos) {
                 page.m_thumbnail = resolve_relative_url(arr.substr(q1 + 1, q2 - q1 - 1), *parsed_url);
             }
@@ -1597,10 +1599,17 @@ result_t<playback_request_t> kodik_source_t::resolve_playback(const media_item_t
         streams = std::move(*fetched);
 
         std::lock_guard lock(m_mutex);
+        const int64_t exp = time::steady_ms() + k_stream_ttl_ms;
         if (m_stream_cache.size() >= k_max_stream_cache) {
             m_stream_cache.clear();
         }
-        m_stream_cache[cache_key] = {page, streams, time::steady_ms() + k_stream_ttl_ms};
+        m_stream_cache[cache_key] = {page, streams, exp};
+        if (!page.m_thumbnail.empty()) {
+            if (m_episode_thumbs.size() >= k_max_thumb_cache) {
+                m_episode_thumbs.clear();
+            }
+            m_episode_thumbs[item.m_locator] = {page.m_thumbnail, exp};
+        }
     }
 
     playback_request_t request;
@@ -1658,10 +1667,41 @@ result_t<playback_request_t> kodik_source_t::resolve_playback(const media_item_t
     return request;
 }
 
+result_t<std::string> kodik_source_t::resolve_thumbnail(const media_item_t& item, const source_context_t& ctx) {
+    if (item.m_locator.empty()) {
+        return std::string{};
+    }
+    const int64_t now = time::steady_ms();
+    {
+        std::lock_guard lock(m_mutex);
+        if (const auto it = m_episode_thumbs.find(item.m_locator); it != m_episode_thumbs.end() && it->second.m_expires_at_ms > now) {
+            return it->second.m_url;
+        }
+    }
+    std::string referer;
+    auto embed_url = resolve_locator_to_embed(item.m_locator, referer, ctx);
+    if (!embed_url) {
+        return embed_url.error();
+    }
+    auto page = fetch_player_page(*embed_url, referer, ctx);
+    if (!page) {
+        return page.error();
+    }
+    if (!page->m_thumbnail.empty()) {
+        std::lock_guard lock(m_mutex);
+        if (m_episode_thumbs.size() >= k_max_thumb_cache) {
+            m_episode_thumbs.clear();
+        }
+        m_episode_thumbs[item.m_locator] = {page->m_thumbnail, time::steady_ms() + k_stream_ttl_ms};
+    }
+    return page->m_thumbnail;
+}
+
 void kodik_source_t::invalidate(const media_item_t& item) {
     const std::string base_url = strip_episode_params(item.m_locator);
     std::lock_guard lock(m_mutex);
     m_site_cache.erase(base_url);
+    m_episode_thumbs.erase(item.m_locator);
     std::erase_if(m_stream_cache, [&](const auto& kv) { return kv.first.starts_with(item.m_locator); });
 }
 

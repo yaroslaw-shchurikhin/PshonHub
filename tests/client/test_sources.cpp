@@ -1,5 +1,6 @@
 #include "app/sources_setup.hpp"
 #include "client/media_service.hpp"
+#include "core/paths.hpp"
 #include "player/mpv_player.hpp"
 #include "sources/direct/direct_source.hpp"
 #include "sources/kodik/kodik_source.hpp"
@@ -819,6 +820,13 @@ TEST_CASE("kodik embed extraction, cipher decoding, translations and episodes") 
     CHECK(page->m_chapters[1].m_start == doctest::Approx(110.0));
     CHECK(page->m_chapters[1].m_end == doctest::Approx(202.0));
     CHECK(page->m_chapters[3].m_title == "Эндинг");
+
+    // Если у серии размечен только опенинг после вступления, следом должна добавляться глава «Серия».
+    const auto op_only = kodik_source_t::parse_skip_chapters("01:15-02:45");
+    REQUIRE(op_only.size() == 3);
+    CHECK(op_only[0].m_title == "Вступление");
+    CHECK(op_only[1].m_title == "Опенинг");
+    CHECK(op_only[2].m_title == "Серия");
 
     // Разбор блока плеера AnimeGO: серии и провайдер Kodik среди других плееров.
     const std::string animego_html = R"HTML(
