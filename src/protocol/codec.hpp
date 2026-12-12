@@ -14,7 +14,8 @@ namespace ph::protocol {
 using json_t = nlohmann::json;
 
 // Разбор входящего текста: проверка размера, корректности JSON и наличия поля type.
-result_t<json_t> parse_message(std::string_view text);
+// Сервер использует строгий предел по умолчанию (64 КиБ), клиент для снимков большой очереди — выше.
+result_t<json_t> parse_message(std::string_view text, size_t max_bytes = limits::k_max_message_bytes);
 std::string serialize(const json_t& message);
 
 // Строгое чтение полей из недоверенного JSON. Первая ошибка запоминается,

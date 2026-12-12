@@ -50,8 +50,8 @@ error_t parse_error(std::string_view what, const std::string& detail) {
 
 } // namespace
 
-result_t<json_t> parse_message(std::string_view text) {
-    if (text.size() > limits::k_max_message_bytes) {
+result_t<json_t> parse_message(std::string_view text, size_t max_bytes) {
+    if (text.size() > max_bytes) {
         return make_error(errc_t::limit_exceeded, "message too large");
     }
     if (!depth_within_limit(text)) {
@@ -268,6 +268,12 @@ json_t to_json(const media_item_t& item) {
     if (!item.m_added_by.empty()) {
         j["added_by"] = item.m_added_by;
     }
+    if (!item.m_group_id.empty()) {
+        j["group_id"] = item.m_group_id;
+    }
+    if (!item.m_group_title.empty()) {
+        j["group_title"] = item.m_group_title;
+    }
     return j;
 }
 
@@ -442,6 +448,8 @@ result_t<media_item_t> parse_media_item(const json_t& value) {
     item.m_duration = r.number("duration", 0, limits::k_max_duration, false, 0);
     item.m_is_live = r.boolean("live", false, false);
     item.m_added_by = r.string("added_by", limits::k_max_id, false);
+    item.m_group_id = r.string("group_id", limits::k_max_group_id, false);
+    item.m_group_title = r.string("group_title", limits::k_max_title, false);
     if (r.ok() && (item.m_source.empty() || item.m_locator.empty())) {
         r.fail("empty source or locator");
     }

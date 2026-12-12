@@ -2,6 +2,7 @@
 
 #include "core/strings.hpp"
 #include "core/time.hpp"
+#include "sources/kodik/kodik_source.hpp"
 #include "sources/ytdlp_formats.hpp"
 
 #include <algorithm>
@@ -25,7 +26,8 @@ constexpr std::array<std::string_view, 17> k_media_extensions = {
 
 } // namespace
 
-web_source_t::web_source_t(std::shared_ptr<tools::ytdlp_t> ytdlp) : m_ytdlp(std::move(ytdlp)) {
+web_source_t::web_source_t(std::shared_ptr<tools::ytdlp_t> ytdlp, kodik_source_t* kodik)
+    : m_ytdlp(std::move(ytdlp)), m_kodik(kodik) {
     m_info.m_id = "web";
     m_info.m_display_name = "Другие сайты";
     m_info.m_caps = {capability_t::metadata, capability_t::live, capability_t::seek, capability_t::quality,
@@ -81,6 +83,11 @@ result_t<std::vector<media_item_t>> web_source_t::resolve_input(std::string_view
     }
     auto info = fetch(*url, ctx);
     if (!info) {
+        if (m_kodik && !ctx.m_cancel.cancelled()) {
+            if (auto kodik_items = m_kodik->resolve_page(input, ctx)) {
+                return kodik_items;
+            }
+        }
         return info.error();
     }
     media_item_t item = item_from_info(*info, m_info.m_id, *url);
@@ -99,6 +106,11 @@ result_t<playback_request_t> web_source_t::resolve_playback(const media_item_t& 
     }
     auto info = fetch(*url, ctx);
     if (!info) {
+        if (m_kodik && !ctx.m_cancel.cancelled()) {
+            if (auto req = m_kodik->resolve_playback(item, prefs, ctx)) {
+                return req;
+            }
+        }
         return info.error();
     }
     auto request = build_playback_request(*info, prefs);

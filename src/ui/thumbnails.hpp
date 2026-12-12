@@ -42,7 +42,7 @@ private:
         std::list<std::string>::iterator m_lru;
     };
 
-    void start(const std::string& url);
+    void start(const std::string& url, bool allow_proxy = true);
     void finish(const std::string& url, std::vector<unsigned char> rgba, int width, int height);
     void evict();
     void pump_queue();

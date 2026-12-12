@@ -342,6 +342,22 @@ TEST_CASE("two clients stay in sync through a real server, survive reconnect") {
     CHECK(alice.m_player.position() > 120.0);
     CHECK(std::abs(alice.m_player.position() - bob.m_player.position()) < 0.08);
 
+    auto episode = item;
+    episode.m_locator = "fake:episode";
+    episode.m_group_id = "series";
+    episode.m_group_title = "Series";
+    alice.m_room.queue_add({episode}, "end");
+    REQUIRE(pump_until(main, [&] { return alice.m_room.room().m_queue.m_items.size() == 2; },
+                       std::chrono::seconds(3), tick_all));
+    REQUIRE(alice.m_room.current_item());
+    alice.m_room.queue_move(alice.m_room.current_item()->m_id, 0, "series");
+    const auto grouped = [&] {
+        const auto& a = alice.m_room.room().m_queue.m_items;
+        const auto& b = bob.m_room.room().m_queue.m_items;
+        return a.size() == 2 && a == b && a.front().m_group_id == "series" && a.front().m_group_title == "Series";
+    };
+    REQUIRE(pump_until(main, grouped, std::chrono::seconds(3), tick_all));
+
     // Обрыв соединения Боба: переподключение и восстановление того же членства.
     const std::string bob_id = bob.m_room.member_id();
     socks.drop_all();
@@ -351,6 +367,7 @@ TEST_CASE("two clients stay in sync through a real server, survive reconnect") {
                                           bob.m_joins >= 2; },
                        std::chrono::seconds(10), tick_all));
     CHECK(bob.m_room.member_id() == bob_id);
+    CHECK(grouped());
     CHECK(bob.m_room.room().m_members.size() == 2);
     pump_until(main, [] { return false; }, std::chrono::milliseconds(1500), tick_all);
     CHECK(bob.m_player.playing());
@@ -386,6 +403,60 @@ TEST_CASE("two clients stay in sync through a real server, survive reconnect") {
     server_io.run_sync([&] { server->stop(); });
     pump_until(main, [] { return false; }, std::chrono::milliseconds(100));
     server_io.run_sync([&] { server.reset(); });
+}
+
+TEST_CASE("queue_add preserves order across count and serialized byte limits") {
+    for (const std::string mode : {"play", "next", "end"}) {
+        for (const int count : {50, 51, 101, 500}) {
+            CAPTURE(mode);
+            CAPTURE(count);
+            task_queue_t main;
+            worker_pool_t pool(1);
+            media::source_registry_t registry;
+            registry.add(std::make_unique<fake_source_t>());
+            participant_t solo(main, registry, pool);
+            solo.m_room.connect("local", [&](client::transport_t::callbacks_t cb) {
+                return client::make_local_transport(main, std::move(cb));
+            }, "Solo");
+            solo.m_room.create_room({});
+            const auto tick = [&] { solo.tick(); };
+            REQUIRE(pump_until(main, [&] { return solo.m_room.in_room(); }, std::chrono::seconds(3), tick));
+            media_item_t seed;
+            seed.m_source = "fake";
+            seed.m_locator = "fake:seed";
+            seed.m_duration = 100;
+            auto tail = seed;
+            tail.m_locator = "fake:tail";
+            auto& room = solo.m_room;
+            const bool empty = count == 500;
+            if (!empty) {
+                room.queue_add({seed, tail}, "end");
+                REQUIRE(pump_until(main, [&] { return room.current_item() != nullptr; },
+                                   std::chrono::seconds(3), tick));
+            }
+
+            std::vector<media_item_t> items;
+            for (int i = 0; i < count; ++i) {
+                auto item = seed;
+                item.m_locator = "fake:" + std::to_string(i);
+                if (count == 50) {
+                    item.m_group_id.assign(512, '"');
+                    item.m_group_title.assign(300, 'x');
+                }
+                items.push_back(item);
+            }
+            room.queue_add(items, mode);
+            const auto& queue = room.room().m_queue.m_items;
+            REQUIRE(pump_until(main, [&] { return queue.size() == items.size() + (empty ? 0 : 2); },
+                               std::chrono::seconds(5), tick));
+            const size_t start = empty ? 0 : (mode == "end" ? 2 : 1);
+            for (size_t i = 0; i < items.size(); ++i) {
+                CHECK(queue[start + i].m_locator == items[i].m_locator);
+            }
+            REQUIRE(room.current_item());
+            CHECK(room.current_item()->m_locator == (empty || mode == "play" ? "fake:0" : "fake:seed"));
+        }
+    }
 }
 
 TEST_CASE("local transport runs a room in-process") {
@@ -1194,8 +1265,13 @@ TEST_CASE("direct room switch reloads playback even when item id matches") {
                        std::chrono::seconds(5), tick_all));
     const int loads_before = guest.m_player.m_loads;
 
+    REQUIRE(guest.m_room.can_edit_queue());
+    guest.m_room.defer_queue_edit("i1", 1);
+    guest.m_room.defer_queue_edit("i1");
+    REQUIRE(guest.m_room.next_queue_edit_ms() > 0);
     // Прямое переключение в комнату Б без leave_room().
     guest.m_room.join_room(host_b.m_room.room().m_room_id, {});
+    CHECK(guest.m_room.next_queue_edit_ms() == 0);
     REQUIRE(pump_until(main, [&] {
         return guest.m_room.in_room() && guest.m_room.room().m_room_id == host_b.m_room.room().m_room_id &&
                guest.m_player.m_loads > loads_before && guest.m_player.playing();
@@ -1214,6 +1290,31 @@ TEST_CASE("direct room switch reloads playback even when item id matches") {
         CHECK_FALSE(summary.m_now_playing.empty());
         CHECK(summary.m_members >= 1);
     }
+
+    REQUIRE(guest.m_room.room().m_queue.m_items.size() == 1);
+    CHECK(guest.m_room.room().m_queue.m_items.front().m_locator == "fake:video-b");
+
+    // Проверяем и обновление, и снимок при повторном входе через настоящий WebSocket.
+    auto large = item_b;
+    large.m_locator.append(1800, 'x');
+    large.m_group_id.assign(400, 'g');
+    large.m_group_title.assign(250, 't');
+    REQUIRE(host_b.m_room.queue_add(std::vector<media_item_t>(449, large), "end"));
+    REQUIRE(pump_until(main, [&] { return guest.m_room.room().m_queue.m_items.size() == 450; },
+                       std::chrono::seconds(15), tick_all));
+    const auto before = guest.m_room.room().m_queue;
+    REQUIRE(protocol::serialize(protocol::to_json(before)).size() > 1024 * 1024);
+    for (const auto mode : {"play", "next", "end"}) {
+        CHECK_FALSE(guest.m_room.queue_add(std::vector<media_item_t>(51, item_a), mode));
+    }
+    guest.m_room.reconnect_now();
+    REQUIRE(pump_until(main, [&] { return guest.m_joins == 3; }, std::chrono::seconds(10), tick_all));
+    CHECK(guest.m_room.room().m_queue.m_items == before.m_items);
+    REQUIRE(guest.m_room.current_item());
+    CHECK(guest.m_room.current_item()->m_id == "i1");
+    REQUIRE(guest.m_room.queue_add(std::vector<media_item_t>(50, item_a), "next"));
+    REQUIRE(pump_until(main, [&] { return host_b.m_room.room().m_queue.m_items.size() == 500; },
+                       std::chrono::seconds(10), tick_all));
 
     guest.m_room.disconnect();
     host_a.m_room.disconnect();

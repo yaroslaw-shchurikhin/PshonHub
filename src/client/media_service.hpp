@@ -26,6 +26,7 @@ public:
     using items_callback_t = std::function<void(result_t<std::vector<media_item_t>>)>;
     using playback_callback_t = std::function<void(result_t<media::playback_request_t>)>;
     using segments_callback_t = std::function<void(result_t<std::vector<media::skip_segment_t>>)>;
+    using thumbnail_callback_t = std::function<void(result_t<std::string>)>;
 
     media_service_t(media::source_registry_t& registry, worker_pool_t& pool, task_queue_t& main,
                     context_factory_t context_factory);
@@ -41,6 +42,7 @@ public:
     std::shared_ptr<cancel_source_t> resolve_playback(media_item_t item, media::playback_preferences_t prefs,
                                                       playback_callback_t callback);
     std::shared_ptr<cancel_source_t> skip_segments(media_item_t item, segments_callback_t callback);
+    std::shared_ptr<cancel_source_t> resolve_thumbnail(media_item_t item, thumbnail_callback_t callback);
     void invalidate(const media_item_t& item);
 
 private:

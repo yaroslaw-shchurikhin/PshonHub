@@ -634,7 +634,7 @@ struct service_t::impl_t {
                              {"max_queue", limits::k_max_queue},
                              {"max_members", m_config.m_max_members_per_room}};
         // Совместимые расширения протокола 1: клиент включает их, только если сервер их назвал.
-        welcome["features"] = {"queue_update", "queue_shuffle", "repeat", "skip_sponsors", "reload", "companion",
+        welcome["features"] = {"queue_groups", "queue_update", "queue_shuffle", "repeat", "skip_sponsors", "reload", "companion",
                                "request_id", "live", "live_seek", "persistent_rooms"};
         if (seq) {
             welcome["seq"] = *seq;
@@ -1271,6 +1271,24 @@ struct service_t::impl_t {
                 send_error(session.m_id, error_code::k_not_found, "item not found", seq);
                 return;
             }
+            if (j.contains("group_id")) {
+                const auto group = r.string("group_id", limits::k_max_group_id);
+                if (!r.ok()) {
+                    send_error(session.m_id, error_code::k_bad_message, r.error(), seq);
+                    return;
+                }
+                std::string title;
+                if (!group.empty()) {
+                    const auto it = std::ranges::find(items, group, &media_item_t::m_group_id);
+                    if (it == items.end()) {
+                        send_error(session.m_id, error_code::k_not_found, "group not found", seq);
+                        return;
+                    }
+                    title = it->m_group_title;
+                }
+                items[*index].m_group_id = group;
+                items[*index].m_group_title = std::move(title);
+            }
             media_item_t item = std::move(items[*index]);
             items.erase(items.begin() + static_cast<std::ptrdiff_t>(*index));
             const size_t target = std::min(to, items.size());
@@ -1353,6 +1371,12 @@ struct service_t::impl_t {
             item.m_author = update->m_author;
             item.m_thumbnail = update->m_thumbnail;
             item.m_duration = update->m_duration;
+            if (!update->m_group_id.empty()) {
+                item.m_group_id = update->m_group_id;
+            }
+            if (!update->m_group_title.empty()) {
+                item.m_group_title = str::truncate_utf8(update->m_group_title, limits::k_max_title);
+            }
             if (item.m_is_live != update->m_is_live && item.m_id == room.m_playback.m_timeline.m_item_id) {
                 current_live_changed = true;
             }

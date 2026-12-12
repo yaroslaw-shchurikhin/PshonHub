@@ -55,7 +55,8 @@ void draw_pip_window(app_t& app, pip_ui_state_t& state, const video_frame_t& fra
         state.m_controls_until_ms = now_ms + k_hide_after_ms;
     }
     state.m_last_mouse = io.MousePos;
-    const bool show = state.m_force_controls || ImGui::IsAnyItemActive() || (inside && now_ms < state.m_controls_until_ms);
+    const bool has_skip = !pb.is_live() && active_skip_chapter(pb.chapters(), pb.display_position(time::steady_us())).has_value();
+    const bool show = state.m_force_controls || has_skip || ImGui::IsAnyItemActive() || (inside && now_ms < state.m_controls_until_ms);
     state.m_controls_visible = show;
     state.m_hovered = inside;
 
@@ -179,6 +180,28 @@ void draw_pip_window(app_t& app, pip_ui_state_t& state, const video_frame_t& fra
             push_role(text_role_t::meta);
             time_readout(pb.display_position(now_us), pb.duration(), color(p.m_on_video), btn);
             ImGui::PopFont();
+        }
+        if (!live && size.x > scaled(tok::pip_title_min_w)) {
+            const double pos_sec = pb.display_position(now_us);
+            if (const auto skip = active_skip_chapter(pb.chapters(), pos_sec)) {
+                const float after_x = ImGui::GetItemRectMax().x;
+                const float avail_right = (max.x - pad) - (after_x + scaled(tok::space_sm));
+                if (avail_right >= scaled(tok::button_w)) {
+                    const bool can_skip = control && pb.can_seek();
+                    const double dur = pb.duration();
+                    const double target_sec =
+                        (dur > 1.0 && skip->m_end >= dur - 0.5) ? std::max(pos_sec, dur - 0.5) : skip->m_end;
+                    const std::string tip =
+                        can_skip ? std::format("{} ({})", skip->m_label, str::format_duration(target_sec))
+                                 : std::string(no_control);
+                    const ImVec2 btn_max(max.x - pad, ImGui::GetItemRectMax().y);
+                    if (skip_chapter_overlay_button("##pip_skip_chapter", skip->m_short_label, btn_max, avail_right, true,
+                                                    can_skip, tip.c_str())) {
+                        app.note_local_watch_action();
+                        pb.seek(target_sec);
+                    }
+                }
+            }
         }
         ImGui::EndChild();
         // Области элементов управления не должны перетаскивать окно (hit-test).

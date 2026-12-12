@@ -124,6 +124,12 @@ void app_t::prepare_shutdown() {
             background.m_cancel->cancel();
         }
     }
+    for (const auto& c : m_lazy_thumb_cancels) {
+        if (c) {
+            c->cancel();
+        }
+    }
+    m_lazy_thumb_queue.clear();
     if (m_backdrop) {
         m_backdrop->cancel();
     }
@@ -415,6 +421,9 @@ int64_t app_t::next_wakeup_ms(int64_t now_us) const {
     if (m_room->state() != client::connection_state_t::offline) {
         wake = std::min<int64_t>(wake, 500); // пинги и переподключение
     }
+    if (const auto next = m_room->next_queue_edit_ms()) {
+        wake = std::min<int64_t>(wake, std::max<int64_t>(1, next - now_ms));
+    }
     for (const auto& t : m_toasts) {
         if (!t.m_hovered) {
             wake = std::min<int64_t>(wake, std::max<int64_t>(1, t.m_remaining_ms));
@@ -552,6 +561,11 @@ void app_t::on_room_error(const std::string& code, const std::string& message) {
             m_room->join_room(m_pending_join->m_room, m_pending_join->m_password);
             m_pending_join.reset();
         }
+        return;
+    }
+    if (code == protocol::error_code::k_limit && message == "queue is full") {
+        const auto free_slots = protocol::limits::k_max_queue - m_room->room().m_queue.m_items.size();
+        notify(std::format("Недостаточно места в очереди. Свободных мест: {}", free_slots), toast_level_t::warning);
         return;
     }
     const std::string text = error_text(code, message);
@@ -737,8 +751,7 @@ void app_t::add_input(const std::string& text, std::string_view mode) {
             notify(items.error().m_message, toast_level_t::error);
             return;
         }
-        add_items(*items, mode_copy);
-        if (items->size() > 1) {
+        if (add_items(*items, mode_copy) && items->size() > 1) {
             notify(std::format("Добавлено элементов: {}", items->size()), toast_level_t::success);
         }
     });
@@ -765,7 +778,9 @@ bool app_t::add_external_link(std::string_view text) {
 // Элемент попадает в очередь сразу (ссылка и превью), а заголовок, автор и длительность
 // приходят следом сообщением queue_update: разбор видео через yt-dlp занимает секунды.
 void app_t::add_instantly(const std::string& input, media_item_t placeholder, std::string_view mode) {
-    m_room->queue_add({placeholder}, mode);
+    if (!m_room->queue_add({placeholder}, mode)) {
+        return;
+    }
     const uint64_t id = m_next_add++;
     auto cancel = m_media->resolve_input(input, [this, id, placeholder, alive = m_alive](
                                                     result_t<std::vector<media_item_t>> items) {
@@ -872,15 +887,126 @@ void app_t::cancel_adding() {
     m_pending_adds.clear();
 }
 
-void app_t::add_items(const std::vector<media_item_t>& items, std::string_view mode) {
+bool app_t::add_items(const std::vector<media_item_t>& items, std::string_view mode) {
     if (!m_room->can_edit_queue()) {
         notify("Нет прав на изменение очереди", toast_level_t::warning);
-        return;
+        return false;
+    }
+    if (!m_room->queue_add(items, mode)) {
+        return false;
     }
     if (mode == "play") {
         note_local_watch_action();
     }
-    m_room->queue_add(items, mode);
+    return true;
+}
+
+void app_t::remove_queue_items(const std::vector<std::string>& ids) {
+    if (!m_room->can_edit_queue() || ids.empty()) {
+        return;
+    }
+    if (ids.size() >= m_room->room().m_queue.m_items.size()) {
+        m_room->queue_clear();
+        return;
+    }
+    if (m_room->is_local() || ids.size() <= 20) {
+        for (const auto& id : ids) {
+            m_room->queue_remove(id);
+        }
+        return;
+    }
+    for (const auto& id : ids) {
+        m_room->defer_queue_edit(id);
+    }
+}
+
+void app_t::move_queue_group(size_t src_begin, size_t src_end, size_t insert_before) {
+    if (!m_room->can_edit_queue() || src_begin >= src_end) {
+        return;
+    }
+    const auto& items = m_room->room().m_queue.m_items;
+    if (src_end > items.size()) {
+        return;
+    }
+    insert_before = std::min(insert_before, items.size());
+    if (insert_before >= src_begin && insert_before <= src_end) {
+        return;
+    }
+    std::vector<std::pair<std::string, size_t>> ops;
+    const size_t count = src_end - src_begin;
+    ops.reserve(count);
+    for (size_t k = 0; k < count; ++k) {
+        const size_t dest = insert_before < src_begin ? (insert_before + k) : (insert_before - 1);
+        ops.emplace_back(items[src_begin + k].m_id, dest);
+    }
+    if (m_room->is_local() || ops.size() <= 20) {
+        for (const auto& [id, dest] : ops) {
+            m_room->queue_move(id, dest);
+        }
+        return;
+    }
+    for (auto& op : ops) {
+        m_room->defer_queue_edit(std::move(op.first), op.second);
+    }
+}
+
+const std::string& app_t::effective_thumbnail(const media_item_t& item) {
+    if (item.m_locator.empty()) {
+        return item.m_thumbnail;
+    }
+    const auto it = m_lazy_thumbs.find(item.m_locator);
+    if (it != m_lazy_thumbs.end()) {
+        if (!it->second.m_pending && !it->second.m_url.empty()) {
+            // Пока новый кадр серии ещё скачивается в текстуру, оставляем уже готовый постер тайтла без мигания.
+            if (m_thumbnails->get(it->second.m_url) != nullptr || item.m_thumbnail.empty()) {
+                return it->second.m_url;
+            }
+        }
+        return item.m_thumbnail;
+    }
+    const auto* src = m_media->registry().find(item.m_source);
+    if (!src || !src->info().m_caps.has(media::capability_t::lazy_thumbnail)) {
+        return item.m_thumbnail;
+    }
+    if (m_lazy_thumbs.size() >= 600) {
+        std::erase_if(m_lazy_thumbs, [](const auto& kv) { return !kv.second.m_pending; });
+    }
+    m_lazy_thumbs.emplace(item.m_locator, lazy_thumb_entry_t{{}, true});
+    m_lazy_thumb_queue.push_back(item);
+    pump_lazy_thumbnails();
+    return item.m_thumbnail;
+}
+
+void app_t::pump_lazy_thumbnails() {
+    constexpr int k_max_parallel = 3;
+    if (m_shutdown_prepared) {
+        return;
+    }
+    while (m_lazy_thumbs_in_flight < k_max_parallel && !m_lazy_thumb_queue.empty()) {
+        media_item_t next = std::move(m_lazy_thumb_queue.front());
+        m_lazy_thumb_queue.pop_front();
+        const std::string locator = next.m_locator;
+        ++m_lazy_thumbs_in_flight;
+        auto cancel = m_media->resolve_thumbnail(
+            std::move(next), [this, alive = m_alive, locator](result_t<std::string> res) {
+                if (!*alive) {
+                    return;
+                }
+                m_lazy_thumbs_in_flight = std::max(0, m_lazy_thumbs_in_flight - 1);
+                if (const auto it = m_lazy_thumbs.find(locator); it != m_lazy_thumbs.end()) {
+                    it->second.m_pending = false;
+                    if (res && !res->empty()) {
+                        it->second.m_url = std::move(*res);
+                        m_thumbnails->get(it->second.m_url);
+                    }
+                }
+                pump_lazy_thumbnails();
+            });
+        if (m_lazy_thumb_cancels.size() >= 64) {
+            m_lazy_thumb_cancels.erase(m_lazy_thumb_cancels.begin(), m_lazy_thumb_cancels.begin() + 32);
+        }
+        m_lazy_thumb_cancels.push_back(std::move(cancel));
+    }
 }
 
 void app_t::run_search() {

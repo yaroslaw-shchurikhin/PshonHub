@@ -1,7 +1,11 @@
 #include "app/sources_setup.hpp"
 #include "client/media_service.hpp"
+#include "core/paths.hpp"
 #include "player/mpv_player.hpp"
+#include "protocol/codec.hpp"
 #include "sources/direct/direct_source.hpp"
+#include "sources/kodik/kodik_source.hpp"
+#include "sources/queue_groups.hpp"
 #include "sources/twitch/twitch_source.hpp"
 #include "sources/web/web_source.hpp"
 #include "sources/youtube/youtube_source.hpp"
@@ -16,6 +20,19 @@
 using namespace ph;
 using namespace ph::sources;
 using nlohmann::json;
+
+TEST_CASE("legacy group keys come from the source locator, never the room-local item id") {
+    media_item_t item;
+    item.m_id = "i1";
+    item.m_source = "youtube";
+    item.m_locator = "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL1234567890abc";
+    CHECK(legacy_group_id(item) == "yt:PL1234567890abc");
+    item.m_locator = "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RD1234567890abc";
+    CHECK(legacy_group_id(item).empty());
+    item.m_source = "kodik";
+    item.m_locator = "https://example.org/series/42?episode=3";
+    CHECK(legacy_group_id(item) == "https://example.org/series/42");
+}
 
 TEST_CASE("youtube link parsing") {
     using yt = youtube_source_t;
@@ -32,8 +49,46 @@ TEST_CASE("youtube link parsing") {
 
     auto tool = std::make_shared<tools::ytdlp_t>([] { return tools::ytdlp_config_t{}; });
     youtube_source_t source(tool);
+    media_item_t entry;
+    entry.m_locator = "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL1234567890abc";
+    const auto copied = source.item_url(entry);
+    CHECK(copied == "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+    CHECK(source.quick_item(copied).has_value());
+    CHECK_FALSE(source.quick_item(entry.m_locator).has_value());
     CHECK(source.accepts("https://www.youtube.com/@channel"));
     CHECK_FALSE(source.accepts("https://vimeo.com/123"));
+}
+
+TEST_CASE("Kodik validates explicit episodes and fits translated metadata into the queue") {
+    kodik_source_t source;
+    kodik_source_t::player_page_t page;
+    const std::string url = "https://example.org/serial/123";
+    kodik_source_t::serial_episode_t ep;
+    ep.m_season = 2;
+    ep.m_number = 3;
+    for (int i = 0; i < 100; ++i) {
+        ep.m_title += "Серия";
+        page.m_translation_title += "Студия";
+    }
+    page.m_episodes.push_back(ep);
+    CHECK_FALSE(source.player_items(page, url, 2, 4, "Сериал"));
+    CHECK_FALSE(source.player_items(page, url, 1, 3));
+    auto single = source.player_items(page, url, 2, 3, "Сериал");
+    REQUIRE(single);
+    REQUIRE(single->size() == 1);
+    CHECK(single->front().m_locator == url + "?season=2&episode=3");
+    CHECK(single->front().m_group_id.empty());
+    ep.m_number = 4;
+    page.m_episodes.push_back(ep);
+    CHECK_FALSE(source.player_items(page, url, 2, 5, "Сериал"));
+    auto items = source.player_items(page, url, 2, std::nullopt);
+    REQUIRE(items);
+    REQUIRE(items->size() == 2);
+    for (const auto& item : *items) {
+        CHECK_FALSE(item.m_group_title.empty());
+        CHECK_FALSE(item.m_author.empty());
+        CHECK(protocol::parse_media_item(protocol::to_json(item)));
+    }
 }
 
 TEST_CASE("twitch link parsing") {
@@ -510,6 +565,8 @@ TEST_CASE("pages of other sites go to yt-dlp, media files go to the direct sourc
     CHECK(source_of("https://example.com/movie.mp4") == "direct");
     CHECK(source_of("https://www.youtube.com/watch?v=dQw4w9WgXcQ") == "youtube");
     CHECK(source_of("https://www.twitch.tv/somechannel") == "twitch");
+    CHECK(source_of("https://animego.me/anime/o-moyem-pererozhdenii-v-mech-2-3805") == "kodik");
+    CHECK(source_of("https://kodikplayer.com/seria/1675444/8f5ae48e42bf98760ed65f5d0ee3d8c3/720p") == "kodik");
     // Ссылки, скопированные из адресной строки без схемы, в кавычках или с пробелами.
     CHECK(source_of("www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ&start_radio=1") == "youtube");
     CHECK(source_of("youtube.com/watch?v=dQw4w9WgXcQ") == "youtube");
@@ -561,6 +618,8 @@ TEST_CASE("youtube quick item: instant placeholder for single videos only") {
     CHECK(item->m_thumbnail == "https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg");
     CHECK(item->m_title.empty());
     CHECK_FALSE(source.quick_item("https://www.youtube.com/playlist?list=PL1234567890abc"));
+    CHECK_FALSE(source.quick_item("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL1234567890abc"));
+    CHECK(source.quick_item("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ&start_radio=1"));
     CHECK_FALSE(source.quick_item("https://www.youtube.com/@channel"));
     // Без HTTP-клиента источник не обещает отрезков SponsorBlock.
     CHECK_FALSE(source.info().m_caps.has(media::capability_t::skip_segments));
@@ -729,4 +788,112 @@ TEST_CASE("http_chunk_size is taken for direct streams, clamped, and wired to la
     CHECK(base.find("request_size=") == std::string::npos);
     CHECK(base.find("reconnect=1") != std::string::npos);
     CHECK(player::mpv_player_t::build_stream_lavf_options(10485760) == base + ",request_size=10485760");
+}
+
+TEST_CASE("kodik embed extraction, cipher decoding, translations and episodes") {
+    // Извлечение и нормализация iframe-ссылок Kodik (включая удаление translations=false и экранирование JSON).
+    const auto norm = kodik_source_t::normalize_embed_url(
+        "//kodikplayer.com/seria/1675444/8f5ae48e42bf98760ed65f5d0ee3d8c3/720p?translations=false&amp;min_age=16");
+    REQUIRE(norm);
+    CHECK(*norm == "https://kodikplayer.com/seria/1675444/8f5ae48e42bf98760ed65f5d0ee3d8c3/720p?min_age=16");
+
+    const auto from_html = kodik_source_t::extract_embed_url(
+        R"(<div class="box"><iframe src="\/\/kodik.info\/serial\/59123\/0123456789abcdef0123456789abcdef\/720p?translations=false" allowfullscreen></iframe></div>)");
+    REQUIRE(from_html);
+    CHECK(*from_html == "https://kodik.info/serial/59123/0123456789abcdef0123456789abcdef/720p");
+
+    // Декодирование шифра Kodik (ROT18 -> Base64): "//cloud2.solodcdn.com/stream/720.mp4:hls:manifest.m3u8"
+    // Base64("//cloud2.solodcdn.com/stream/720.mp4:hls:manifest.m3u8") =
+    // "Ly9jbG91ZDIuc29sb2RjZG4uY29tL3N0cmVhbS83MjAubXA0OmhsczptYW5pZmVzdC5tM3U4"
+    // Обратный сдвиг -18 (+8) даёт входную строку Kodik:
+    const std::string b64 = "Ly9jbG91ZDIuc29sb2RjZG4uY29tL3N0cmVhbS83MjAubXA0OmhsczptYW5pZmVzdC5tM3U4";
+    std::string encoded;
+    for (const char ch : b64) {
+        if (ch >= 'A' && ch <= 'Z') {
+            encoded.push_back(static_cast<char>('A' + (ch - 'A' + 8) % 26));
+        } else if (ch >= 'a' && ch <= 'z') {
+            encoded.push_back(static_cast<char>('a' + (ch - 'a' + 8) % 26));
+        } else {
+            encoded.push_back(ch);
+        }
+    }
+    const auto decoded = kodik_source_t::decode_stream_url(encoded, 18);
+    REQUIRE(decoded);
+    CHECK(*decoded == "https://cloud2.solodcdn.com/stream/720.mp4:hls:manifest.m3u8");
+
+    const json ftor_json = {
+        {"links",
+         {
+             {"360", json::array({{{"src", "//cloud2.solodcdn.com/stream/360.mp4:hls:manifest.m3u8"}}})},
+             {"720", json::array({{{"src", encoded}}})},
+         }},
+    };
+    const auto streams = kodik_source_t::parse_ftor_links(ftor_json, 18);
+    REQUIRE(streams);
+    REQUIRE(streams->size() == 2);
+    CHECK(streams->at(360) == "https://cloud2.solodcdn.com/stream/360.mp4:hls:manifest.m3u8");
+    CHECK(streams->at(720) == "https://cloud2.solodcdn.com/stream/720.mp4:hls:manifest.m3u8");
+
+    // Разбор HTML страницы плеера Kodik: параметры подписи, озвучки, превью и главы опенинга/эндинга.
+    const std::string player_html = R"HTML(
+        <script>
+          var urlParams = '{"d":"animego.me","d_sign":"sig_d","pd":"kodikplayer.com","pd_sign":"sig_pd","ref":"https%3A%2F%2Fanimego.me%2F","ref_sign":"sig_ref"}';
+          var translationId = 557;
+          var translationTitle = "JAM";
+          playerSettings.skipButton = parseSkipButton("01:50-03:22,22:25-24:04", "anime");
+          var vInfo = {};
+          vInfo.type = 'seria';
+          vInfo.hash = '8f5ae48e42bf98760ed65f5d0ee3d8c3';
+          vInfo.id = '1675444';
+          var thumbnails = ["//cloud2.solodcdn.com/thumb001.jpg"];
+        </script>
+        <div class="movie-translations-box">
+          <select>
+            <option value="3861" data-id="3861" data-translation-type="voice" data-media-id="1673609" data-media-hash="aeca7c6eb39c7789ef94dec1bf1787a9" data-media-type="seria" data-title="AniLiberty">AniLiberty</option>
+            <option value="557" data-id="557" data-translation-type="voice" data-media-id="1675444" data-media-hash="8f5ae48e42bf98760ed65f5d0ee3d8c3" data-media-type="seria" data-title="JAM" selected="selected">JAM</option>
+            <option value="999" data-id="999" data-translation-type="subtitles" data-media-id="1675999" data-media-hash="11112222333344445555666677778888" data-media-type="seria" data-title="Crunchyroll">Crunchyroll</option>
+          </select>
+        </div>
+    )HTML";
+    const auto page = kodik_source_t::parse_player_page(
+        player_html, "https://kodikplayer.com/seria/1675444/8f5ae48e42bf98760ed65f5d0ee3d8c3/720p");
+    REQUIRE(page);
+    CHECK(page->m_media_type == "seria");
+    CHECK(page->m_media_id == "1675444");
+    CHECK(page->m_domain == "animego.me");
+    CHECK(page->m_d_sign == "sig_d");
+    CHECK(page->m_ref == "https://animego.me/");
+    CHECK(page->m_thumbnail == "https://cloud2.solodcdn.com/thumb001.jpg");
+    REQUIRE(page->m_translations.size() == 3);
+    CHECK(page->m_translations[0].m_title == "AniLiberty");
+    CHECK(page->m_translations[1].m_selected);
+    CHECK(page->m_translations[2].m_subtitles);
+    REQUIRE(page->m_chapters.size() == 4);
+    CHECK(page->m_chapters[1].m_title == "Опенинг");
+    CHECK(page->m_chapters[1].m_start == doctest::Approx(110.0));
+    CHECK(page->m_chapters[1].m_end == doctest::Approx(202.0));
+    CHECK(page->m_chapters[3].m_title == "Эндинг");
+
+    // Если у серии размечен только опенинг после вступления, следом должна добавляться глава «Серия».
+    const auto op_only = kodik_source_t::parse_skip_chapters("01:15-02:45");
+    REQUIRE(op_only.size() == 3);
+    CHECK(op_only[0].m_title == "Вступление");
+    CHECK(op_only[1].m_title == "Опенинг");
+    CHECK(op_only[2].m_title == "Серия");
+
+    // Разбор блока плеера AnimeGO: серии и провайдер Kodik среди других плееров.
+    const std::string animego_html = R"HTML(
+        <div class="player-video-bar__item" data-episode-number="2" data-episode="54406"></div>
+        <div class="player-video-bar__item" data-episode-number="1" data-episode="48810"></div>
+        <div class="player-video-bar__item" data-episode-number="1" data-episode="48810"></div>
+        <span data-player="//aniboom.one/embed/mkPdyWnMOQA?episode=1" data-provider-slug="aniboom"></span>
+        <span data-player="//kodikplayer.com/seria/1675444/8f5ae48e42bf98760ed65f5d0ee3d8c3/720p?translations=false&amp;min_age=16" data-provider-slug="kodik"></span>
+    )HTML";
+    const auto ag = kodik_source_t::parse_animego_player(animego_html);
+    CHECK(ag.m_embed_url == "https://kodikplayer.com/seria/1675444/8f5ae48e42bf98760ed65f5d0ee3d8c3/720p?min_age=16");
+    REQUIRE(ag.m_episodes.size() == 2);
+    CHECK(ag.m_episodes[0].m_number == 1);
+    CHECK(ag.m_episodes[0].m_id == "48810");
+    CHECK(ag.m_episodes[1].m_number == 2);
+    CHECK(ag.m_episodes[1].m_id == "54406");
 }

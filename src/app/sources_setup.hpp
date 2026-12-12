@@ -4,6 +4,7 @@
 #include "media/source.hpp"
 #include "sources/direct/direct_source.hpp"
 #include "sources/kick/kick_chat.hpp"
+#include "sources/kodik/kodik_source.hpp"
 #include "sources/local/local_source.hpp"
 #include "sources/twitch/twitch_chat.hpp"
 #include "sources/twitch/twitch_source.hpp"
@@ -24,8 +25,11 @@ inline void register_sources(media::source_registry_t& registry, const std::shar
                              net::http_client_t* http = nullptr) {
     registry.add(std::make_unique<sources::youtube_source_t>(ytdlp, http));
     registry.add(std::make_unique<sources::twitch_source_t>(ytdlp));
+    auto kodik = std::make_unique<sources::kodik_source_t>(http);
+    sources::kodik_source_t* kodik_ptr = kodik.get();
+    registry.add(std::move(kodik));
     registry.add(std::make_unique<sources::local_source_t>());
-    registry.add(std::make_unique<sources::web_source_t>(ytdlp));
+    registry.add(std::make_unique<sources::web_source_t>(ytdlp, kodik_ptr));
     registry.add(std::make_unique<sources::direct_source_t>());
 }
 
