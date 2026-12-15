@@ -121,6 +121,12 @@ inline constexpr float room_switcher_list_max_h = 300.0f;
 inline constexpr float room_card_pad = 10.0f;
 inline constexpr float stream_card_min_w = 296.0f; // карточка эфира в хабе на пустой сцене
 inline constexpr float stream_card_btn_h = 32.0f;  // кнопка действия внутри карточки эфира
+inline constexpr float streamers_max_w = 780.0f;   // ширина колонки раздела «Стримеры»
+inline constexpr float streamer_row_h = 62.0f;     // строка стримера в эфире
+inline constexpr float streamer_offline_row_h = 50.0f; // строка стримера не в сети
+inline constexpr float streamer_badge_size = 28.0f;    // квадратный бейдж площадки
+inline constexpr float streamer_chip_h = 30.0f;        // фильтр площадки в разделе «Стримеры»
+inline constexpr float streamer_now_playing_h = 40.0f; // плашка «Сейчас в комнате» over «Стримеры»
 // Отдельное окно эфира (точки окна ОС): ширина по умолчанию, минимум (кнопки полосы управления и кадр)
 // и отступ от края рабочей области экрана при первом открытии.
 inline constexpr float detached_w = 640.0f;

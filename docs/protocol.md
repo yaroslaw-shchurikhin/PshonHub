@@ -90,6 +90,7 @@ PBKDF2-SHA256 и сообщает участникам лишь факт нал�
 | `live` | прямые трансляции: `stream_*`, право `stream`, флаг `away` в статусе, элемент очереди `live` |
 | `live_seek` | перемотка эфира: `seek` для элемента `live`, поле `edge` у `seek`, поле `shifted` в `playback` |
 | `persistent_rooms` | создание постоянных комнат из клиента: необязательное поле `persistent` (`bool`) в `create_room` |
+| `streamers` | постоянный список стримеров комнаты: `streamer_add`, `streamer_remove`, `streamers` и `snapshot.streamers` |
 
 **Перемотка эфира (расширение `live_seek`, [ADR 0031](adr/0031-live-rewind.md)).** Пока `shifted` нет или
 `false`, эфир идёт «в эфире»: позиция шкалы не синхронизируется, у каждого участника свой живой край.
@@ -206,6 +207,27 @@ TURN дольше `ttl` зритель восстанавливает повто
 `away: true` в `status` — участник смотрит трансляцию в своём окне и не загружает текущий элемент очереди:
 он не задерживает общий старт и буферизацию. Старые клиенты поля не знают и не отправляют.
 
+### Стримеры комнаты (расширение `streamers`)
+
+Список постоянных стримеров комнаты ([ADR 0034](adr/0034-room-streamers.md)). Сервер хранит только каналы
+и синхронизирует список между участниками; проверку «в эфире» клиенты выполняют сами у площадок.
+
+Клиент → сервер (требуется право `queue`, поддерживаются `seq` и `request_id`):
+
+| type | поля | описание |
+|---|---|---|
+| `streamer_add` | `streamer`: {`platform`, `channel`, `locator`, `name`?} | добавить канал (≤100 в комнате; повтор `(platform, lower(channel))` — ошибка `duplicate`). Сервер назначает `id` (и в `ack.id`) |
+| `streamer_remove` | `id` | удалить канал из комнаты (нет такого — `not_found`) |
+
+Сервер → клиент:
+
+| type | поля |
+|---|---|
+| `streamers` | `streamers`: [streamer] — после каждого `streamer_add` и `streamer_remove` |
+
+`streamer` = {`id` (≤64 Б), `platform` (`[a-z0-9_-]`, ≤32 Б), `channel` (≤256 Б), `locator` (≤2048 Б),
+`name`? (≤80 Б)}. Для постоянных комнат список сохраняется в `<data-dir>/rooms/<id>.state.json`.
+
 ### Элемент очереди
 
 `media_item` от клиента: `source`, `locator`, `title`, `author`?, `thumbnail`? (только http/https),
@@ -229,8 +251,9 @@ TURN дольше `ttl` зритель восстанавливает повто
 | `reload` | `item`, `by` — перезагрузить элемент (см. «Перезагрузить у всех») |
 | `settings` | `settings`: {`name`, `visibility`, `has_password`, `has_owner_key`, `buffering`, `default_perms`, `auto_advance`, `repeat`?, `skip_sponsors`?, `background`} |
 | `streams`, `stream_*` | см. «Прямые трансляции» |
+| `streamers` | см. «Стримеры комнаты» |
 
-`snapshot` = {`room`, `settings`, `members`, `statuses`, `queue`, `playback`}.
+`snapshot` = {`room`, `settings`, `members`, `statuses`, `queue`, `playback`, `streamers`?}.
 
 `timeline` = {`item`, `paused`, `pos`, `ref`, `rate`}: позиция в момент `t` равна
 `pos + max(0, t − ref)/1000 · rate`, если не `paused`. `ref` может быть в будущем — это запланированный старт.

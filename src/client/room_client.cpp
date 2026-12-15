@@ -462,6 +462,19 @@ void room_client_t::handle_message(const std::string& text) {
         if (m_callbacks.m_on_stream) {
             m_callbacks.m_on_stream(type, j);
         }
+    } else if (type == msg::k_streamers) {
+        std::vector<streamer_t> list;
+        if (j.contains("streamers") && j["streamers"].is_array()) {
+            for (const auto& entry : j["streamers"]) {
+                if (list.size() >= limits::k_max_streamers) {
+                    break;
+                }
+                if (auto parsed = parse_streamer(entry)) {
+                    list.push_back(std::move(*parsed));
+                }
+            }
+        }
+        m_room.m_streamers = std::move(list);
     } else if (type.starts_with("stream_")) {
         if (m_callbacks.m_on_stream) {
             m_callbacks.m_on_stream(type, j);
@@ -780,6 +793,18 @@ void room_client_t::reload_all() {
     }
     json_t m = make_message(msg::k_reload);
     m["item"] = m_room.m_playback.m_timeline.m_item_id;
+    send(std::move(m));
+}
+
+void room_client_t::streamer_add(const streamer_t& streamer) {
+    json_t m = make_message(msg::k_streamer_add);
+    m["streamer"] = to_json(streamer);
+    send(std::move(m));
+}
+
+void room_client_t::streamer_remove(const std::string& id) {
+    json_t m = make_message(msg::k_streamer_remove);
+    m["id"] = id;
     send(std::move(m));
 }
 

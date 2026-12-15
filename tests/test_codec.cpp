@@ -371,3 +371,50 @@ TEST_CASE("room summary round trip and backward compatibility") {
     bad["queue_size"] = -1;
     CHECK_FALSE(parse_room_summary(bad));
 }
+
+TEST_CASE("streamer round trip, validation and room snapshot compatibility") {
+    streamer_t st;
+    st.m_id = "s01";
+    st.m_platform = "twitch";
+    st.m_channel = "nix";
+    st.m_locator = "https://www.twitch.tv/nix";
+    st.m_name = "Nix";
+
+    const json_t j = to_json(st);
+    const auto parsed = parse_streamer(json_t::parse(serialize(j)));
+    REQUIRE(parsed);
+    CHECK(*parsed == st);
+
+    // Очистка управляющих символов в имени и обязательность ключевых полей.
+    json_t dirty = j;
+    dirty["name"] = "Nix\n\tLive";
+    const auto cleaned = parse_streamer(dirty);
+    REQUIRE(cleaned);
+    CHECK(cleaned->m_name == "NixLive");
+
+    json_t bad = j;
+    bad["platform"] = "Twitch!";
+    CHECK_FALSE(parse_streamer(bad));
+    bad = j;
+    bad["channel"] = "";
+    CHECK_FALSE(parse_streamer(bad));
+    bad = j;
+    bad.erase("locator");
+    CHECK_FALSE(parse_streamer(bad));
+
+    // Снимок комнаты поддерживает массив streamers и остаётся совместимым со старыми серверами без него.
+    room_snapshot_t snap;
+    snap.m_room_id = "r1";
+    snap.m_settings.m_name = "Комната";
+    snap.m_streamers = {st};
+    const json_t snap_json = to_json(snap);
+    const auto snap_back = parse_room_snapshot(snap_json);
+    REQUIRE(snap_back);
+    CHECK(snap_back->m_streamers == snap.m_streamers);
+
+    json_t legacy_snap = snap_json;
+    legacy_snap.erase("streamers");
+    const auto legacy_back = parse_room_snapshot(legacy_snap);
+    REQUIRE(legacy_back);
+    CHECK(legacy_back->m_streamers.empty());
+}

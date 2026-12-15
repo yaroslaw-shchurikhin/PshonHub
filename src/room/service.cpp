@@ -110,6 +110,7 @@ struct room_t {
     int64_t m_state_saved_ms = 0;
     std::vector<stream_rec_t> m_streams;
     std::optional<live_return_t> m_live_return;
+    std::vector<streamer_t> m_streamers;
 };
 
 bool is_live_item(const media_item_t& item) {
@@ -224,9 +225,20 @@ struct service_t::impl_t {
         save_state(room);
     }
 
+    void broadcast_streamers(const room_t& room) {
+        json_t j = make_message(msg::k_streamers);
+        json_t list = json_t::array();
+        for (const auto& s : room.m_streamers) {
+            list.push_back(to_json(s));
+        }
+        j["streamers"] = std::move(list);
+        broadcast(room, j);
+    }
+
     persistent_state_t persistent_state(const room_t& room) const {
         persistent_state_t state{room.m_settings, room.m_password_hash, room.m_configured_name};
         state.m_queue = room.m_queue;
+        state.m_streamers = room.m_streamers;
         state.m_dynamic = room.m_dynamic;
         for (auto& item : state.m_queue.m_items) {
             item.m_added_by.clear();
@@ -283,6 +295,7 @@ struct service_t::impl_t {
         }
         s.m_queue = room.m_queue;
         s.m_playback = room.m_playback;
+        s.m_streamers = room.m_streamers;
         return s;
     }
 
@@ -602,6 +615,10 @@ struct service_t::impl_t {
             on_reload(session, room, member, j, seq);
         } else if (type.starts_with("stream_")) {
             on_stream_command(session, room, member, type, j, seq);
+        } else if (type == msg::k_streamer_add) {
+            on_streamer_add(session, room, member, j, seq);
+        } else if (type == msg::k_streamer_remove) {
+            on_streamer_remove(session, room, member, j, seq);
         } else {
             violation(session);
             send_error(session.m_id, error_code::k_bad_message, std::format("unknown type '{}'", type), seq);
@@ -635,7 +652,7 @@ struct service_t::impl_t {
                              {"max_members", m_config.m_max_members_per_room}};
         // Совместимые расширения протокола 1: клиент включает их, только если сервер их назвал.
         welcome["features"] = {"queue_groups", "queue_update", "queue_shuffle", "repeat", "skip_sponsors", "reload", "companion",
-                               "request_id", "live", "live_seek", "persistent_rooms"};
+                               "request_id", "live", "live_seek", "persistent_rooms", "streamers"};
         if (seq) {
             welcome["seq"] = *seq;
         }
@@ -1413,6 +1430,67 @@ struct service_t::impl_t {
             room.m_settings.m_repeat = *mode;
             broadcast_settings(room);
         }
+    }
+
+    void on_streamer_add(session_t& session, room_t& room, member_rec_t& member, const json_t& j,
+                         std::optional<int64_t> seq) {
+        if (!can(member, &permissions_t::m_queue)) {
+            send_error(session.m_id, error_code::k_permission_denied, "no queue permission", seq);
+            return;
+        }
+        field_reader_t r(j);
+        const json_t* streamer_json = r.object("streamer");
+        if (!r.ok() || !streamer_json) {
+            violation(session);
+            send_error(session.m_id, error_code::k_bad_message, r.error(), seq);
+            return;
+        }
+        auto parsed = parse_streamer(*streamer_json);
+        if (!parsed) {
+            violation(session);
+            send_error(session.m_id, error_code::k_bad_message, parsed.error().m_message, seq);
+            return;
+        }
+        if (room.m_streamers.size() >= limits::k_max_streamers) {
+            send_error(session.m_id, error_code::k_limit, "too many streamers", seq);
+            return;
+        }
+        const std::string key_channel = str::to_lower(parsed->m_channel);
+        const bool dup = std::ranges::any_of(room.m_streamers, [&](const streamer_t& s) {
+            return s.m_platform == parsed->m_platform && str::to_lower(s.m_channel) == key_channel;
+        });
+        if (dup) {
+            send_error(session.m_id, error_code::k_duplicate, "streamer already in room", seq);
+            return;
+        }
+        parsed->m_id = m_crypto.m_random_hex(8);
+        parsed->m_name = sanitize_name(parsed->m_name, parsed->m_channel, limits::k_max_streamer_name);
+        m_ack["id"] = parsed->m_id;
+        room.m_streamers.push_back(std::move(*parsed));
+        save_state(room);
+        broadcast_streamers(room);
+    }
+
+    void on_streamer_remove(session_t& session, room_t& room, member_rec_t& member, const json_t& j,
+                            std::optional<int64_t> seq) {
+        if (!can(member, &permissions_t::m_queue)) {
+            send_error(session.m_id, error_code::k_permission_denied, "no queue permission", seq);
+            return;
+        }
+        field_reader_t r(j);
+        const std::string id = r.string("id", limits::k_max_id);
+        if (!r.ok() || id.empty()) {
+            send_error(session.m_id, error_code::k_bad_message, r.ok() ? "empty id" : r.error(), seq);
+            return;
+        }
+        const auto it = std::ranges::find_if(room.m_streamers, [&](const streamer_t& s) { return s.m_id == id; });
+        if (it == room.m_streamers.end()) {
+            send_error(session.m_id, error_code::k_not_found, "streamer not found", seq);
+            return;
+        }
+        room.m_streamers.erase(it);
+        save_state(room);
+        broadcast_streamers(room);
     }
 
     bool is_finished(const room_t& room) const {
@@ -2336,6 +2414,7 @@ service_t::service_t(service_config_t config, crypto_t crypto)
                 room.m_settings.m_name = fallback_name;
             }
             restore_queue(room, *saved);
+            room.m_streamers = saved->m_streamers;
         } else {
             room.m_settings.m_name = fallback_name;
         }
@@ -2361,6 +2440,13 @@ json_t to_json(const persistent_state_t& state) {
                 {"queue", to_json(state.m_queue)}};
     if (!state.m_current_item.empty()) {
         j["playback"] = {{"item", state.m_current_item}, {"pos", state.m_position}, {"rate", state.m_rate}};
+    }
+    if (!state.m_streamers.empty()) {
+        json_t streamers = json_t::array();
+        for (const auto& s : state.m_streamers) {
+            streamers.push_back(to_json(s));
+        }
+        j["streamers"] = std::move(streamers);
     }
     if (state.m_dynamic) {
         j["dynamic"] = true;
@@ -2415,6 +2501,26 @@ std::optional<persistent_state_t> parse_persistent_state(const json_t& value) {
     state.m_settings.m_name = sanitize_name(state.m_settings.m_name, "", limits::k_max_room_name);
     state.m_settings.m_background.m_origin =
         sanitize_name(state.m_settings.m_background.m_origin, "", limits::k_max_origin);
+    if (const auto it = value.find("streamers"); it != value.end() && it->is_array() &&
+        it->size() <= limits::k_max_streamers) {
+        std::vector<streamer_t> loaded;
+        std::set<std::string> ids;
+        std::set<std::pair<std::string, std::string>> keys;
+        bool valid = true;
+        for (const auto& entry : *it) {
+            auto s = parse_streamer(entry);
+            if (!s || s->m_id.empty() || !ids.insert(s->m_id).second ||
+                !keys.emplace(s->m_platform, str::to_lower(s->m_channel)).second) {
+                valid = false;
+                break;
+            }
+            s->m_name = sanitize_name(s->m_name, s->m_channel, limits::k_max_streamer_name);
+            loaded.push_back(std::move(*s));
+        }
+        if (valid) {
+            state.m_streamers = std::move(loaded);
+        }
+    }
     state.m_dynamic = r.boolean("dynamic", false, false);
     return state;
 }

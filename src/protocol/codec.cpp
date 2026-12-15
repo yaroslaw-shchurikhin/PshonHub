@@ -412,6 +412,10 @@ json_t to_json(const room_snapshot_t& snapshot) {
     for (const auto& status : snapshot.m_statuses) {
         statuses.push_back(to_json(status));
     }
+    json_t streamers = json_t::array();
+    for (const auto& streamer : snapshot.m_streamers) {
+        streamers.push_back(to_json(streamer));
+    }
     return {
         {"room", snapshot.m_room_id},
         {"settings", to_json(snapshot.m_settings)},
@@ -419,6 +423,7 @@ json_t to_json(const room_snapshot_t& snapshot) {
         {"statuses", std::move(statuses)},
         {"queue", to_json(snapshot.m_queue)},
         {"playback", to_json(snapshot.m_playback)},
+        {"streamers", std::move(streamers)},
     };
 }
 
@@ -717,7 +722,60 @@ result_t<room_snapshot_t> parse_room_snapshot(const json_t& value) {
         auto parsed = parse_playback(*playback);
         parsed ? void(snapshot.m_playback = std::move(*parsed)) : r.fail(parsed.error().m_message);
     }
+    if (const json_t* streamers = r.array("streamers", limits::k_max_streamers, false)) {
+        for (const auto& entry : *streamers) {
+            auto streamer = parse_streamer(entry);
+            if (!streamer) {
+                r.fail(streamer.error().m_message);
+                break;
+            }
+            snapshot.m_streamers.push_back(std::move(*streamer));
+        }
+    }
     return finish(r, std::move(snapshot), "room snapshot");
+}
+
+json_t to_json(const streamer_t& streamer) {
+    json_t j = {
+        {"id", streamer.m_id},
+        {"platform", streamer.m_platform},
+        {"channel", streamer.m_channel},
+        {"locator", streamer.m_locator},
+    };
+    if (!streamer.m_name.empty()) {
+        j["name"] = streamer.m_name;
+    }
+    return j;
+}
+
+result_t<streamer_t> parse_streamer(const json_t& value) {
+    field_reader_t r(value);
+    streamer_t streamer;
+    streamer.m_id = r.string("id", limits::k_max_id, false);
+    streamer.m_platform = r.string("platform", limits::k_max_source);
+    streamer.m_channel = r.string("channel", limits::k_max_channel);
+    streamer.m_locator = r.string("locator", limits::k_max_locator);
+    std::string raw_name = r.string("name", limits::k_max_streamer_name * 4, false);
+    std::string clean_name;
+    clean_name.reserve(raw_name.size());
+    for (const char c : raw_name) {
+        if (static_cast<unsigned char>(c) >= 0x20 && c != 0x7F) {
+            clean_name.push_back(c);
+        }
+    }
+    streamer.m_name = str::truncate_utf8(str::trim(clean_name), limits::k_max_streamer_name);
+    if (r.ok() && (streamer.m_platform.empty() || streamer.m_channel.empty() || streamer.m_locator.empty())) {
+        r.fail("empty platform, channel or locator");
+    }
+    if (r.ok()) {
+        const bool valid_platform = std::ranges::all_of(streamer.m_platform, [](char c) {
+            return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+        });
+        if (!valid_platform) {
+            r.fail("invalid platform");
+        }
+    }
+    return finish(r, std::move(streamer), "streamer");
 }
 
 json_t to_json(const stream_info_t& stream) {

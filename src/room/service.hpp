@@ -32,6 +32,7 @@ struct persistent_state_t {
     std::string m_current_item; // пусто — ничего не выбрано
     double m_position = 0;      // позиция текущего элемента на момент сохранения, с
     double m_rate = 1.0;
+    std::vector<protocol::streamer_t> m_streamers;
     bool m_dynamic = false; // создана клиентом, а не через --room
     bool operator==(const persistent_state_t&) const = default;
 };

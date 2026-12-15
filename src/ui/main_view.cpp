@@ -674,31 +674,69 @@ std::vector<section_tab_t> section_tabs(app_t& app) {
         watch_tab.m_tooltip = "Общий плеер, очередь и участники";
     }
 
-    // Вкладка «Эфиры»: красная точка, счётчик и список активных авторов в подсказке.
-    section_tab_t streams_tab;
-    streams_tab.m_section = room_section_t::streams;
-    streams_tab.m_label = n > 0 ? std::format("Эфиры {}", n) : std::string("Эфиры");
-    streams_tab.m_live_dot = n > 0;
-    streams_tab.m_unseen = act.unseen_streams() && n > 0;
-    streams_tab.m_unseen_color = p.m_danger;
-    if (n > 0) {
-        std::string tip = std::format("В эфире {}:", n);
-        const size_t shown = std::min<size_t>(n, 3);
-        for (size_t i = 0; i < shown; ++i) {
-            const auto& s = streams[i];
-            const auto* m = room.member(s.m_owner);
-            const std::string author = m && !m->m_name.empty() ? m->m_name : std::string("Участник");
-            tip += std::format("\n• {} — {}", author, s.m_name);
+    std::vector<section_tab_t> out;
+    out.push_back(std::move(watch_tab));
+
+    if (streams_section_available(app)) {
+        // Вкладка «Эфиры»: красная точка, счётчик и список активных авторов в подсказке.
+        section_tab_t streams_tab;
+        streams_tab.m_section = room_section_t::streams;
+        streams_tab.m_label = n > 0 ? std::format("Эфиры {}", n) : std::string("Эфиры");
+        streams_tab.m_live_dot = n > 0;
+        streams_tab.m_unseen = act.unseen_streams() && n > 0;
+        streams_tab.m_unseen_color = p.m_danger;
+        if (n > 0) {
+            std::string tip = std::format("В эфире {}:", n);
+            const size_t shown = std::min<size_t>(n, 3);
+            for (size_t i = 0; i < shown; ++i) {
+                const auto& s = streams[i];
+                const auto* m = room.member(s.m_owner);
+                const std::string author = m && !m->m_name.empty() ? m->m_name : std::string("Участник");
+                tip += std::format("\n• {} — {}", author, s.m_name);
+            }
+            if (n > shown) {
+                tip += std::format("\nи ещё {}", n - shown);
+            }
+            streams_tab.m_tooltip = std::move(tip);
+        } else {
+            streams_tab.m_tooltip = "Эфиры участников";
         }
-        if (n > shown) {
-            tip += std::format("\nи ещё {}", n - shown);
-        }
-        streams_tab.m_tooltip = std::move(tip);
-    } else {
-        streams_tab.m_tooltip = "Эфиры участников";
+        out.push_back(std::move(streams_tab));
     }
 
-    return {std::move(watch_tab), std::move(streams_tab)};
+    if (streamers_section_available(app)) {
+        const auto& streamers = room.streamers();
+        const auto& service = app.streamers();
+        const size_t live_n = service.live_count();
+        section_tab_t streamers_tab;
+        streamers_tab.m_section = room_section_t::streamers;
+        streamers_tab.m_label = live_n > 0 ? std::format("Стримеры {}", live_n) : std::string("Стримеры");
+        streamers_tab.m_live_dot = live_n > 0;
+        if (live_n > 0) {
+            std::string tip = std::format("Сейчас в эфире {}:", live_n);
+            size_t shown = 0;
+            for (const auto& s : streamers) {
+                const auto* st = service.status(s.m_id);
+                if (!st || st->m_state != media::streamer_check_state_t::live) {
+                    continue;
+                }
+                if (shown < 5) {
+                    const std::string name = st->m_display_name.empty() ? s.m_name : st->m_display_name;
+                    tip += std::format("\n• {}", name);
+                }
+                ++shown;
+            }
+            if (live_n > 5) {
+                tip += std::format("\nи ещё {}", live_n - 5);
+            }
+            streamers_tab.m_tooltip = std::move(tip);
+        } else {
+            streamers_tab.m_tooltip = "Постоянный список стримеров комнаты";
+        }
+        out.push_back(std::move(streamers_tab));
+    }
+
+    return out;
 }
 
 float section_tab_w(const section_tab_t& tab) {
@@ -862,12 +900,15 @@ void draw_top_bar(app_t& app, main_ui_state_t& state, window_requests_t& request
                             color(p.m_success));
     }
 
-    // Разделы комнаты — только если сервер поддерживает эфиры (иначе раздел один и вкладки не нужны).
-    const bool sections = in_room && streams_section_available(app);
+    // Разделы комнаты — только если доступно больше одного раздела (иначе вкладки не нужны).
+    std::vector<section_tab_t> tabs = in_room ? section_tabs(app) : std::vector<section_tab_t>{};
+    const bool sections = tabs.size() > 1;
     if (!sections) {
+        tabs.clear();
+        state.m_section = room_section_t::watch;
+    } else if (std::ranges::none_of(tabs, [&](const section_tab_t& t) { return t.m_section == state.m_section; })) {
         state.m_section = room_section_t::watch;
     }
-    const std::vector<section_tab_t> tabs = sections ? section_tabs(app) : std::vector<section_tab_t>{};
     const float tabs_w = sections ? section_tabs_w(tabs) : 0.0f;
 
     // Слева: логотип, название комнаты и одно состояние соединения.
@@ -4383,6 +4424,9 @@ void draw_room(app_t& app, main_ui_state_t& state, const video_frame_t& frame, w
     const ImVec2 body(avail.x - pad, avail.y - pad - (diagnostics ? scaled(tok::statusbar_h) : 0.0f));
     if (state.m_section == room_section_t::streams) {
         draw_streams_section(app, state, frame, requests, body);
+    } else if (state.m_section == room_section_t::streamers) {
+        state.m_hovered_watch.reset();
+        draw_streamers_section(app, state, body);
     } else {
         state.m_hovered_watch.reset();
         draw_watch_section(app, state, frame, requests, body);
@@ -5069,6 +5113,7 @@ bool main_needs_animation(app_t& app, const main_ui_state_t& state) {
                               fs_watch_loading;
     return loading || tile_loading || live_needs_animation(app) || app.adding() || app.search().m_busy || app.deps().m_installing || app.deps().m_checking ||
            app.background_upload().m_busy || app.backdrop().animating(ImGui::GetTime()) ||
+           (state.m_section == room_section_t::streamers && app.streamers().checking()) ||
            (state.m_fullscreen && time::steady_ms() < state.m_controls_until_ms + 50) || state.m_click_pause_at_ms != 0 ||
            app.room().state() == client::connection_state_t::reconnecting;
 }
@@ -5124,6 +5169,9 @@ void draw_main_window(app_t& app, main_ui_state_t& state, const video_frame_t& f
         }
         state.m_section = room_section_t::watch; // в следующую комнату — с общего просмотра
         state.m_history_search[0] = '\0';
+        state.m_streamer_input[0] = '\0';
+        state.m_streamer_filter.clear();
+        state.m_streamer_error.clear();
         draw_top_bar(app, state, requests);
         ImGui::BeginChild("##lobby_scroll", ImVec2(0, 0), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
         draw_lobby(app, state);
@@ -5138,6 +5186,9 @@ void draw_main_window(app_t& app, main_ui_state_t& state, const video_frame_t& f
                 state.m_claim_open = false;
                 state.m_companion_open = false;
                 state.m_history_search[0] = '\0';
+                state.m_streamer_input[0] = '\0';
+                state.m_streamer_filter.clear();
+                state.m_streamer_error.clear();
                 state.m_fullscreen_watch.reset();
                 state.m_hovered_watch.reset();
                 state.m_section = room_section_t::watch;
@@ -5175,13 +5226,17 @@ void draw_main_window(app_t& app, main_ui_state_t& state, const video_frame_t& f
     }
     if (app.room().in_room()) {
         const bool in_streams = state.m_section == room_section_t::streams && streams_section_available(app);
+        const bool in_streamers = state.m_section == room_section_t::streamers && streamers_section_available(app);
         const bool empty_stage = app.broadcast_layout().m_order.empty();
+        app.set_streamers_view_active(in_streamers);
         app.set_activity_context({
-            .m_in_watch = !in_streams,
+            .m_in_watch = !in_streams && !in_streamers,
             .m_shared_visible = app.broadcast_layout().has_shared() || state.m_in_pip,
             .m_streams_hub_visible = in_streams && (empty_stage || state.m_streams_list_visible),
             .m_fullscreen = state.m_fullscreen,
         });
+    } else {
+        app.set_streamers_view_active(false);
     }
     handle_shortcuts(app, state, requests);
     draw_room_switcher_popup(app, state);

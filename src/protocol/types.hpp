@@ -52,6 +52,9 @@ inline constexpr int64_t k_max_stream_dim = 16384;
 inline constexpr double k_max_stream_fps = 1000;
 inline constexpr size_t k_max_summary_members = 16;
 inline constexpr size_t k_max_summary_streams = 8;
+inline constexpr size_t k_max_streamers = 100;
+inline constexpr size_t k_max_channel = 256;
+inline constexpr size_t k_max_streamer_name = 80;
 } // namespace limits
 
 enum class visibility_t { public_room, private_room };
@@ -198,6 +201,15 @@ struct room_summary_t {
     bool operator==(const room_summary_t&) const = default;
 };
 
+struct streamer_t {
+    std::string m_id;       // назначает сервер
+    std::string m_platform; // идентификатор провайдера ("twitch", "youtube", "kick")
+    std::string m_channel;  // канонический идентификатор канала (логин/@handle/channel/UC...)
+    std::string m_locator;  // канонический URL канала
+    std::string m_name;     // отображаемое имя
+    bool operator==(const streamer_t&) const = default;
+};
+
 struct room_snapshot_t {
     std::string m_room_id;
     room_settings_t m_settings;
@@ -205,6 +217,7 @@ struct room_snapshot_t {
     std::vector<member_status_t> m_statuses;
     queue_t m_queue;
     playback_t m_playback;
+    std::vector<streamer_t> m_streamers;
 };
 
 const char* to_string(visibility_t value);

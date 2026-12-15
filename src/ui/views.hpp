@@ -65,7 +65,7 @@ struct video_overlay_state_t {
 enum class sidebar_tab_t { queue, search, history, members, chat };
 // Разделы комнаты в верхней панели. Переключение раздела — только навигация: эфир не открывается
 // и команды воспроизведения комнате не отправляются (действия эфиров — app_t::run_stream_action).
-enum class room_section_t { watch, streams };
+enum class room_section_t { watch, streams, streamers };
 // Раскладка раздела «Смотреть вместе». Хранится только у этого клиента: не уходит на сервер и не
 // влияет на раздел «Эфиры», плеер и воспроизведение комнаты.
 struct watch_layout_t {
@@ -93,6 +93,9 @@ struct main_ui_state_t {
     std::array<char, 2048> m_add_link{};
     std::array<char, 256> m_search{};
     std::array<char, 256> m_history_search{};
+    std::array<char, 512> m_streamer_input{};
+    std::string m_streamer_filter;
+    std::string m_streamer_error;
     room_section_t m_section = room_section_t::watch;
     watch_layout_t m_watch;
     // Кадры плиток эфиров по id просмотра (заполняет цикл отрисовки перед кадром окна).
@@ -222,6 +225,10 @@ struct detached_ui_state_t {
 // себя: тот же просмотр и поток.
 void draw_detached_window(app_t& app, detached_ui_state_t& state, window_requests_t& requests);
 bool detached_needs_animation(app_t& app, const detached_ui_state_t& state);
+
+// Раздел «Стримеры» (streamers_view.cpp). Есть, если сервер поддерживает расширение "streamers".
+bool streamers_section_available(app_t& app);
+void draw_streamers_section(app_t& app, main_ui_state_t& state, ImVec2 size);
 
 // Раздел «Эфиры» (live_view.cpp). Есть, только если сервер комнаты поддерживает трансляции.
 bool streams_section_available(app_t& app);

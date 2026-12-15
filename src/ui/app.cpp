@@ -139,6 +139,9 @@ void app_t::prepare_shutdown() {
     if (m_chat) {
         m_chat->close();
     }
+    if (m_streamers) {
+        m_streamers->clear();
+    }
     if (m_bridge) {
         m_bridge->stop();
     }
@@ -168,6 +171,8 @@ app_t::~app_t() {
     m_sound.reset();
     log::debug(k_log, "shutdown: resetting chat");
     m_chat.reset();
+    log::debug(k_log, "shutdown: resetting streamers");
+    m_streamers.reset();
     log::debug(k_log, "shutdown: resetting updater");
     m_updater.reset();
     log::debug(k_log, "shutdown: resetting broadcasts");
@@ -196,6 +201,7 @@ void app_t::build_services(bool null_audio) {
     m_ytdlp = std::make_shared<tools::ytdlp_t>([this] { return m_deps->ytdlp_config(); });
     app::register_sources(m_registry, m_ytdlp, &m_http);
     app::register_chats(m_chats);
+    app::register_streamers(m_streamer_registry);
     if (auto* local = dynamic_cast<sources::local_source_t*>(m_registry.find("local"))) {
         std::vector<std::filesystem::path> folders;
         for (const auto& f : m_settings.m_library_folders) {
@@ -221,6 +227,16 @@ void app_t::build_services(bool null_audio) {
             ctx.m_io = &m_net.io();
             ctx.m_http = &m_http;
             if (m_settings.proxy_for(item.m_source)) {
+                ctx.m_proxy = proxy();
+            }
+            return ctx;
+        });
+    m_streamers = std::make_unique<client::streamer_service_t>(
+        m_streamer_registry, m_queue, [this](std::string_view platform) {
+            media::streamer_check_context_t ctx;
+            ctx.m_io = &m_net.io();
+            ctx.m_http = &m_http;
+            if (m_settings.proxy_for(std::string(platform))) {
                 ctx.m_proxy = proxy();
             }
             return ctx;
@@ -381,6 +397,13 @@ void app_t::tick(int64_t now_us) {
     chat_delay_ms = std::min<int64_t>(chat_delay_ms, 60LL * 60 * 1000);
     m_chat->set_delay_ms(chat_delay_ms);
     m_chat->follow(current_item, current_live, m_settings.m_chat_enabled);
+    if (m_streamers) {
+        if (m_room->in_room() && m_room->server_supports("streamers")) {
+            m_streamers->sync(m_room->streamers(), m_streamers_active, m_window_visible);
+        } else {
+            m_streamers->clear();
+        }
+    }
     record_history();
     const int64_t now_ms = now_us / 1000;
     update_room_activity(now_ms);
@@ -414,6 +437,9 @@ int64_t app_t::next_wakeup_ms(int64_t now_us) const {
     int64_t wake = std::min(m_playback->next_wakeup_ms(now_us), m_broadcasts->next_wakeup_ms());
     if (m_chat) {
         wake = std::min(wake, m_chat->next_wakeup_ms(now_ms));
+    }
+    if (m_streamers) {
+        wake = std::min(wake, m_streamers->next_wakeup_ms(now_ms));
     }
 #if PH_HAVE_LIVE
     wake = std::min(wake, m_live->next_wakeup_ms());
@@ -1110,6 +1136,9 @@ void app_t::apply_network_settings() {
             log::info(k_log, "proxy {} active, bridge on 127.0.0.1:{}", p->url(), m_bridge->port());
         }
     }
+    if (m_streamers && m_room && m_room->in_room() && m_room->server_supports("streamers")) {
+        m_streamers->refresh_now(true);
+    }
 }
 
 media::source_context_t app_t::source_context(const media::source_t& source) const {
@@ -1590,6 +1619,104 @@ void app_t::play_stream_for_all(const std::string& stream_id) {
     // Эфир будет играть в общем плеере: участник возвращается к комнате (эфиры у себя закрываются).
     return_to_room();
     add_items({item}, m_room->can_control() ? "play" : "next");
+}
+
+bool app_t::add_room_streamer(std::string_view input, std::string& error_out) {
+    error_out.clear();
+    if (!m_room->in_room()) {
+        error_out = "Сначала войдите в комнату.";
+        return false;
+    }
+    if (!m_room->server_supports("streamers")) {
+        error_out = "Сервер этой комнаты не поддерживает список стримеров.";
+        return false;
+    }
+    if (!m_room->can_edit_queue()) {
+        error_out = "Нет прав изменять список стримеров.";
+        return false;
+    }
+    const auto parsed = m_streamer_registry.parse(input);
+    if (!parsed) {
+        error_out =
+            "Поддерживаются ссылки на каналы Twitch (twitch.tv/канал), YouTube (youtube.com/@канал) и Kick "
+            "(kick.com/канал).";
+        return false;
+    }
+    const std::string key_channel = str::to_lower(parsed->m_channel);
+    for (const auto& existing : m_room->streamers()) {
+        if (existing.m_platform == parsed->m_platform && str::to_lower(existing.m_channel) == key_channel) {
+            error_out = std::format("Канал «{}» уже есть в списке комнаты.", existing.m_name);
+            return false;
+        }
+    }
+    if (m_room->streamers().size() >= protocol::limits::k_max_streamers) {
+        error_out = "В комнате уже максимум стримеров.";
+        return false;
+    }
+    protocol::streamer_t s;
+    s.m_platform = parsed->m_platform;
+    s.m_channel = parsed->m_channel;
+    s.m_locator = parsed->m_locator;
+    s.m_name = parsed->m_name;
+    m_room->streamer_add(s);
+    notify(std::format("Стример {} добавлен в комнату", s.m_name), toast_level_t::success);
+    return true;
+}
+
+void app_t::remove_room_streamer(const std::string& id) {
+    if (!m_room->in_room() || !m_room->server_supports("streamers") || !m_room->can_edit_queue()) {
+        return;
+    }
+    for (const auto& s : m_room->streamers()) {
+        if (s.m_id == id) {
+            m_room->streamer_remove(id);
+            notify(std::format("Стример {} удалён из комнаты", s.m_name), toast_level_t::info);
+            return;
+        }
+    }
+}
+
+void app_t::queue_streamer(const protocol::streamer_t& streamer, bool play_now) {
+    if (!m_room->in_room() || !m_streamers) {
+        return;
+    }
+    const auto* st = m_streamers->status(streamer.m_id);
+    if (!st || st->m_state != media::streamer_check_state_t::live) {
+        return;
+    }
+    const std::string display_name = st->m_display_name.empty() ? streamer.m_name : st->m_display_name;
+    const auto* provider = m_streamer_registry.find(streamer.m_platform);
+    const std::string platform_name = provider ? std::string(provider->display_name()) : streamer.m_platform;
+
+    for (const auto& item : m_room->room().m_queue.m_items) {
+        if (m_streamers->matches_queue_item(streamer, item)) {
+            if (play_now && m_room->can_control()) {
+                m_room->queue_play(item.m_id);
+                notify_toast({
+                    .m_text = std::format("Переключено на {}", display_name),
+                    .m_subtitle = st->m_title,
+                    .m_dedup_key = "streamer-queue",
+                    .m_level = toast_level_t::info,
+                    .m_actions = {{"Смотреть вместе", toast_action_kind_t::go_to_watch, "", true}},
+                });
+            }
+            return;
+        }
+    }
+    if (!m_room->can_edit_queue()) {
+        notify("Нет прав добавлять видео в очередь", toast_level_t::warning);
+        return;
+    }
+    const std::string watch_url = !st->m_watch_url.empty() ? st->m_watch_url : streamer.m_locator;
+    const bool play_mode = play_now && m_room->can_control();
+    add_input(watch_url, play_mode ? "play" : "end");
+    notify_toast({
+        .m_text = play_mode ? std::format("Запускаем эфир: {}", display_name) : "Добавлено в плейлист",
+        .m_subtitle = std::format("{} · {}", display_name, platform_name),
+        .m_dedup_key = "streamer-queue",
+        .m_level = toast_level_t::success,
+        .m_actions = {{"Смотреть вместе", toast_action_kind_t::go_to_watch, "", true}},
+    });
 }
 
 void app_t::update_broadcasts(int64_t now_us) {

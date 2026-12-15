@@ -12,6 +12,7 @@
 #include "client/room_activity.hpp"
 #include "client/room_client.hpp"
 #include "client/stream_actions.hpp"
+#include "client/streamer_service.hpp"
 #include "client/watch_history.hpp"
 #include "config/settings.hpp"
 #include "core/cancel.hpp"
@@ -130,6 +131,14 @@ public:
     client::media_service_t& media() { return *m_media; }
     client::chat_service_t& chat() { return *m_chat; }
     const client::chat_service_t& chat() const { return *m_chat; }
+    client::streamer_service_t& streamers() { return *m_streamers; }
+    const client::streamer_service_t& streamers() const { return *m_streamers; }
+    const media::streamer_registry_t& streamer_registry() const { return m_streamer_registry; }
+    void set_streamers_view_active(bool active) { m_streamers_active = active; }
+    void set_window_visible(bool visible) { m_window_visible = visible; }
+    bool add_room_streamer(std::string_view input, std::string& error_out);
+    void remove_room_streamer(const std::string& id);
+    void queue_streamer(const protocol::streamer_t& streamer, bool play_now);
 #if PH_HAVE_LIVE
     client::live_service_t* live() { return m_live.get(); }
 #endif
@@ -306,6 +315,10 @@ private:
     media::source_registry_t m_registry;
     media::chat_registry_t m_chats;
     std::unique_ptr<client::chat_service_t> m_chat;
+    media::streamer_registry_t m_streamer_registry;
+    std::unique_ptr<client::streamer_service_t> m_streamers;
+    bool m_streamers_active = false;
+    bool m_window_visible = true;
     std::unique_ptr<player::mpv_player_t> m_player;
     player::mpv_config_t m_mpv_config;
     std::unique_ptr<client::media_service_t> m_media;

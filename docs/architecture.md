@@ -209,6 +209,21 @@ sequenceDiagram
   настроек (0–60 с) и отставания плеера от живого края при перемотке (ADR 0031). До созревания
   очередного сообщения цикл ожидания получает точный таймаут через `chat_service_t::next_wakeup_ms`.
 
+## Стримеры комнаты
+
+Решение — [ADR 0034](adr/0034-room-streamers.md). Отдельный раздел шапки «Стримеры» (расширение
+протокола `streamers`).
+
+- **Слои:** `src/media/streamer.hpp` (`streamer_provider_t`, `streamer_registry_t`) → провайдеры
+  `src/sources/{twitch,youtube,kick}/*_streamer.{hpp,cpp}`, зарегистрированные в
+  `app::register_streamers` → `client::streamer_service_t` (`src/client/streamer_service.{hpp,cpp}`) →
+  экран `draw_streamers_section` (`src/ui/streamers_view.cpp`).
+- **Границы:** сервер хранит и сохраняет для постоянных комнат только канонические каналы (`platform`,
+  `channel`, `locator`, `name`) без запросов к внешним площадкам. Клиент опрашивает площадки сам
+  асинхронно на `net_thread_t` (Twitch GQL пачкой, YouTube `/live` и Kick API до 4 запросов параллельно,
+  с прокси из настроек площадки) раз в 60 с при открытой вкладке и раз в 120 с в фоне, на паузе при
+  свёрнутом окне. Клик по лайв-стримеру добавляет его в общую очередь через `app_t::queue_streamer`.
+
 ## Вывод видео и PiP
 
 mpv рендерит кадр через Render API в FBO с текстурой, а окна рисуют эту текстуру средствами ImGui.

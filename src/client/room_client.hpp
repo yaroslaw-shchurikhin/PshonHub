@@ -111,6 +111,11 @@ public:
     // Перезагрузить текущий элемент у всех участников (расширение "reload"; право управления).
     void reload_all();
 
+    // Постоянный список стримеров комнаты (расширение "streamers").
+    const std::vector<protocol::streamer_t>& streamers() const { return m_room.m_streamers; }
+    void streamer_add(const protocol::streamer_t& streamer);
+    void streamer_remove(const std::string& id);
+
     // Последний запрос перезагрузки от сервера: номер растёт с каждым запросом, контроллер
     // воспроизведения сравнивает его с обработанным.
     struct reload_request_t {

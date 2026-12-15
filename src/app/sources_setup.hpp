@@ -2,15 +2,19 @@
 
 #include "media/chat.hpp"
 #include "media/source.hpp"
+#include "media/streamer.hpp"
 #include "sources/direct/direct_source.hpp"
 #include "sources/kick/kick_chat.hpp"
+#include "sources/kick/kick_streamer.hpp"
 #include "sources/kodik/kodik_source.hpp"
 #include "sources/local/local_source.hpp"
 #include "sources/twitch/twitch_chat.hpp"
 #include "sources/twitch/twitch_source.hpp"
+#include "sources/twitch/twitch_streamer.hpp"
 #include "sources/web/web_source.hpp"
 #include "sources/youtube/youtube_chat.hpp"
 #include "sources/youtube/youtube_source.hpp"
+#include "sources/youtube/youtube_streamer.hpp"
 #include "tools/ytdlp.hpp"
 
 #include <memory>
@@ -38,6 +42,13 @@ inline void register_chats(media::chat_registry_t& chats) {
     chats.add(std::make_unique<sources::twitch_chat_t>());
     chats.add(std::make_unique<sources::youtube_chat_t>());
     chats.add(std::make_unique<sources::kick_chat_t>());
+}
+
+// Единственное место, где перечислены провайдеры списка стримеров комнаты.
+inline void register_streamers(media::streamer_registry_t& streamers) {
+    streamers.add(std::make_unique<sources::twitch_streamer_t>());
+    streamers.add(std::make_unique<sources::youtube_streamer_t>());
+    streamers.add(std::make_unique<sources::kick_streamer_t>());
 }
 
 } // namespace ph::app

@@ -475,6 +475,7 @@ private:
     ui::pip_ui_state_t m_pip_state;
     uint64_t m_chat_revision = 0;
     size_t m_chat_visible = 0;
+    uint64_t m_streamers_revision = 0;
     ui::video_target_t m_video;
     ui::video_target_t m_own_preview;
     uint64_t m_own_preview_serial = 0;
@@ -1526,12 +1527,19 @@ void application_t::frame() {
             dw.m_win.m_dirty = true;
         }
     }
+    m_app->set_window_visible(m_main.m_window &&
+                              (SDL_GetWindowFlags(m_main.m_window) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) == 0);
     m_app->tick(now_us);
     const uint64_t chat_rev = m_app->chat().revision();
     const size_t chat_vis = m_app->chat().visible_count(now_ms);
     if (chat_rev != m_chat_revision || chat_vis != m_chat_visible) {
         m_chat_revision = chat_rev;
         m_chat_visible = chat_vis;
+        m_main.m_dirty = true;
+    }
+    const uint64_t streamers_rev = m_app->streamers().revision();
+    if (streamers_rev != m_streamers_revision) {
+        m_streamers_revision = streamers_rev;
         m_main.m_dirty = true;
     }
     if (m_selftest) {
@@ -2541,7 +2549,7 @@ void application_t::selftest_step(int64_t now_ms) {
             shot(false, "29-chat-hidden.png");
             log::info("selftest", "step 63: chat hidden captured");
             t.m_report.push_back("chat hidden captured");
-            t.m_step = 24;
+            t.m_step = 66;
             t.m_step_at_ms = now_ms;
             m_main.m_dirty = true;
         }
@@ -2563,16 +2571,89 @@ void application_t::selftest_step(int64_t now_ms) {
             shot(false, "30-room-switcher.png");
             log::info("selftest", "step 65: room switcher captured");
             t.m_report.push_back("room switcher captured");
-            t.m_step = 66;
+            t.m_step = 100;
             t.m_step_at_ms = now_ms;
             m_main.m_dirty = true;
         }
         break;
-    case 66:
+    case 66: {
         if (!m_screenshot_main.empty()) {
             break;
         }
-        t.m_step = 100;
+        if (m_main_state.m_room_switcher_visible) {
+            ImGui::SetCurrentContext(m_main.m_imgui);
+            ImGui::ClosePopupToLevel(0, false);
+            m_main.m_dirty = true;
+            break;
+        }
+        if (m_app->room().streamers().empty()) {
+            std::string err;
+            m_app->add_room_streamer("https://www.twitch.tv/nix", err);
+            m_app->add_room_streamer("https://www.youtube.com/@kuplinovplay", err);
+            m_app->add_room_streamer("https://kick.com/bratishkinoff", err);
+            m_app->add_room_streamer("https://kick.com/xqc", err);
+            t.m_step_at_ms = now_ms;
+            m_main.m_dirty = true;
+            break;
+        }
+        if (m_app->room().streamers().size() < 4) {
+            if (elapsed > 3000) {
+                fail("streamers did not sync in local room");
+            }
+            break;
+        }
+        if (m_main_state.m_section != ui::room_section_t::streamers) {
+            std::map<std::string, media::streamer_status_t> statuses;
+            for (const auto& s : m_app->room().streamers()) {
+                media::streamer_status_t st;
+                st.m_streamer_id = s.m_id;
+                if (s.m_platform == "twitch") {
+                    st.m_state = media::streamer_check_state_t::live;
+                    st.m_display_name = "Nix";
+                    st.m_title = "СМОТРИМ ПЛЕЙ-ОФФ ТУРНИРА | ДЕНЬ 3";
+                    st.m_viewers = 38400;
+                    st.m_watch_url = s.m_locator;
+                } else if (s.m_platform == "youtube") {
+                    st.m_state = media::streamer_check_state_t::live;
+                    st.m_display_name = "Kuplinov ► Play";
+                    st.m_title = "ВЕЧЕРНИЙ СТРИМ — ПРОХОДИМ НОВИНКУ БЕЗ СПОЙЛЕРОВ";
+                    st.m_viewers = 14200;
+                    st.m_watch_url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+                } else if (s.m_channel == "bratishkinoff") {
+                    st.m_state = media::streamer_check_state_t::offline;
+                    st.m_display_name = "bratishkinoff";
+                } else {
+                    st.m_state = media::streamer_check_state_t::error;
+                    st.m_display_name = "xQc";
+                    st.m_error = "Нет ответа от Kick (проверим позже)";
+                }
+                statuses.emplace(s.m_id, std::move(st));
+            }
+            m_app->streamers().set_test_statuses(std::move(statuses), now_ms);
+            m_main_state.m_section = ui::room_section_t::streamers;
+            t.m_step_at_ms = now_ms;
+            m_main.m_dirty = true;
+            break;
+        }
+        if (elapsed > 400) {
+            shot(false, "22-streamers.png");
+            log::info("selftest", "step 66: streamers section captured");
+            t.m_report.push_back("streamers section captured");
+            t.m_step = 69;
+            t.m_step_at_ms = now_ms;
+            m_main.m_dirty = true;
+        }
+        break;
+    }
+    case 69:
+        if (!m_screenshot_main.empty()) {
+            break;
+        }
+        m_app->streamers().set_test_statuses(std::nullopt);
+        m_main_state.m_section = ui::room_section_t::watch;
+        t.m_step = 24;
+        t.m_step_at_ms = now_ms;
+        m_main.m_dirty = true;
         break;
     case 61: {
         if (m_app->room().room().m_playback.m_revision != t.m_revision || st.m_load_generation != t.m_generation ||

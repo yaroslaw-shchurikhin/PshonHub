@@ -45,6 +45,8 @@ inline constexpr std::string_view k_stream_stop = "stream_stop";
 inline constexpr std::string_view k_stream_watch = "stream_watch";
 inline constexpr std::string_view k_stream_unwatch = "stream_unwatch";
 inline constexpr std::string_view k_stream_signal = "stream_signal"; // в обе стороны
+inline constexpr std::string_view k_streamer_add = "streamer_add";
+inline constexpr std::string_view k_streamer_remove = "streamer_remove";
 
 // сервер -> клиент
 inline constexpr std::string_view k_welcome = "welcome";
@@ -66,5 +68,6 @@ inline constexpr std::string_view k_stream_started = "stream_started";
 inline constexpr std::string_view k_stream_viewer = "stream_viewer";
 inline constexpr std::string_view k_stream_session = "stream_session";
 inline constexpr std::string_view k_stream_ended = "stream_ended";
+inline constexpr std::string_view k_streamers = "streamers";
 
 } // namespace ph::protocol::msg

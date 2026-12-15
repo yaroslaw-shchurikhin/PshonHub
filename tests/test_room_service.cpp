@@ -1939,3 +1939,138 @@ TEST_CASE("client can create persistent rooms, with limit and state persistence"
     CHECK(joined["snapshot"]["settings"]["name"] == "Кинозал");
     CHECK(joined["snapshot"]["queue"]["items"].size() == 1);
 }
+
+TEST_CASE("room streamers: add, remove, duplicates, permissions, limit and persistence") {
+    service_config_t config;
+    config.m_persistent_rooms = {persistent_room_t{"laundry", "Прачечная"}};
+    config.m_message_burst = 200.0;
+
+    std::optional<persistent_state_t> saved;
+    std::string added_id;
+    {
+        harness_t h(config);
+        h.m_service.set_state_listener([&](const std::string& room_id, const persistent_state_t& state) {
+            if (room_id == "laundry") {
+                saved = state;
+            }
+        });
+        h.connect(1, "Аня");
+        const auto features = (*h.last(1, "welcome"))["features"].get<std::vector<std::string>>();
+        CHECK(std::ranges::find(features, "streamers") != features.end());
+
+        h.join(1, "laundry");
+        h.connect(2, "Боря");
+        h.join(2, "laundry");
+
+        // Владелец снимает право m_queue у Бори.
+        const std::string borya_id = (*h.last(2, "joined"))["member_id"].get<std::string>();
+        h.send(1, {{"type", "set_permissions"},
+                   {"member", borya_id},
+                   {"perms", {{"control", true}, {"queue", false}, {"stream", true}}}});
+        h.send(2, {{"type", "streamer_add"},
+                   {"streamer",
+                    {{"platform", "twitch"},
+                     {"channel", "nix"},
+                     {"locator", "https://www.twitch.tv/nix"},
+                     {"name", "Nix"}}},
+                   {"seq", 1}});
+        REQUIRE(h.last(2, "error"));
+        CHECK((*h.last(2, "error"))["code"] == "permission_denied");
+
+        // Аня добавляет стримера: рассылается обоим и сохраняется в постоянной комнате.
+        h.send(1, {{"type", "streamer_add"},
+                   {"streamer",
+                    {{"id", "client-ignored"},
+                     {"platform", "twitch"},
+                     {"channel", "Nix"},
+                     {"locator", "https://www.twitch.tv/nix"},
+                     {"name", "Nix"}}},
+                   {"request_id", "st1"},
+                   {"seq", 2}});
+        const json_t* ack = h.last(1, "ack");
+        REQUIRE(ack);
+        CHECK((*ack)["request_id"] == "st1");
+        added_id = (*ack)["id"].get<std::string>();
+        CHECK(added_id != "client-ignored");
+
+        const json_t* msg1 = h.last(1, "streamers");
+        const json_t* msg2 = h.last(2, "streamers");
+        REQUIRE(msg1);
+        REQUIRE(msg2);
+        REQUIRE((*msg1)["streamers"].size() == 1);
+        CHECK((*msg1)["streamers"][0]["id"] == added_id);
+        CHECK((*msg1)["streamers"] == (*msg2)["streamers"]);
+        REQUIRE(saved);
+        REQUIRE(saved->m_streamers.size() == 1);
+        CHECK(saved->m_streamers[0].m_id == added_id);
+
+        // Повтор того же канала в другом регистре отсекается как duplicate.
+        h.send(1, {{"type", "streamer_add"},
+                   {"streamer",
+                    {{"platform", "twitch"},
+                     {"channel", "nix"},
+                     {"locator", "https://www.twitch.tv/nix"},
+                     {"name", "Nix"}}},
+                   {"seq", 3}});
+        CHECK((*h.last(1, "error"))["code"] == "duplicate");
+
+        // Добавление второго стримера (YouTube) и удаление первого.
+        h.send(1, {{"type", "streamer_add"},
+                   {"streamer",
+                    {{"platform", "youtube"},
+                     {"channel", "@kuplinovplay"},
+                     {"locator", "https://www.youtube.com/@kuplinovplay"},
+                     {"name", "Kuplinov"}}}});
+        CHECK(saved->m_streamers.size() == 2);
+
+        h.send(2, {{"type", "streamer_remove"}, {"id", added_id}, {"seq", 4}});
+        CHECK((*h.last(2, "error"))["code"] == "permission_denied");
+
+        h.send(1, {{"type", "streamer_remove"}, {"id", "no-such-id"}, {"seq", 5}});
+        CHECK((*h.last(1, "error"))["code"] == "not_found");
+
+        h.send(1, {{"type", "streamer_remove"}, {"id", added_id}});
+        REQUIRE(saved->m_streamers.size() == 1);
+        CHECK(saved->m_streamers[0].m_platform == "youtube");
+
+        // Проверка лимита k_max_streamers.
+        for (size_t i = 1; i < limits::k_max_streamers; ++i) {
+            h.send(1, {{"type", "streamer_add"},
+                       {"streamer",
+                        {{"platform", "kick"},
+                         {"channel", std::format("ch{}", i)},
+                         {"locator", std::format("https://kick.com/ch{}", i)},
+                         {"name", std::format("Ch{}", i)}}}});
+        }
+        REQUIRE(saved->m_streamers.size() == limits::k_max_streamers);
+        h.send(1, {{"type", "streamer_add"},
+                   {"streamer",
+                    {{"platform", "kick"},
+                     {"channel", "overflow"},
+                     {"locator", "https://kick.com/overflow"},
+                     {"name", "Overflow"}}},
+                   {"seq", 99}});
+        CHECK((*h.last(1, "error"))["code"] == "limit");
+    }
+
+    // Сохранение и восстановление постоянной комнаты.
+    const json_t state_json = to_json(*saved);
+    const auto reparsed = parse_persistent_state(json_t::parse(state_json.dump()));
+    REQUIRE(reparsed);
+    CHECK(reparsed->m_streamers.size() == limits::k_max_streamers);
+
+    // Старый файл состояния без поля streamers читается без ошибок.
+    json_t legacy_json = state_json;
+    legacy_json.erase("streamers");
+    const auto legacy_state = parse_persistent_state(legacy_json);
+    REQUIRE(legacy_state);
+    CHECK(legacy_state->m_streamers.empty());
+
+    config.m_persistent_rooms[0].m_saved_state = *reparsed;
+    harness_t h2(config);
+    h2.connect(1, "Аня");
+    h2.join(1, "laundry");
+    const json_t* joined = h2.last(1, "joined");
+    REQUIRE(joined);
+    CHECK((*joined)["snapshot"]["streamers"].size() == limits::k_max_streamers);
+}

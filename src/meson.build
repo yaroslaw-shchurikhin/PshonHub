@@ -98,13 +98,16 @@ source_chat_common_dep = declare_dependency(link_with : source_chat_common_lib, 
 source_youtube_lib = static_library('ph_source_youtube',
   'sources/youtube/youtube_source.cpp',
   'sources/youtube/youtube_chat.cpp',
+  'sources/youtube/youtube_streamer.cpp',
   dependencies : [ytdlp_formats_dep, tools_dep, source_chat_common_dep])
 source_twitch_lib = static_library('ph_source_twitch',
   'sources/twitch/twitch_source.cpp',
   'sources/twitch/twitch_chat.cpp',
+  'sources/twitch/twitch_streamer.cpp',
   dependencies : [ytdlp_formats_dep, tools_dep, source_chat_common_dep])
 source_kick_lib = static_library('ph_source_kick',
   'sources/kick/kick_chat.cpp',
+  'sources/kick/kick_streamer.cpp',
   dependencies : [ytdlp_formats_dep, net_dep, source_chat_common_dep])
 source_kodik_lib = static_library('ph_source_kodik', 'sources/kodik/kodik_source.cpp',
   dependencies : [media_dep, net_dep, json_dep])
@@ -254,6 +257,7 @@ client_core_lib = static_library('ph_client_core',
   'client/broadcast_layout.cpp',
   'client/room_activity.cpp',
   'client/chat_service.cpp',
+  'client/streamer_service.cpp',
   dependencies : [net_dep, room_dep, sync_dep, media_dep])
 client_core_dep = declare_dependency(link_with : client_core_lib,
   dependencies : [net_dep, room_dep, sync_dep, media_dep])

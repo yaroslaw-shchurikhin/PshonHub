@@ -59,6 +59,7 @@ json_t to_json(const room_summary_t& summary);
 json_t to_json(const room_snapshot_t& snapshot);
 json_t to_json(const stream_info_t& stream);
 json_t to_json(const ice_server_info_t& server);
+json_t to_json(const streamer_t& streamer);
 
 // Валидация media_item: строки с ограничениями длины и корректным UTF-8.
 // Поля m_id и m_added_by при разборе от клиента игнорируются (назначает сервер).
@@ -75,6 +76,7 @@ result_t<room_summary_t> parse_room_summary(const json_t& value);
 result_t<room_snapshot_t> parse_room_snapshot(const json_t& value);
 result_t<stream_info_t> parse_stream_info(const json_t& value);
 result_t<ice_server_info_t> parse_ice_server(const json_t& value);
+result_t<streamer_t> parse_streamer(const json_t& value);
 // Локатор элемента очереди «трансляция для всей комнаты»: source = "live", locator = "stream:<id>".
 inline constexpr std::string_view k_live_source = "live";
 std::string live_locator(std::string_view stream_id);

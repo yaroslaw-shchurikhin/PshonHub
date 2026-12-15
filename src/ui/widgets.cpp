@@ -134,6 +134,8 @@ icon_source_t icon_source(icon_t icon) {
                 "L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z"};
     case icon_t::clock: // clock
         return {"O12 12 10 M12 6L12 12L16 14"};
+    case icon_t::check: // check
+        return {"M20 6L9 17L4 12"};
     case icon_t::count_: break;
     }
     return {};
