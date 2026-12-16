@@ -55,6 +55,12 @@ inline constexpr size_t k_max_summary_streams = 8;
 inline constexpr size_t k_max_streamers = 100;
 inline constexpr size_t k_max_channel = 256;
 inline constexpr size_t k_max_streamer_name = 80;
+// Отложенные видео и плейлисты («На потом», расширение deferred).
+inline constexpr size_t k_max_deferred_entries = 100;
+inline constexpr size_t k_max_deferred_items = 500;
+inline constexpr size_t k_max_deferred_items_per_add = 50;
+// Сохранённый прогресс недосмотренных видео комнаты (расширение watch_progress).
+inline constexpr size_t k_max_watch_progress = 500;
 } // namespace limits
 
 enum class visibility_t { public_room, private_room };
@@ -210,6 +216,40 @@ struct streamer_t {
     bool operator==(const streamer_t&) const = default;
 };
 
+enum class deferred_kind_t { video, playlist };
+
+// Запись полки «На потом»: одиночное видео или плейлист целиком.
+struct deferred_entry_t {
+    std::string m_id;        // назначает сервер ("d1", "d2", ...)
+    deferred_kind_t m_kind = deferred_kind_t::video;
+    std::string m_group_id;  // исходный group_id плейлиста; пусто для одиночного видео
+    std::string m_title;
+    std::string m_author;
+    std::string m_thumbnail; // публичный URL миниатюры http(s)
+    std::string m_added_by;  // отображаемое имя добавившего (переживает перезапуск)
+    int64_t m_added_at = 0;  // unix-время добавления, с (0 — неизвестно)
+    double m_position = 0.0; // сохранённая позиция «продолжить с», с (только для video)
+    uint32_t m_total_items = 0;
+    std::vector<media_item_t> m_items; // 1 элемент для video, >= 1 для playlist ("di1", ...)
+    bool operator==(const deferred_entry_t&) const = default;
+};
+
+struct deferred_list_t {
+    std::vector<deferred_entry_t> m_entries;
+    int64_t m_revision = 0;
+    bool operator==(const deferred_list_t&) const = default;
+};
+
+// Прогресс просмотра недосмотренного видео в комнате (расширение watch_progress).
+struct watch_progress_t {
+    std::string m_source;
+    std::string m_locator;
+    double m_position = 0.0;
+    double m_duration = 0.0;
+    int64_t m_updated_at = 0;
+    bool operator==(const watch_progress_t&) const = default;
+};
+
 struct room_snapshot_t {
     std::string m_room_id;
     room_settings_t m_settings;
@@ -218,6 +258,8 @@ struct room_snapshot_t {
     queue_t m_queue;
     playback_t m_playback;
     std::vector<streamer_t> m_streamers;
+    deferred_list_t m_deferred;
+    std::vector<watch_progress_t> m_progress;
 };
 
 const char* to_string(visibility_t value);
@@ -229,8 +271,10 @@ const char* to_string(member_state_t value);
 const char* to_string(background_kind_t value);
 const char* to_string(background_fit_t value);
 const char* to_string(room_playback_state_t value);
+const char* to_string(deferred_kind_t value);
 std::optional<background_fit_t> parse_background_fit(std::string_view text);
 std::optional<room_playback_state_t> parse_room_playback_state(std::string_view text);
+std::optional<deferred_kind_t> parse_deferred_kind(std::string_view text);
 
 // Идентификатор ресурса — ровно 64 символа [0-9a-f] (SHA-256): исключает обход путей.
 bool is_asset_id(std::string_view id);

@@ -47,6 +47,14 @@ inline constexpr std::string_view k_stream_unwatch = "stream_unwatch";
 inline constexpr std::string_view k_stream_signal = "stream_signal"; // в обе стороны
 inline constexpr std::string_view k_streamer_add = "streamer_add";
 inline constexpr std::string_view k_streamer_remove = "streamer_remove";
+inline constexpr std::string_view k_deferred_add = "deferred_add";
+inline constexpr std::string_view k_queue_defer = "queue_defer";
+inline constexpr std::string_view k_deferred_take = "deferred_take";
+inline constexpr std::string_view k_deferred_remove = "deferred_remove";
+inline constexpr std::string_view k_deferred_move = "deferred_move";
+inline constexpr std::string_view k_deferred_update = "deferred_update";
+inline constexpr std::string_view k_deferred_clear = "deferred_clear";
+inline constexpr std::string_view k_progress_forget = "progress_forget";
 
 // сервер -> клиент
 inline constexpr std::string_view k_welcome = "welcome";
@@ -69,5 +77,7 @@ inline constexpr std::string_view k_stream_viewer = "stream_viewer";
 inline constexpr std::string_view k_stream_session = "stream_session";
 inline constexpr std::string_view k_stream_ended = "stream_ended";
 inline constexpr std::string_view k_streamers = "streamers";
+inline constexpr std::string_view k_deferred = "deferred";
+inline constexpr std::string_view k_progress_update = "progress_update";
 
 } // namespace ph::protocol::msg

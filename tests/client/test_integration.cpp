@@ -1324,3 +1324,206 @@ TEST_CASE("direct room switch reloads playback even when item id matches") {
     pump_until(main, [] { return false; }, std::chrono::milliseconds(100));
     server_io.run_sync([&] { server.reset(); });
 }
+
+TEST_CASE("deferred queue end-to-end across WebSocket and reconnect") {
+    task_queue_t main;
+    io_thread_t server_io;
+    io_thread_t client_io;
+    server::server_config_t config;
+    config.m_listen_address = "127.0.0.1";
+    config.m_port = 0;
+    std::unique_ptr<server::ws_server_t> server;
+    uint16_t port = 0;
+    server_io.run_sync([&] {
+        server = std::make_unique<server::ws_server_t>(server_io.io(), config);
+        port = server->start();
+    });
+    REQUIRE(port != 0);
+    const std::string url = "ws://127.0.0.1:" + std::to_string(port) + "/ws";
+
+    worker_pool_t pool(2);
+    media::source_registry_t registry;
+    registry.add(std::make_unique<fake_source_t>());
+
+    participant_t alice(main, registry, pool);
+    participant_t bob(main, registry, pool);
+    const auto tick_all = [&] {
+        alice.tick();
+        bob.tick();
+    };
+
+    alice.m_room.connect(url, [&](client::transport_t::callbacks_t cb) {
+        return client::make_ws_transport(client_io.io(), main, url, std::nullopt, std::move(cb));
+    }, "Alice");
+    bob.m_room.connect(url, [&](client::transport_t::callbacks_t cb) {
+        return client::make_ws_transport(client_io.io(), main, url, std::nullopt, std::move(cb));
+    }, "Bob");
+
+    client::create_room_options_t options;
+    options.m_name = "Полка";
+    alice.m_room.create_room(options);
+    REQUIRE(pump_until(main, [&] { return alice.m_room.in_room(); }, std::chrono::seconds(5), tick_all));
+    bob.m_room.join_room(alice.m_room.room().m_room_id, {});
+    REQUIRE(pump_until(main, [&] { return bob.m_room.in_room() && bob.m_room.server_supports("deferred"); },
+                       std::chrono::seconds(5), tick_all));
+
+    // 1. Большой плейлист (55 видео) уходит пачками и объединяется в одну запись.
+    std::vector<media_item_t> big_pl;
+    for (int i = 0; i < 55; ++i) {
+        media_item_t ep;
+        ep.m_source = "fake";
+        ep.m_locator = std::format("fake:ep-{}", i);
+        ep.m_title = std::format("Серия {}", i + 1);
+        ep.m_duration = 120;
+        ep.m_group_id = "big-pl";
+        ep.m_group_title = "Большой курс";
+        big_pl.push_back(std::move(ep));
+    }
+    REQUIRE(alice.m_room.deferred_add(big_pl, "big-pl", "Большой курс"));
+    REQUIRE(pump_until(main, [&] {
+        return bob.m_room.deferred().m_entries.size() == 1 &&
+               bob.m_room.deferred().m_entries.front().m_items.size() == 55;
+    }, std::chrono::seconds(5), tick_all));
+
+    // 2. Берём одно видео из плейлиста в очередь и сразу включаем.
+    const auto pl = bob.m_room.deferred().m_entries.front();
+    bob.m_room.deferred_take(pl.m_id, pl.m_items.front().m_id, "play");
+    REQUIRE(pump_until(main, [&] {
+        return alice.m_room.deferred().m_entries.front().m_items.size() == 54 &&
+               alice.m_room.room().m_queue.m_items.size() == 1 &&
+               alice.m_player.playing() && bob.m_player.playing();
+    }, std::chrono::seconds(8), tick_all));
+
+    // 3. Откладываем текущее видео из очереди (с позицией > 30 с).
+    alice.m_controller.seek(45.0);
+    pump_until(main, [] { return false; }, std::chrono::milliseconds(400), tick_all);
+    const std::string q_id = alice.m_room.room().m_queue.m_items.front().m_id;
+    alice.m_room.queue_defer_item(q_id, true);
+    REQUIRE(pump_until(main, [&] {
+        return bob.m_room.room().m_queue.m_items.empty() && bob.m_room.deferred().m_entries.size() == 2;
+    }, std::chrono::seconds(5), tick_all));
+    CHECK(bob.m_room.deferred().m_entries.front().m_position >= 44.0);
+
+    // 4. Переподключение Боба восстанавливает актуальную полку «На потом» из снимка.
+    const auto expected = alice.m_room.deferred().m_entries;
+    bob.m_room.reconnect_now();
+    REQUIRE(pump_until(main, [&] { return bob.m_joins >= 2; }, std::chrono::seconds(5), tick_all));
+    CHECK(bob.m_room.deferred().m_entries == expected);
+
+    // 5. Возвращаем видео с сохранённой позицией и очищаем полку.
+    const std::string video_entry_id = expected.front().m_id;
+    alice.m_room.deferred_take(video_entry_id, {}, "play");
+    REQUIRE(pump_until(main, [&] {
+        return bob.m_room.room().m_queue.m_items.size() == 1 &&
+               bob.m_room.deferred().m_entries.size() == 1 &&
+               bob.m_player.playing() && bob.m_player.position() >= 44.0;
+    }, std::chrono::seconds(8), tick_all));
+
+    alice.m_room.deferred_clear();
+    REQUIRE(pump_until(main, [&] { return bob.m_room.deferred().m_entries.empty(); },
+                       std::chrono::seconds(5), tick_all));
+
+    alice.m_room.disconnect();
+    bob.m_room.disconnect();
+    main.drain();
+    server_io.run_sync([&] { server->stop(); });
+    pump_until(main, [] { return false; }, std::chrono::milliseconds(100));
+    server_io.run_sync([&] { server.reset(); });
+}
+
+TEST_CASE("watch progress end-to-end across switching, reconnect and forget") {
+    task_queue_t main;
+    io_thread_t server_io;
+    io_thread_t client_io;
+    server::server_config_t config;
+    config.m_listen_address = "127.0.0.1";
+    config.m_port = 0;
+    std::unique_ptr<server::ws_server_t> server;
+    uint16_t port = 0;
+    server_io.run_sync([&] {
+        server = std::make_unique<server::ws_server_t>(server_io.io(), config);
+        port = server->start();
+    });
+    REQUIRE(port != 0);
+    const std::string url = "ws://127.0.0.1:" + std::to_string(port) + "/ws";
+
+    worker_pool_t pool(2);
+    media::source_registry_t registry;
+    registry.add(std::make_unique<fake_source_t>());
+
+    participant_t alice(main, registry, pool);
+    participant_t bob(main, registry, pool);
+    const auto tick_all = [&] {
+        alice.tick();
+        bob.tick();
+    };
+
+    alice.m_room.connect(url, [&](client::transport_t::callbacks_t cb) {
+        return client::make_ws_transport(client_io.io(), main, url, std::nullopt, std::move(cb));
+    }, "Alice");
+    bob.m_room.connect(url, [&](client::transport_t::callbacks_t cb) {
+        return client::make_ws_transport(client_io.io(), main, url, std::nullopt, std::move(cb));
+    }, "Bob");
+
+    client::create_room_options_t options;
+    options.m_name = "Прогресс";
+    alice.m_room.create_room(options);
+    REQUIRE(pump_until(main, [&] { return alice.m_room.in_room(); }, std::chrono::seconds(5), tick_all));
+    bob.m_room.join_room(alice.m_room.room().m_room_id, {});
+    REQUIRE(pump_until(main, [&] { return bob.m_room.in_room() && bob.m_room.server_supports("watch_progress"); },
+                       std::chrono::seconds(5), tick_all));
+
+    media_item_t first;
+    first.m_source = "fake";
+    first.m_locator = "fake:wp-1";
+    first.m_title = "Первый";
+    first.m_duration = 300;
+    media_item_t second;
+    second.m_source = "fake";
+    second.m_locator = "fake:wp-2";
+    second.m_title = "Второй";
+    second.m_duration = 300;
+    REQUIRE(alice.m_room.queue_add({first, second}, "play"));
+    REQUIRE(pump_until(main, [&] { return alice.m_player.playing() && bob.m_player.playing(); },
+                       std::chrono::seconds(8), tick_all));
+
+    // Перематываем первое видео на 55 с, затем переключаемся на второе.
+    alice.m_controller.seek(55.0);
+    REQUIRE(pump_until(main, [&] {
+        const auto* wp = bob.m_room.progress_for("fake", "fake:wp-1");
+        return wp && wp->m_position >= 54.0;
+    }, std::chrono::seconds(5), tick_all));
+
+    const std::string second_id = alice.m_room.room().m_queue.m_items[1].m_id;
+    alice.m_room.queue_play(second_id);
+    REQUIRE(pump_until(main, [&] {
+        const auto* cur = bob.m_room.current_item();
+        return cur && cur->m_locator == "fake:wp-2" && bob.m_player.playing();
+    }, std::chrono::seconds(8), tick_all));
+
+    // Переподключение Боба восстанавливает таблицу прогресса из снимка.
+    bob.m_room.reconnect_now();
+    REQUIRE(pump_until(main, [&] { return bob.m_joins >= 2; }, std::chrono::seconds(5), tick_all));
+    REQUIRE(bob.m_room.progress_for("fake", "fake:wp-1") != nullptr);
+    CHECK(bob.m_room.progress_for("fake", "fake:wp-1")->m_position >= 54.0);
+
+    // Возвращаемся на первое видео — плеер продолжает с ~55 с.
+    const std::string first_id = alice.m_room.room().m_queue.m_items[0].m_id;
+    alice.m_room.queue_play(first_id);
+    REQUIRE(pump_until(main, [&] {
+        const auto* cur = bob.m_room.current_item();
+        return cur && cur->m_locator == "fake:wp-1" && bob.m_player.playing() && bob.m_player.position() >= 54.0;
+    }, std::chrono::seconds(8), tick_all));
+
+    // Забыть позицию очищает запись у всех участников.
+    alice.m_room.progress_forget("fake", "fake:wp-1");
+    REQUIRE(pump_until(main, [&] { return bob.m_room.progress_for("fake", "fake:wp-1") == nullptr; },
+                       std::chrono::seconds(5), tick_all));
+
+    alice.m_room.disconnect();
+    bob.m_room.disconnect();
+    main.drain();
+    server_io.run_sync([&] { server->stop(); });
+    pump_until(main, [] { return false; }, std::chrono::milliseconds(100));
+    server_io.run_sync([&] { server.reset(); });
+}

@@ -8,6 +8,7 @@
 #include "platform/update_layout.hpp"
 #include "sources/live/live_source.hpp"
 #include "sources/local/local_source.hpp"
+#include "sources/queue_groups.hpp"
 #include "update/http_client.hpp"
 
 #include <pshon/updater/process.hpp>
@@ -76,6 +77,30 @@ std::string error_text(const std::string& code, const std::string& message) {
         return "Достигнут лимит очереди.";
     }
     return message.empty() ? code : message;
+}
+
+std::string format_pos_short(double seconds) {
+    const int64_t total = std::max<int64_t>(0, static_cast<int64_t>(seconds));
+    const int64_t h = total / 3600;
+    const int64_t m = (total % 3600) / 60;
+    const int64_t s = total % 60;
+    if (h > 0) {
+        return std::format("{}:{:02}:{:02}", h, m, s);
+    }
+    return std::format("{}:{:02}", m, s);
+}
+
+bool is_resumable_position(double pos, double duration) {
+    if (pos < 15.0) {
+        return false;
+    }
+    if (duration > 0.0) {
+        const double margin = std::clamp(duration * 0.05, 15.0, 120.0);
+        if (pos >= duration - margin) {
+            return false;
+        }
+    }
+    return true;
 }
 
 } // namespace
@@ -259,6 +284,7 @@ void app_t::build_services(bool null_audio) {
             m_broadcasts->close_all();
             m_layout.remove_shared();
             m_layout.remove_own_stream();
+            m_deferred_undo.clear();
             for (const auto& pending : m_pending_adds) {
                 if (pending.m_cancel) {
                     pending.m_cancel->cancel();
@@ -284,6 +310,7 @@ void app_t::build_services(bool null_audio) {
     cb.m_on_left = [this](std::string reason) {
         m_active_room_id.clear();
         m_room_switcher_open = false;
+        m_deferred_undo.clear();
         if (!m_shutdown_prepared) {
             clear_rejoin_last_room();
         }
@@ -405,6 +432,7 @@ void app_t::tick(int64_t now_us) {
         }
     }
     record_history();
+    check_resumed_playback();
     const int64_t now_ms = now_us / 1000;
     update_room_activity(now_ms);
     if (m_sound) {
@@ -592,6 +620,18 @@ void app_t::on_room_error(const std::string& code, const std::string& message) {
     if (code == protocol::error_code::k_limit && message == "queue is full") {
         const auto free_slots = protocol::limits::k_max_queue - m_room->room().m_queue.m_items.size();
         notify(std::format("Недостаточно места в очереди. Свободных мест: {}", free_slots), toast_level_t::warning);
+        return;
+    }
+    if (code == protocol::error_code::k_limit && message == "deferred list is full") {
+        notify("Список «На потом» заполнен.", toast_level_t::warning);
+        return;
+    }
+    if (code == protocol::error_code::k_duplicate && message == "already in deferred") {
+        notify("Уже есть в «На потом».", toast_level_t::info);
+        return;
+    }
+    if (code == protocol::error_code::k_bad_message && message == "live items cannot be deferred") {
+        notify("Прямой эфир нельзя отложить.", toast_level_t::warning);
         return;
     }
     const std::string text = error_text(code, message);
@@ -849,6 +889,116 @@ void app_t::record_history() {
     }
 }
 
+void app_t::check_resumed_playback() {
+    if (!m_room->in_room()) {
+        m_resume_toast_room_id.clear();
+        m_resume_toast_item_id.clear();
+        return;
+    }
+    const std::string& room_id = m_room->room().m_room_id;
+    const std::string& raw_item_id = m_room->room().m_playback.m_timeline.m_item_id;
+    const media_item_t* item = m_room->current_item();
+    if (!raw_item_id.empty() && !item) {
+        return;
+    }
+    const std::string item_id = item ? item->m_id : std::string();
+    if (room_id != m_resume_toast_room_id) {
+        m_resume_toast_room_id = room_id;
+        m_resume_toast_item_id = item_id;
+        return;
+    }
+    if (item_id == m_resume_toast_item_id) {
+        return;
+    }
+    m_resume_toast_item_id = item_id;
+    if (!item || item->m_is_live || item->m_source == protocol::k_live_source) {
+        return;
+    }
+    const double start_pos = m_room->room().m_playback.m_timeline.m_position;
+    if (start_pos < 15.0) {
+        return;
+    }
+    toast_t t;
+    t.m_text = std::format("Продолжено с {}", format_pos_short(start_pos));
+    t.m_subtitle = item->m_title.empty() ? item->m_locator : item->m_title;
+    t.m_dedup_key = "watch_resume";
+    t.m_level = toast_level_t::info;
+    t.m_duration_ms = k_action_toast_ms;
+    if (m_room->can_control()) {
+        t.m_actions.push_back({"С начала", toast_action_kind_t::restart_current, item_id, false});
+    }
+    notify_toast(std::move(t));
+}
+
+std::string app_t::canonical_locator(const media_item_t& item) const {
+    if (const auto* source = m_registry.find(item.m_source)) {
+        std::string url = source->item_url(item);
+        if (!url.empty()) {
+            return url;
+        }
+    }
+    return item.m_locator;
+}
+
+std::vector<media_item_t> app_t::normalize_items_for_server(std::vector<media_item_t> items) const {
+    if (!m_room->server_supports("queue_groups")) {
+        return items;
+    }
+    for (auto& item : items) {
+        if (!item.m_is_live && item.m_source != protocol::k_live_source) {
+            item.m_locator = canonical_locator(item);
+        }
+    }
+    return items;
+}
+
+std::optional<protocol::watch_progress_t> app_t::watch_progress(const media_item_t& item) const {
+    if (!m_room->in_room() || item.m_is_live || item.m_source == protocol::k_live_source) {
+        return std::nullopt;
+    }
+    if (const auto* p = m_room->progress_for(item.m_source, item.m_locator)) {
+        return *p;
+    }
+    const std::string canon = canonical_locator(item);
+    if (canon != item.m_locator) {
+        if (const auto* p = m_room->progress_for(item.m_source, canon)) {
+            return *p;
+        }
+    }
+    return std::nullopt;
+}
+
+void app_t::forget_watch_progress(const media_item_t& item) {
+    if (!m_room->in_room() || !m_room->server_supports("watch_progress") || !m_room->can_edit_queue()) {
+        return;
+    }
+    bool sent = false;
+    if (m_room->progress_for(item.m_source, item.m_locator)) {
+        m_room->progress_forget(item.m_source, item.m_locator);
+        sent = true;
+    }
+    const std::string canon = canonical_locator(item);
+    if (canon != item.m_locator && m_room->progress_for(item.m_source, canon)) {
+        m_room->progress_forget(item.m_source, canon);
+        sent = true;
+    }
+    if (sent) {
+        notify("Позиция сброшена", toast_level_t::info);
+    }
+}
+
+void app_t::restart_current_item(std::string_view target_item_id) {
+    if (!m_room->in_room() || !m_room->can_control()) {
+        return;
+    }
+    const media_item_t* item = m_room->current_item();
+    if (!item || item->m_id != target_item_id || item->m_is_live || item->m_source == protocol::k_live_source) {
+        return;
+    }
+    note_local_watch_action();
+    m_room->seek(0.0);
+}
+
 void app_t::save_history() {
     // Запись — в пуле потоков; при нескольких подряд побеждает последняя версия.
     auto text = std::make_shared<std::string>(m_history.to_json().dump(1));
@@ -918,7 +1068,8 @@ bool app_t::add_items(const std::vector<media_item_t>& items, std::string_view m
         notify("Нет прав на изменение очереди", toast_level_t::warning);
         return false;
     }
-    if (!m_room->queue_add(items, mode)) {
+    const auto normalized = normalize_items_for_server(items);
+    if (!m_room->queue_add(normalized, mode)) {
         return false;
     }
     if (mode == "play") {
@@ -973,6 +1124,485 @@ void app_t::move_queue_group(size_t src_begin, size_t src_end, size_t insert_bef
     }
     for (auto& op : ops) {
         m_room->defer_queue_edit(std::move(op.first), op.second);
+    }
+}
+
+uint64_t app_t::push_deferred_undo(deferred_undo_t undo) {
+    undo.m_id = m_next_deferred_undo_id++;
+    const uint64_t id = undo.m_id;
+    m_deferred_undo.push_back(std::move(undo));
+    while (m_deferred_undo.size() > 16) {
+        m_deferred_undo.pop_front();
+    }
+    return id;
+}
+
+void app_t::notify_deferred_undo(std::string text, std::string subtitle, uint64_t undo_id) {
+    toast_t t;
+    t.m_text = std::move(text);
+    t.m_subtitle = std::move(subtitle);
+    t.m_level = toast_level_t::success;
+    t.m_duration_ms = k_action_toast_ms;
+    t.m_actions.push_back({"Отменить", toast_action_kind_t::undo_deferred, std::to_string(undo_id), false});
+    notify_toast(std::move(t));
+}
+
+void app_t::add_input_deferred(const std::string& text) {
+    const std::string input(str::trim(text));
+    if (input.empty()) {
+        return;
+    }
+    if (!m_room->in_room()) {
+        notify("Сначала войдите в комнату", toast_level_t::warning);
+        return;
+    }
+    if (!m_room->server_supports("deferred")) {
+        notify("Сервер не поддерживает «На потом»", toast_level_t::warning);
+        return;
+    }
+    if (!m_room->can_edit_queue()) {
+        notify("Нет прав на изменение очереди", toast_level_t::warning);
+        return;
+    }
+    const uint64_t id = m_next_add++;
+    m_pending_adds.push_back({id, nullptr, time::steady_ms()});
+    auto cancel = m_media->resolve_input(input, [this, id, alive = m_alive](result_t<std::vector<media_item_t>> items) {
+        if (!*alive) {
+            return;
+        }
+        std::erase_if(m_pending_adds, [id](const pending_add_t& p) { return p.m_id == id; });
+        if (!items) {
+            notify(items.error().m_message, toast_level_t::error);
+            return;
+        }
+        if (items->empty()) {
+            return;
+        }
+        std::string group_id;
+        std::string title;
+        if (items->size() > 1 || !items->front().m_group_id.empty()) {
+            for (const auto& it : *items) {
+                if (group_id.empty() && !it.m_group_id.empty()) {
+                    group_id = it.m_group_id;
+                }
+                if (title.empty() && !it.m_group_title.empty()) {
+                    title = it.m_group_title;
+                }
+            }
+            if (group_id.empty()) {
+                group_id = "pl:" + random_token();
+            }
+            if (title.empty()) {
+                title = sources::fallback_group_title(*items);
+            }
+        }
+        defer_media_items(*items, group_id, title);
+    });
+    for (auto& pending : m_pending_adds) {
+        if (pending.m_id == id) {
+            pending.m_cancel = std::move(pending.m_cancel ? pending.m_cancel : cancel);
+        }
+    }
+}
+
+bool app_t::defer_media_items(const std::vector<media_item_t>& items, std::string_view group_id,
+                              std::string_view title) {
+    if (items.empty()) {
+        return false;
+    }
+    if (!m_room->server_supports("deferred")) {
+        notify("Сервер не поддерживает «На потом»", toast_level_t::warning);
+        return false;
+    }
+    if (!m_room->can_edit_queue()) {
+        notify("Нет прав на изменение очереди", toast_level_t::warning);
+        return false;
+    }
+    const auto normalized = normalize_items_for_server(items);
+    std::vector<media_item_t> non_live;
+    non_live.reserve(normalized.size());
+    for (const auto& item : normalized) {
+        if (!item.m_is_live && item.m_source != protocol::k_live_source) {
+            non_live.push_back(item);
+        }
+    }
+    if (non_live.empty()) {
+        notify("Прямой эфир нельзя отложить", toast_level_t::warning);
+        return false;
+    }
+
+    std::string effective_group(group_id);
+    if (effective_group.empty() && non_live.size() > 1) {
+        effective_group = non_live.front().m_group_id.empty() ? ("pl:" + random_token()) : non_live.front().m_group_id;
+    }
+    std::string effective_title(title);
+    if (effective_title.empty() && (!effective_group.empty() || non_live.size() > 1)) {
+        effective_title = !non_live.front().m_group_title.empty() ? non_live.front().m_group_title
+                                                                  : sources::fallback_group_title(non_live);
+    }
+
+    const auto& entries = m_room->deferred().m_entries;
+    if (effective_group.empty() && non_live.size() == 1) {
+        const auto& one = non_live.front();
+        const bool dup = std::ranges::any_of(entries, [&](const protocol::deferred_entry_t& e) {
+            return e.m_kind == protocol::deferred_kind_t::video && !e.m_items.empty() &&
+                   e.m_items.front().m_source == one.m_source && e.m_items.front().m_locator == one.m_locator;
+        });
+        if (dup) {
+            notify("Уже есть в «На потом».", toast_level_t::info);
+            return false;
+        }
+    } else if (!effective_group.empty()) {
+        const bool dup = std::ranges::any_of(entries, [&](const protocol::deferred_entry_t& e) {
+            return e.m_kind == protocol::deferred_kind_t::playlist && e.m_group_id == effective_group;
+        });
+        if (dup) {
+            notify("Уже есть в «На потом».", toast_level_t::info);
+            return false;
+        }
+    }
+
+    if (!m_room->deferred_add(non_live, effective_group, effective_title)) {
+        return false;
+    }
+
+    deferred_undo_t undo;
+    undo.m_kind = deferred_undo_t::kind_t::remove_added;
+    undo.m_group_id = effective_group;
+    undo.m_items = non_live;
+    const uint64_t undo_id = push_deferred_undo(std::move(undo));
+    const std::string label = !effective_title.empty()
+                                  ? std::format("«{}» — на потом", effective_title)
+                                  : std::format("«{}» — на потом",
+                                                non_live.front().m_title.empty() ? non_live.front().m_locator
+                                                                                 : non_live.front().m_title);
+    notify_deferred_undo(label,
+                         non_live.size() > 1 ? std::format("Плейлист · {} видео", non_live.size()) : std::string(),
+                         undo_id);
+    return true;
+}
+
+void app_t::defer_queue_item(const std::string& item_id) {
+    if (!m_room->server_supports("deferred") || !m_room->can_edit_queue()) {
+        return;
+    }
+    const auto& items = m_room->room().m_queue.m_items;
+    const auto it = std::ranges::find(items, item_id, &media_item_t::m_id);
+    if (it == items.end()) {
+        return;
+    }
+    if (it->m_is_live || it->m_source == protocol::k_live_source) {
+        notify("Прямой эфир нельзя отложить", toast_level_t::warning);
+        return;
+    }
+    const bool is_current = m_room->room().m_playback.m_timeline.m_item_id == item_id;
+    double saved_pos = 0.0;
+    if (is_current) {
+        const double pos = m_playback->display_position(time::steady_us());
+        if (is_resumable_position(pos, it->m_duration)) {
+            saved_pos = pos;
+        }
+    } else if (const auto prog = watch_progress(*it)) {
+        saved_pos = prog->m_position;
+    }
+    deferred_undo_t undo;
+    undo.m_kind = deferred_undo_t::kind_t::restore_to_queue;
+    undo.m_items = {*it};
+    undo.m_was_current = is_current;
+    const uint64_t undo_id = push_deferred_undo(std::move(undo));
+
+    const std::string title = it->m_title.empty() ? it->m_locator : it->m_title;
+    m_room->queue_defer_item(item_id, true);
+    const std::string text = saved_pos > 0.0 ? std::format("«{}» — на потом с {}", title, format_pos_short(saved_pos))
+                                             : std::format("«{}» — на потом", title);
+    notify_deferred_undo(text, {}, undo_id);
+}
+
+void app_t::defer_queue_group(size_t begin, size_t end, bool from_current) {
+    if (!m_room->server_supports("deferred") || !m_room->can_edit_queue()) {
+        return;
+    }
+    const auto& items = m_room->room().m_queue.m_items;
+    if (begin >= end || end > items.size()) {
+        return;
+    }
+    const std::string& current_id = m_room->room().m_playback.m_timeline.m_item_id;
+    size_t start_idx = begin;
+    if (from_current) {
+        for (size_t i = begin; i < end; ++i) {
+            if (items[i].m_id == current_id) {
+                start_idx = i;
+                break;
+            }
+        }
+    }
+    if (start_idx >= end) {
+        return;
+    }
+
+    std::vector<std::string> ids;
+    std::vector<media_item_t> copied;
+    bool was_current = false;
+    std::string gid;
+    std::string gtitle;
+    for (size_t i = start_idx; i < end; ++i) {
+        if (items[i].m_is_live || items[i].m_source == protocol::k_live_source) {
+            continue;
+        }
+        if (items[i].m_id == current_id) {
+            was_current = true;
+        }
+        if (gid.empty()) {
+            gid = !items[i].m_group_id.empty() ? items[i].m_group_id : sources::legacy_group_id(items[i]);
+        }
+        if (gtitle.empty() && !items[i].m_group_title.empty()) {
+            gtitle = items[i].m_group_title;
+        }
+        ids.push_back(items[i].m_id);
+        copied.push_back(items[i]);
+    }
+    if (ids.empty()) {
+        notify("Прямой эфир нельзя отложить", toast_level_t::warning);
+        return;
+    }
+    if (gid.empty()) {
+        gid = "dg:" + random_token();
+    }
+    if (gtitle.empty()) {
+        gtitle = sources::fallback_group_title(copied);
+    }
+
+    deferred_undo_t undo;
+    undo.m_kind = deferred_undo_t::kind_t::restore_to_queue;
+    undo.m_group_id = gid;
+    undo.m_items = std::move(copied);
+    undo.m_was_current = was_current;
+    const uint64_t undo_id = push_deferred_undo(std::move(undo));
+
+    m_room->queue_defer_items(ids, gid, gtitle);
+    notify_deferred_undo(std::format("Плейлист отложен · {} видео", ids.size()), gtitle, undo_id);
+}
+
+void app_t::take_deferred(const std::string& entry_id, std::string_view sub_item_id, std::string_view mode,
+                          bool from_start) {
+    if (!m_room->server_supports("deferred") || !m_room->can_edit_queue()) {
+        return;
+    }
+    const auto& entries = m_room->deferred().m_entries;
+    const auto it = std::ranges::find(entries, entry_id, &protocol::deferred_entry_t::m_id);
+    if (it == entries.end()) {
+        return;
+    }
+    protocol::deferred_entry_t snapshot = *it;
+    std::string label;
+    if (!sub_item_id.empty()) {
+        const auto sub_it = std::ranges::find(it->m_items, sub_item_id, &media_item_t::m_id);
+        if (sub_it == it->m_items.end()) {
+            return;
+        }
+        snapshot.m_items = {*sub_it};
+        label = sub_it->m_title.empty() ? sub_it->m_locator : sub_it->m_title;
+    } else {
+        label = it->m_title;
+    }
+
+    deferred_undo_t undo;
+    undo.m_kind = deferred_undo_t::kind_t::restore_to_deferred;
+    undo.m_entries = {snapshot};
+    undo.m_items = snapshot.m_items;
+    const uint64_t undo_id = push_deferred_undo(std::move(undo));
+
+    if (mode == "play") {
+        note_local_watch_action();
+    }
+    m_room->deferred_take(entry_id, sub_item_id, mode, from_start);
+
+    const std::string verb = mode == "play" ? "Включено"
+                           : mode == "next" ? "Будет следующим"
+                                            : "Добавлено в конец очереди";
+    notify_deferred_undo(verb, label, undo_id);
+}
+
+void app_t::remove_deferred(const std::string& entry_id, std::string_view sub_item_id) {
+    if (!m_room->server_supports("deferred") || !m_room->can_edit_queue()) {
+        return;
+    }
+    const auto& entries = m_room->deferred().m_entries;
+    const auto it = std::ranges::find(entries, entry_id, &protocol::deferred_entry_t::m_id);
+    if (it == entries.end()) {
+        return;
+    }
+    protocol::deferred_entry_t snapshot = *it;
+    if (!sub_item_id.empty()) {
+        const auto sub_it = std::ranges::find(it->m_items, sub_item_id, &media_item_t::m_id);
+        if (sub_it == it->m_items.end()) {
+            return;
+        }
+        snapshot.m_items = {*sub_it};
+    }
+
+    deferred_undo_t undo;
+    undo.m_kind = deferred_undo_t::kind_t::restore_to_deferred;
+    undo.m_entries = {std::move(snapshot)};
+    const uint64_t undo_id = push_deferred_undo(std::move(undo));
+
+    m_room->deferred_remove(entry_id, sub_item_id);
+    notify_deferred_undo(sub_item_id.empty() ? "Удалено из «На потом»" : "Видео удалено из плейлиста", {}, undo_id);
+}
+
+void app_t::move_deferred_top(const std::string& entry_id) {
+    if (!m_room->server_supports("deferred") || !m_room->can_edit_queue()) {
+        return;
+    }
+    const auto& entries = m_room->deferred().m_entries;
+    const auto it = std::ranges::find(entries, entry_id, &protocol::deferred_entry_t::m_id);
+    if (it == entries.end() || it == entries.begin()) {
+        return;
+    }
+    deferred_undo_t undo;
+    undo.m_kind = deferred_undo_t::kind_t::restore_order;
+    undo.m_entry_id = entry_id;
+    undo.m_index = static_cast<size_t>(it - entries.begin());
+    const uint64_t undo_id = push_deferred_undo(std::move(undo));
+
+    m_room->deferred_move(entry_id, 0);
+    notify_deferred_undo("Поднято наверх", it->m_title, undo_id);
+}
+
+void app_t::forget_deferred_position(const std::string& entry_id) {
+    if (!m_room->server_supports("deferred") || !m_room->can_edit_queue()) {
+        return;
+    }
+    const auto& entries = m_room->deferred().m_entries;
+    const auto it = std::ranges::find(entries, entry_id, &protocol::deferred_entry_t::m_id);
+    if (it == entries.end() || it->m_kind != protocol::deferred_kind_t::video || it->m_position <= 0.0) {
+        return;
+    }
+    deferred_undo_t undo;
+    undo.m_kind = deferred_undo_t::kind_t::restore_position;
+    undo.m_entry_id = entry_id;
+    undo.m_position = it->m_position;
+    const uint64_t undo_id = push_deferred_undo(std::move(undo));
+
+    m_room->deferred_set_position(entry_id, 0.0);
+    notify_deferred_undo("Позиция сброшена", it->m_title, undo_id);
+}
+
+void app_t::clear_deferred() {
+    if (!m_room->server_supports("deferred") || !m_room->can_edit_queue() || m_room->deferred().m_entries.empty()) {
+        return;
+    }
+    deferred_undo_t undo;
+    undo.m_kind = deferred_undo_t::kind_t::restore_to_deferred;
+    undo.m_entries = m_room->deferred().m_entries;
+    const uint64_t undo_id = push_deferred_undo(std::move(undo));
+
+    m_room->deferred_clear();
+    notify_deferred_undo("Список «На потом» очищен", {}, undo_id);
+}
+
+void app_t::undo_deferred(uint64_t undo_id) {
+    const auto it = std::ranges::find(m_deferred_undo, undo_id, &deferred_undo_t::m_id);
+    if (it == m_deferred_undo.end() || !m_room->can_edit_queue()) {
+        return;
+    }
+    const deferred_undo_t undo = std::move(*it);
+    m_deferred_undo.erase(it);
+
+    const auto same_media = [](const media_item_t& a, const media_item_t& b) {
+        return a.m_source == b.m_source && a.m_locator == b.m_locator;
+    };
+
+    switch (undo.m_kind) {
+    case deferred_undo_t::kind_t::remove_added: {
+        for (const auto& e : m_room->deferred().m_entries) {
+            if (!undo.m_group_id.empty()) {
+                if (e.m_kind == protocol::deferred_kind_t::playlist && e.m_group_id == undo.m_group_id) {
+                    m_room->deferred_remove(e.m_id);
+                    break;
+                }
+            } else if (!undo.m_items.empty() && e.m_kind == protocol::deferred_kind_t::video && !e.m_items.empty() &&
+                       same_media(e.m_items.front(), undo.m_items.front())) {
+                m_room->deferred_remove(e.m_id);
+                break;
+            }
+        }
+        break;
+    }
+    case deferred_undo_t::kind_t::restore_to_queue: {
+        if (undo.m_items.empty()) {
+            break;
+        }
+        const std::string mode = undo.m_was_current ? "play" : "end";
+        for (const auto& e : m_room->deferred().m_entries) {
+            if (!undo.m_group_id.empty()) {
+                if (e.m_kind != protocol::deferred_kind_t::playlist || e.m_group_id != undo.m_group_id) {
+                    continue;
+                }
+                if (e.m_items.size() == undo.m_items.size()) {
+                    if (undo.m_was_current) {
+                        note_local_watch_action();
+                    }
+                    m_room->deferred_take(e.m_id, {}, mode);
+                } else {
+                    bool first_taken = true;
+                    for (const auto& sub : e.m_items) {
+                        if (std::ranges::any_of(undo.m_items, [&](const media_item_t& u) { return same_media(sub, u); })) {
+                            const std::string sub_mode = (first_taken && undo.m_was_current) ? "play" : "end";
+                            if (sub_mode == "play") {
+                                note_local_watch_action();
+                            }
+                            m_room->deferred_take(e.m_id, sub.m_id, sub_mode);
+                            first_taken = false;
+                        }
+                    }
+                }
+                break;
+            } else if (e.m_kind == protocol::deferred_kind_t::video && !e.m_items.empty() &&
+                       same_media(e.m_items.front(), undo.m_items.front())) {
+                if (undo.m_was_current) {
+                    note_local_watch_action();
+                }
+                m_room->deferred_take(e.m_id, {}, mode);
+                break;
+            }
+        }
+        break;
+    }
+    case deferred_undo_t::kind_t::restore_to_deferred: {
+        // Если отменяем «взять в очередь» — сначала убираем добавленные элементы из очереди.
+        if (!undo.m_items.empty()) {
+            std::vector<std::string> remove_ids;
+            const auto& qitems = m_room->room().m_queue.m_items;
+            for (const auto& u : undo.m_items) {
+                for (auto rit = qitems.rbegin(); rit != qitems.rend(); ++rit) {
+                    if (same_media(*rit, u) && std::ranges::find(remove_ids, rit->m_id) == remove_ids.end()) {
+                        remove_ids.push_back(rit->m_id);
+                        break;
+                    }
+                }
+            }
+            if (!remove_ids.empty()) {
+                remove_queue_items(remove_ids);
+            }
+        }
+        // Возвращаем в обратном порядке, чтобы сохранить порядок записей сверху вниз.
+        for (auto rit = undo.m_entries.rbegin(); rit != undo.m_entries.rend(); ++rit) {
+            const auto& e = *rit;
+            if (e.m_kind == protocol::deferred_kind_t::video) {
+                m_room->deferred_add(e.m_items, {}, e.m_title, e.m_position, 1, false);
+            } else {
+                m_room->deferred_add(e.m_items, e.m_group_id, e.m_title, 0.0, e.m_total_items, true);
+            }
+        }
+        break;
+    }
+    case deferred_undo_t::kind_t::restore_position:
+        m_room->deferred_set_position(undo.m_entry_id, undo.m_position);
+        break;
+    case deferred_undo_t::kind_t::restore_order:
+        m_room->deferred_move(undo.m_entry_id, undo.m_index);
+        break;
     }
 }
 

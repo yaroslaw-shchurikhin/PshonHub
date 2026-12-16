@@ -99,7 +99,7 @@ public:
     void queue_move(const std::string& item_id, size_t index, std::optional<std::string_view> group_id = {});
     void defer_queue_edit(std::string item_id, std::optional<size_t> destination = {});
     int64_t next_queue_edit_ms() const { return m_pending_edits.empty() ? 0 : m_next_edit_ms; }
-    void queue_play(const std::string& item_id);
+    void queue_play(const std::string& item_id, bool from_start = false);
     void queue_next();
     void queue_clear();
     // Сведения о своём элементе, добавленном до их получения (по source + locator).
@@ -115,6 +115,26 @@ public:
     const std::vector<protocol::streamer_t>& streamers() const { return m_room.m_streamers; }
     void streamer_add(const protocol::streamer_t& streamer);
     void streamer_remove(const std::string& id);
+
+    // Отложенные видео и плейлисты («На потом», расширение "deferred").
+    const protocol::deferred_list_t& deferred() const { return m_room.m_deferred; }
+    bool deferred_add(const std::vector<media_item_t>& items, std::string_view group_id = {},
+                      std::string_view title = {}, double position = 0.0, uint32_t total_items = 0,
+                      bool merge = false);
+    void queue_defer_item(const std::string& item_id, bool keep_position = true);
+    void queue_defer_items(const std::vector<std::string>& item_ids, std::string_view group_id = {},
+                           std::string_view group_title = {});
+    void deferred_take(const std::string& entry_id, std::string_view sub_item_id = {},
+                       std::string_view mode = "end", bool from_start = false);
+    void deferred_remove(const std::string& entry_id, std::string_view sub_item_id = {});
+    void deferred_move(const std::string& entry_id, size_t index);
+    void deferred_set_position(const std::string& entry_id, double position);
+    void deferred_clear();
+
+    // Прогресс недосмотренных видео комнаты (расширение "watch_progress").
+    const std::vector<protocol::watch_progress_t>& progress() const { return m_room.m_progress; }
+    const protocol::watch_progress_t* progress_for(std::string_view source, std::string_view locator) const;
+    void progress_forget(std::string_view source, std::string_view locator);
 
     // Последний запрос перезагрузки от сервера: номер растёт с каждым запросом, контроллер
     // воспроизведения сравнивает его с обработанным.

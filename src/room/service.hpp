@@ -33,6 +33,8 @@ struct persistent_state_t {
     double m_position = 0;      // позиция текущего элемента на момент сохранения, с
     double m_rate = 1.0;
     std::vector<protocol::streamer_t> m_streamers;
+    protocol::deferred_list_t m_deferred;
+    std::vector<protocol::watch_progress_t> m_progress;
     bool m_dynamic = false; // создана клиентом, а не через --room
     bool operator==(const persistent_state_t&) const = default;
 };

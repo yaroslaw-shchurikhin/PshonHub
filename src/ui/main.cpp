@@ -407,6 +407,9 @@ private:
         int m_gesture_phase = 0;
         bool m_free_done = false;
         std::map<client::tile_id_t, client::free_rect_t> m_free_before;
+        size_t m_deferred_queue_before = 0;
+        bool m_deferred_seeded = false;
+        bool m_deferred_progress_cleaned = false;
         std::map<client::tile_id_t, ImVec4> m_free_shown; // показанные места (x, y, w, h) до смены режима
         ImVec2 m_free_expect_pos{0, 0};
         ImVec2 m_free_expect_size{0, 0};
@@ -2651,10 +2654,126 @@ void application_t::selftest_step(int64_t now_ms) {
         }
         m_app->streamers().set_test_statuses(std::nullopt);
         m_main_state.m_section = ui::room_section_t::watch;
-        t.m_step = 24;
+        t.m_deferred_seeded = false;
+        t.m_deferred_progress_cleaned = false;
+        t.m_step = 76;
         t.m_step_at_ms = now_ms;
         m_main.m_dirty = true;
         break;
+    case 76: {
+        if (!t.m_deferred_seeded) {
+            t.m_deferred_seeded = true;
+            media_item_t v1;
+            v1.m_source = "direct";
+            v1.m_locator = "https://example.com/tears-of-steel.mp4";
+            v1.m_title = "Tears of Steel";
+            v1.m_author = "Blender Foundation";
+            v1.m_duration = 734.0;
+            m_app->room().deferred_add({v1}, {}, v1.m_title, 301.0, 1, false);
+
+            std::vector<media_item_t> pl;
+            for (int i = 1; i <= 4; ++i) {
+                media_item_t ep;
+                ep.m_source = "direct";
+                ep.m_locator = std::format("https://example.com/mit-{}.mp4", i);
+                ep.m_title = std::format("Лекция {}. Алгоритмы и структуры данных", i + 2);
+                ep.m_author = "MIT OpenCourseWare";
+                ep.m_duration = 2800.0 + static_cast<double>(i * 120);
+                ep.m_group_id = "selftest-pl";
+                ep.m_group_title = "MIT 6.006 · Введение в алгоритмы";
+                pl.push_back(std::move(ep));
+            }
+            // Добавляем в «На потом» 2-ю лекцию как одиночное видео с сохранённой позицией и убираем запись,
+            // чтобы в локальной таблице прогресса комнаты появилась недосмотренная серия плейлиста.
+            media_item_t ep_prog = pl[1];
+            ep_prog.m_group_id.clear();
+            ep_prog.m_group_title.clear();
+            m_app->room().deferred_add({ep_prog}, {}, ep_prog.m_title, 845.0, 1, false);
+            m_app->room().deferred_add(pl, "selftest-pl", "MIT 6.006 · Введение в алгоритмы", 0.0, 6, false);
+            t.m_step_at_ms = now_ms;
+            m_main.m_dirty = true;
+            break;
+        }
+        const auto& entries = m_app->room().deferred().m_entries;
+        if (entries.size() >= 3 && !t.m_deferred_progress_cleaned) {
+            for (const auto& e : entries) {
+                if (e.m_kind == protocol::deferred_kind_t::video && !e.m_items.empty() &&
+                    e.m_items.front().m_locator == "https://example.com/mit-2.mp4") {
+                    t.m_deferred_progress_cleaned = true;
+                    m_app->room().deferred_remove(e.m_id);
+                    break;
+                }
+            }
+        }
+        if (!t.m_deferred_progress_cleaned || entries.size() != 2 ||
+            !m_app->room().progress_for("direct", "https://example.com/mit-2.mp4")) {
+            if (elapsed > 3000) {
+                fail("deferred entries did not sync in local room");
+            }
+            break;
+        }
+        m_main_state.m_section = ui::room_section_t::watch;
+        m_main_state.m_tab = ui::sidebar_tab_t::queue;
+        m_main_state.m_queue_view = ui::queue_view_t::deferred;
+        for (const auto& e : entries) {
+            if (e.m_kind == protocol::deferred_kind_t::playlist) {
+                m_main_state.m_expanded_deferred.insert(e.m_id);
+            }
+        }
+        t.m_step = 77;
+        t.m_step_at_ms = now_ms;
+        m_main.m_dirty = true;
+        break;
+    }
+    case 77: {
+        if (!m_screenshot_main.empty()) {
+            break;
+        }
+        if (elapsed > 400) {
+            shot(false, "23-deferred.png");
+            log::info("selftest", "step 77: deferred list captured");
+            t.m_report.push_back("deferred list captured");
+            const auto& entries = m_app->room().deferred().m_entries;
+            const auto it = std::ranges::find(entries, protocol::deferred_kind_t::playlist,
+                                              &protocol::deferred_entry_t::m_kind);
+            if (it == entries.end() || it->m_items.empty()) {
+                fail("deferred playlist missing before partial take");
+                break;
+            }
+            t.m_deferred_queue_before = m_app->room().room().m_queue.m_items.size();
+            m_app->take_deferred(it->m_id, it->m_items.front().m_id, "end");
+            t.m_step = 78;
+            t.m_step_at_ms = now_ms;
+            m_main.m_dirty = true;
+        }
+        break;
+    }
+    case 78: {
+        if (!m_screenshot_main.empty()) {
+            break;
+        }
+        const auto& qitems = m_app->room().room().m_queue.m_items;
+        const auto& entries = m_app->room().deferred().m_entries;
+        const auto pl = std::ranges::find(entries, protocol::deferred_kind_t::playlist,
+                                          &protocol::deferred_entry_t::m_kind);
+        if (qitems.size() == t.m_deferred_queue_before + 1 && pl != entries.end() && pl->m_items.size() == 3 &&
+            pl->m_total_items == 6) {
+            // Убираем взятое тестовое видео и очищаем полку перед продолжением самотеста.
+            m_app->room().queue_remove(qitems.back().m_id);
+            m_app->room().deferred_clear();
+            m_app->toasts().clear();
+            m_main_state.m_expanded_deferred.clear();
+            m_main_state.m_queue_view = ui::queue_view_t::queue;
+            t.m_step = 24;
+            t.m_step_at_ms = now_ms;
+            m_main.m_dirty = true;
+            break;
+        }
+        if (elapsed > 3000) {
+            fail("partial take from deferred playlist did not update queue and deferred list");
+        }
+        break;
+    }
     case 61: {
         if (m_app->room().room().m_playback.m_revision != t.m_revision || st.m_load_generation != t.m_generation ||
             m_app->playback().away() || !m_app->broadcast_layout().has_shared()) {

@@ -418,3 +418,173 @@ TEST_CASE("streamer round trip, validation and room snapshot compatibility") {
     REQUIRE(legacy_back);
     CHECK(legacy_back->m_streamers.empty());
 }
+
+TEST_CASE("deferred round trip, validation and snapshot compatibility") {
+    media_item_t v;
+    v.m_id = "di1";
+    v.m_source = "youtube";
+    v.m_locator = "https://www.youtube.com/watch?v=aqz-KE-bpKQ";
+    v.m_title = "Big Buck Bunny";
+    v.m_author = "Blender";
+    v.m_thumbnail = "https://i.ytimg.com/vi/aqz-KE-bpKQ/hq.jpg";
+    v.m_duration = 634;
+
+    deferred_entry_t ev;
+    ev.m_id = "d1";
+    ev.m_kind = deferred_kind_t::video;
+    ev.m_title = "Big Buck Bunny";
+    ev.m_author = "Blender";
+    ev.m_thumbnail = v.m_thumbnail;
+    ev.m_added_by = "Аня";
+    ev.m_added_at = 1'700'000'100;
+    ev.m_position = 125.5;
+    ev.m_total_items = 1;
+    ev.m_items = {v};
+
+    media_item_t ep1 = v;
+    ep1.m_id = "di2";
+    ep1.m_locator = "https://www.youtube.com/watch?v=ep1";
+    ep1.m_title = "Лекция 1";
+    media_item_t ep2 = v;
+    ep2.m_id = "di3";
+    ep2.m_locator = "https://www.youtube.com/watch?v=ep2";
+    ep2.m_title = "Лекция 2";
+
+    deferred_entry_t epl;
+    epl.m_id = "d2";
+    epl.m_kind = deferred_kind_t::playlist;
+    epl.m_group_id = "yt:PL1";
+    epl.m_title = "MIT 6.006";
+    epl.m_author = "MIT";
+    epl.m_added_by = "Боря";
+    epl.m_added_at = 1'700'000'200;
+    epl.m_total_items = 6;
+    epl.m_items = {ep1, ep2};
+
+    deferred_list_t list;
+    list.m_revision = 4;
+    list.m_entries = {ev, epl};
+
+    const json_t list_json = to_json(list);
+    const auto parsed = parse_deferred_list(json_t::parse(serialize(list_json)));
+    REQUIRE(parsed);
+    CHECK(*parsed == list);
+
+    // Очистка управляющих символов в added_by и сброс позиции у плейлиста.
+    json_t dirty = to_json(epl);
+    dirty["added_by"] = "Боря\n\t";
+    dirty["pos"] = 42.0;
+    const auto cleaned = parse_deferred_entry(dirty);
+    REQUIRE(cleaned);
+    CHECK(cleaned->m_added_by == "Боря");
+    CHECK(cleaned->m_position == 0.0);
+
+    // Отклоняем некорректные записи.
+    json_t bad = to_json(ev);
+    bad["kind"] = "stream";
+    CHECK_FALSE(parse_deferred_entry(bad));
+
+    bad = to_json(ev);
+    bad["thumbnail"] = "file:///etc/passwd";
+    CHECK_FALSE(parse_deferred_entry(bad));
+
+    bad = to_json(ev);
+    bad["items"] = json_t::array();
+    CHECK_FALSE(parse_deferred_entry(bad));
+
+    bad = to_json(ev);
+    bad["items"].push_back(to_json(ep1));
+    CHECK_FALSE(parse_deferred_entry(bad));
+
+    bad = to_json(ev);
+    bad["items"][0]["live"] = true;
+    CHECK_FALSE(parse_deferred_entry(bad));
+
+    bad = to_json(ev);
+    bad["items"][0]["source"] = "live";
+    bad["items"][0]["locator"] = "stream:abc";
+    CHECK_FALSE(parse_deferred_entry(bad));
+
+    // Ограничение суммарного количества видео (k_max_deferred_items).
+    deferred_list_t overflow;
+    overflow.m_revision = 1;
+    for (size_t i = 0; i < 11; ++i) {
+        deferred_entry_t chunk = epl;
+        chunk.m_id = std::format("dx{}", i);
+        chunk.m_items.assign(50, ep1);
+        overflow.m_entries.push_back(std::move(chunk));
+    }
+    CHECK_FALSE(parse_deferred_list(to_json(overflow)));
+
+    // Снимок комнаты поддерживает deferred и остаётся совместим со старым снимком без него.
+    room_snapshot_t snap;
+    snap.m_room_id = "r1";
+    snap.m_settings.m_name = "Комната";
+    snap.m_deferred = list;
+    const json_t snap_json = to_json(snap);
+    const auto snap_back = parse_room_snapshot(snap_json);
+    REQUIRE(snap_back);
+    CHECK(snap_back->m_deferred == list);
+
+    json_t legacy_snap = snap_json;
+    legacy_snap.erase("deferred");
+    const auto legacy_back = parse_room_snapshot(legacy_snap);
+    REQUIRE(legacy_back);
+    CHECK(legacy_back->m_deferred.m_entries.empty());
+}
+
+TEST_CASE("watch_progress round trip, validation and snapshot compatibility") {
+    watch_progress_t wp;
+    wp.m_source = "youtube";
+    wp.m_locator = "https://www.youtube.com/watch?v=abc";
+    wp.m_position = 123.5;
+    wp.m_duration = 600.0;
+    wp.m_updated_at = 1734000000;
+
+    const json_t wp_json = to_json(wp);
+    const auto wp_back = parse_watch_progress(json_t::parse(serialize(wp_json)));
+    REQUIRE(wp_back);
+    CHECK(*wp_back == wp);
+
+    // Некорректные записи отклоняются.
+    json_t bad = wp_json;
+    bad["source"] = "";
+    CHECK_FALSE(parse_watch_progress(bad));
+
+    bad = wp_json;
+    bad["source"] = "live";
+    CHECK_FALSE(parse_watch_progress(bad));
+
+    bad = wp_json;
+    bad["locator"] = "";
+    CHECK_FALSE(parse_watch_progress(bad));
+
+    bad = wp_json;
+    bad["pos"] = -1.0;
+    CHECK_FALSE(parse_watch_progress(bad));
+
+    bad = wp_json;
+    bad["dur"] = -5.0;
+    CHECK_FALSE(parse_watch_progress(bad));
+
+    // Снимок комнаты переносит progress и совместим со старым снимком без него.
+    room_snapshot_t snap;
+    snap.m_room_id = "r1";
+    snap.m_settings.m_name = "Комната";
+    snap.m_progress = {wp};
+    const json_t snap_json = to_json(snap);
+    const auto snap_back = parse_room_snapshot(snap_json);
+    REQUIRE(snap_back);
+    CHECK(snap_back->m_progress == snap.m_progress);
+
+    json_t legacy_snap = snap_json;
+    legacy_snap.erase("progress");
+    const auto legacy_back = parse_room_snapshot(legacy_snap);
+    REQUIRE(legacy_back);
+    CHECK(legacy_back->m_progress.empty());
+
+    // Нулевая позиция недопустима в снимке (pos == 0 означает удаление при progress_update).
+    json_t bad_snap = snap_json;
+    bad_snap["progress"][0]["pos"] = 0.0;
+    CHECK_FALSE(parse_room_snapshot(bad_snap));
+}

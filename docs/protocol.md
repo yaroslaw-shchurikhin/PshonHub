@@ -43,7 +43,7 @@
 | `queue_add` | `items`: [media_item], `mode` (`end`/`next`/`play`) | добавление; право `queue`. Необязательные поля `media_item`: `group_id` (≤ 512 Б) и `group_title` (≤ 300 Б) объединяют подряд идущие элементы плейлиста/сериала в сворачиваемый блок очереди |
 | `queue_remove` | `item` | удаление |
 | `queue_move` | `item`, `index`, необязательный `group_id` | При наличии `queue_groups` сервер одновременно меняет позицию и группу. Без поля группа сохраняется, пустая строка снимает привязку, ID существующей группы переносит элемент в неё с копированием названия. Неизвестный ID отклоняет всю команду. |
-| `queue_play` | `item` | включить элемент; права `queue` и `control` |
+| `queue_play` | `item`, необязательный `from_start`? (`bool`) | включить элемент; при `from_start: true` (расширение `watch_progress`) сбрасывает сохранённый прогресс и запускает с `0:00`; права `queue` и `control` |
 | `queue_next` | `from` | следующий элемент, если текущий всё ещё `from` |
 | `queue_clear` | — | очистка |
 | `queue_update` | `item`: media_item | сведения о своих элементах с теми же `source` и `locator` (см. ниже); право `queue` |
@@ -91,6 +91,8 @@ PBKDF2-SHA256 и сообщает участникам лишь факт нал�
 | `live_seek` | перемотка эфира: `seek` для элемента `live`, поле `edge` у `seek`, поле `shifted` в `playback` |
 | `persistent_rooms` | создание постоянных комнат из клиента: необязательное поле `persistent` (`bool`) в `create_room` |
 | `streamers` | постоянный список стримеров комнаты: `streamer_add`, `streamer_remove`, `streamers` и `snapshot.streamers` |
+| `deferred` | полка «На потом» (отложенные видео и плейлисты): `deferred_add`, `queue_defer`, `deferred_take`, `deferred_remove`, `deferred_move`, `deferred_update`, `deferred_clear`, `deferred` и `snapshot.deferred` |
+| `watch_progress` | прогресс недосмотренных видео комнаты: `progress_forget`, `progress_update`, `snapshot.progress` и `from_start` в `queue_play`/`deferred_take` |
 
 **Перемотка эфира (расширение `live_seek`, [ADR 0031](adr/0031-live-rewind.md)).** Пока `shifted` нет или
 `false`, эфир идёт «в эфире»: позиция шкалы не синхронизируется, у каждого участника свой живой край.
@@ -234,6 +236,55 @@ TURN дольше `ttl` зритель восстанавливает повто
 `duration`, `live`. Поля `id` и `added_by` назначает сервер. Временные URL потоков, cookies и токены
 сервисов в протокол не входят.
 
+### Отложенные видео и плейлисты (расширение `deferred`)
+
+Общая полка комнаты «На потом» ([ADR 0035](adr/0035-deferred-queue.md)). Содержимое полки не входит
+в очередь воспроизведения и не запускается автоматически. Перенос между очередью и полкой выполняется
+атомарно на сервере. Лимиты: ≤ 100 записей и ≤ 500 видео суммарно на полке (≤ 50 за один `deferred_add`).
+Прямые эфиры (`live`) на полку не принимаются.
+
+Клиент → сервер (требуется право `queue`, поддерживаются `seq` и `request_id`):
+
+| type | поля | описание |
+|---|---|---|
+| `deferred_add` | `items`: [media_item], `group_id`?, `title`?, `pos`?, `total_items`?, `merge`? | добавить видео или плейлист напрямую; повтор без `merge: true` — ошибка `duplicate`. Сервер назначает `id` (и в `ack.entry`) |
+| `queue_defer` | `item` или `items`: [id], `group_id`?, `group_title`?, `keep_position`? | атомарно перенести видео или группу элементов из очереди на полку (для текущего видео при `keep_position: true` запоминает позицию ≥ 15 с) |
+| `deferred_take` | `entry`, `item`?, `mode` (`end`/`next`/`play`), `from_start`? | атомарно перенести запись целиком или одно видео из плейлиста в очередь (`ack.items`); у видео восстанавливается сохранённая позиция старта (если не передан `from_start: true`) |
+| `deferred_remove` | `entry`, `item`? | удалить запись или одно видео из отложенного плейлиста |
+| `deferred_move` | `entry`, `index` | переместить запись в списке «На потом» |
+| `deferred_update` | `entry`, `pos` | обновить или сбросить (`0`) сохранённую позицию видео |
+| `deferred_clear` | — | очистить полку «На потом» |
+
+Сервер → клиент:
+
+| type | поля |
+|---|---|
+| `deferred` | `deferred`: {`entries`, `rev`} — после каждого изменения полки |
+
+`deferred_entry` = {`id`, `kind` (`video`/`playlist`), `title`, `items`: [media_item], `group_id`?, `author`?,
+`thumbnail`?, `added_by`? (имя участника), `added_at`? (unix-время, с), `pos`? (только `video`), `total_items`?}.
+Для постоянных комнат полка сохраняется в `<data-dir>/rooms/<id>.state.json`.
+
+### Прогресс недосмотренных видео (расширение `watch_progress`)
+
+Общая таблица незавершённых просмотров комнаты ([ADR 0036](adr/0036-watch-progress.md)). Сервер хранит до 500
+последних записей с ключом `(source, locator)` (для постоянных комнат сохраняется в `<data-dir>/rooms/<id>.state.json`).
+Запоминаются позиции ≥ 15 с; перемотка к началу (< 5 с), `item_ended` и достижение последних
+`clamp(5% длительности, 15 с, 120 с)` удаляют запись. При запуске видео сохранённая позиция подхватывается
+автоматически, если не передан `from_start: true`.
+
+Клиент → сервер (требуется право `queue`, поддерживаются `seq` и `request_id`):
+
+| type | поля | описание |
+|---|---|---|
+| `progress_forget` | `source`, `locator` | удалить сохранённую позицию видео (и обнулить `pos` у совпавшего одиночного видео в `deferred`) |
+
+Сервер → клиент:
+
+| type | поля |
+|---|---|
+| `progress_update` | `progress`: {`source`, `locator`, `pos`, `dur`?, `updated_at`?} — при `pos == 0` запись удаляется |
+
 ## Сервер → клиент
 
 | type | поля |
@@ -252,8 +303,10 @@ TURN дольше `ttl` зритель восстанавливает повто
 | `settings` | `settings`: {`name`, `visibility`, `has_password`, `has_owner_key`, `buffering`, `default_perms`, `auto_advance`, `repeat`?, `skip_sponsors`?, `background`} |
 | `streams`, `stream_*` | см. «Прямые трансляции» |
 | `streamers` | см. «Стримеры комнаты» |
+| `deferred` | см. «Отложенные видео и плейлисты» |
+| `progress_update` | см. «Прогресс недосмотренных видео» |
 
-`snapshot` = {`room`, `settings`, `members`, `statuses`, `queue`, `playback`, `streamers`?}.
+`snapshot` = {`room`, `settings`, `members`, `statuses`, `queue`, `playback`, `streamers`?, `deferred`?, `progress`?}.
 
 `timeline` = {`item`, `paused`, `pos`, `ref`, `rate`}: позиция в момент `t` равна
 `pos + max(0, t − ref)/1000 · rate`, если не `paused`. `ref` может быть в будущем — это запланированный старт.

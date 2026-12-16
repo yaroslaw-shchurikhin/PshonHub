@@ -53,6 +53,9 @@ enum class toast_action_kind_t {
     open_streams_list, // перейти в «Эфиры» и открыть панель «Все эфиры»
     go_to_watch,       // перейти в «Смотреть вместе»
     add_shared_tile,   // добавить плитку «Общее видео» на сцену «Эфиров»
+    undo_deferred,     // отменить последнее действие над «На потом»
+    open_deferred,     // открыть полку «На потом» во вкладке «Очередь»
+    restart_current,   // перемотать текущее видео на 0:00 (из тоста «Продолжено с ...»)
 };
 
 struct toast_action_t {
@@ -223,6 +226,27 @@ public:
     bool add_items(const std::vector<media_item_t>& items, std::string_view mode);
     void remove_queue_items(const std::vector<std::string>& ids);
     void move_queue_group(size_t src_begin, size_t src_end, size_t insert_before);
+
+    // Полка «На потом» (общая для комнаты)
+    void add_input_deferred(const std::string& text);
+    bool defer_media_items(const std::vector<media_item_t>& items, std::string_view group_id = {},
+                           std::string_view title = {});
+    void defer_queue_item(const std::string& item_id);
+    void defer_queue_group(size_t begin, size_t end, bool from_current);
+    void take_deferred(const std::string& entry_id, std::string_view sub_item_id, std::string_view mode,
+                       bool from_start = false);
+    void remove_deferred(const std::string& entry_id, std::string_view sub_item_id = {});
+    void move_deferred_top(const std::string& entry_id);
+    void forget_deferred_position(const std::string& entry_id);
+    void clear_deferred();
+    void undo_deferred(uint64_t undo_id);
+
+    // Прогресс недосмотренных видео комнаты
+    std::string canonical_locator(const media_item_t& item) const;
+    std::optional<protocol::watch_progress_t> watch_progress(const media_item_t& item) const;
+    void forget_watch_progress(const media_item_t& item);
+    void restart_current_item(std::string_view target_item_id);
+
     void run_search();
     search_state_t& search() { return m_search; }
 
@@ -355,6 +379,25 @@ private:
     std::deque<toast_t> m_toasts;
     uint64_t m_next_toast_id = 1;
     int64_t m_last_toast_tick_ms = 0;
+
+    struct deferred_undo_t {
+        enum class kind_t { remove_added, restore_to_queue, restore_to_deferred, restore_position, restore_order };
+        uint64_t m_id = 0;
+        kind_t m_kind = kind_t::remove_added;
+        std::vector<protocol::deferred_entry_t> m_entries; // для restore_to_deferred / remove_added
+        std::vector<media_item_t> m_items;                 // для restore_to_queue / поиска в очереди
+        std::string m_entry_id;
+        std::string m_group_id;
+        std::string m_title;
+        double m_position = 0.0;
+        uint32_t m_total_items = 0;
+        size_t m_index = 0;
+        bool m_was_current = false;
+    };
+    std::deque<deferred_undo_t> m_deferred_undo;
+    uint64_t m_next_deferred_undo_id = 1;
+    uint64_t push_deferred_undo(deferred_undo_t undo);
+    void notify_deferred_undo(std::string text, std::string subtitle, uint64_t undo_id);
     client::room_activity_t m_activity;
     client::room_activity_context_t m_activity_ctx;
     struct pending_add_t {
@@ -378,7 +421,11 @@ private:
     std::shared_ptr<history_writer_t> m_history_writer = std::make_shared<history_writer_t>();
     uint64_t m_history_generation = 0;
     void record_history();
+    void check_resumed_playback();
     void save_history();
+    std::vector<media_item_t> normalize_items_for_server(std::vector<media_item_t> items) const;
+    std::string m_resume_toast_room_id;
+    std::string m_resume_toast_item_id;
     uint64_t m_next_add = 1;
     std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
     cancel_source_t m_shutdown_cancel;

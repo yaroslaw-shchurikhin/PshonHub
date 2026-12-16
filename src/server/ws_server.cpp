@@ -60,8 +60,8 @@ std::filesystem::path state_path(const std::filesystem::path& data_dir, const st
     return data_dir / "rooms" / (room_id + ".state.json");
 }
 
-// Очередь до 500 элементов со ссылками до 2 КБ — до ~1,5 МБ JSON.
-constexpr std::streamsize k_max_state_file = 4 * 1024 * 1024;
+// Очередь до 500 элементов и полка «На потом» до 500 видео со ссылками до 2 КБ — до ~3 МБ JSON.
+constexpr std::streamsize k_max_state_file = 8 * 1024 * 1024;
 
 std::filesystem::path companions_path(const std::filesystem::path& data_dir, const std::string& room_id) {
     return data_dir / "rooms" / (room_id + ".companions.json");

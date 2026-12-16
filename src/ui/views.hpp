@@ -63,6 +63,7 @@ struct video_overlay_state_t {
 };
 
 enum class sidebar_tab_t { queue, search, history, members, chat };
+enum class queue_view_t { queue, deferred };
 // Разделы комнаты в верхней панели. Переключение раздела — только навигация: эфир не открывается
 // и команды воспроизведения комнате не отправляются (действия эфиров — app_t::run_stream_action).
 enum class room_section_t { watch, streams, streamers };
@@ -120,6 +121,9 @@ struct main_ui_state_t {
     };
     std::optional<tile_drag_t> m_tile_drag;
     sidebar_tab_t m_tab = sidebar_tab_t::queue;
+    queue_view_t m_queue_view = queue_view_t::queue;
+    std::array<char, 256> m_deferred_filter{};
+    std::set<std::string> m_expanded_deferred;
     seek_bar_state_t m_seek;
     int64_t m_controls_until_ms = 0;
     ImVec2 m_last_mouse{0, 0};

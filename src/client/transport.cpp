@@ -109,6 +109,7 @@ private:
         room::service_config_t config;
         config.m_message_rate = 1000;
         config.m_message_burst = 1000;
+        config.m_unix_seconds = [] { return time::system_ms() / 1000; };
         return config;
     }
 

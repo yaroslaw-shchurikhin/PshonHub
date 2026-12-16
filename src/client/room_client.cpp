@@ -475,6 +475,26 @@ void room_client_t::handle_message(const std::string& text) {
             }
         }
         m_room.m_streamers = std::move(list);
+    } else if (type == msg::k_deferred) {
+        if (j.contains("deferred")) {
+            if (auto d = parse_deferred_list(j["deferred"]); d && d->m_revision >= m_room.m_deferred.m_revision) {
+                m_room.m_deferred = std::move(*d);
+            }
+        }
+    } else if (type == msg::k_progress_update) {
+        if (j.contains("progress")) {
+            if (auto wp = parse_watch_progress(j["progress"])) {
+                std::erase_if(m_room.m_progress, [&](const watch_progress_t& p) {
+                    return p.m_source == wp->m_source && p.m_locator == wp->m_locator;
+                });
+                if (wp->m_position > 0.0) {
+                    m_room.m_progress.insert(m_room.m_progress.begin(), std::move(*wp));
+                    if (m_room.m_progress.size() > limits::k_max_watch_progress) {
+                        m_room.m_progress.resize(limits::k_max_watch_progress);
+                    }
+                }
+            }
+        }
     } else if (type.starts_with("stream_")) {
         if (m_callbacks.m_on_stream) {
             m_callbacks.m_on_stream(type, j);
@@ -515,6 +535,13 @@ const media_item_t* room_client_t::current_item() const {
     }
     const auto it = std::ranges::find_if(m_room.m_queue.m_items, [&](const auto& i) { return i.m_id == id; });
     return it == m_room.m_queue.m_items.end() ? nullptr : &*it;
+}
+
+const watch_progress_t* room_client_t::progress_for(std::string_view source, std::string_view locator) const {
+    const auto it = std::ranges::find_if(m_room.m_progress, [&](const watch_progress_t& p) {
+        return p.m_source == source && p.m_locator == locator;
+    });
+    return it == m_room.m_progress.end() ? nullptr : &*it;
 }
 
 const stream_info_t* room_client_t::stream(const std::string& id) const {
@@ -754,9 +781,12 @@ void room_client_t::queue_move(const std::string& item_id, size_t index,
     send(m);
 }
 
-void room_client_t::queue_play(const std::string& item_id) {
+void room_client_t::queue_play(const std::string& item_id, bool from_start) {
     json_t m = make_message(msg::k_queue_play);
     m["item"] = item_id;
+    if (from_start && server_supports("watch_progress")) {
+        m["from_start"] = true;
+    }
     send(m);
 }
 
@@ -805,6 +835,170 @@ void room_client_t::streamer_add(const streamer_t& streamer) {
 void room_client_t::streamer_remove(const std::string& id) {
     json_t m = make_message(msg::k_streamer_remove);
     m["id"] = id;
+    send(std::move(m));
+}
+
+bool room_client_t::deferred_add(const std::vector<media_item_t>& items, std::string_view group_id,
+                                 std::string_view title, double position, uint32_t total_items, bool merge) {
+    if (items.empty()) {
+        return false;
+    }
+    size_t cur_items = 0;
+    for (const auto& entry : m_room.m_deferred.m_entries) {
+        cur_items += entry.m_items.size();
+    }
+    if ((!merge && m_room.m_deferred.m_entries.size() >= limits::k_max_deferred_entries) ||
+        cur_items + items.size() > limits::k_max_deferred_items) {
+        if (m_callbacks.m_on_error) {
+            m_callbacks.m_on_error(std::string(error_code::k_limit), "deferred list is full");
+        }
+        return false;
+    }
+
+    std::string effective_group(group_id);
+    if (effective_group.empty()) {
+        effective_group = items.front().m_group_id;
+    }
+    if (effective_group.empty() && items.size() > limits::k_max_deferred_items_per_add) {
+        effective_group = std::format("dg-c-{:x}", static_cast<uint64_t>(time::steady_us()));
+    }
+    const uint32_t effective_total =
+        total_items > 0 ? total_items : static_cast<uint32_t>(items.size());
+
+    json_t envelope = make_message(msg::k_deferred_add);
+    envelope["items"] = json_t::array();
+    if (!effective_group.empty()) {
+        envelope["group_id"] = effective_group;
+    }
+    if (!title.empty()) {
+        envelope["title"] = title;
+    }
+    if (effective_group.empty() && items.size() == 1 && position > 0.0) {
+        envelope["pos"] = position;
+    }
+    if (effective_total > 0) {
+        envelope["total_items"] = effective_total;
+    }
+    envelope["merge"] = true;
+    const size_t overhead = serialize(envelope).size();
+
+    std::vector<json_t> batches;
+    size_t bytes = overhead;
+    for (const auto& entry : items) {
+        json_t item = to_json(entry);
+        item.erase("id");
+        item.erase("added_by");
+        const size_t size = serialize(item).size();
+        if (overhead + size > limits::k_max_message_bytes) {
+            return false;
+        }
+        if (batches.empty() || batches.back().size() == limits::k_max_deferred_items_per_add ||
+            bytes + 1 + size > limits::k_max_message_bytes) {
+            batches.push_back(json_t::array());
+            bytes = overhead;
+        }
+        bytes += size + (batches.back().empty() ? 0 : 1);
+        batches.back().push_back(std::move(item));
+    }
+
+    for (size_t i = 0; i < batches.size(); ++i) {
+        json_t msg_json = make_message(msg::k_deferred_add);
+        msg_json["items"] = std::move(batches[i]);
+        if (!effective_group.empty()) {
+            msg_json["group_id"] = effective_group;
+        }
+        if (!title.empty()) {
+            msg_json["title"] = title;
+        }
+        if (effective_group.empty() && items.size() == 1 && position > 0.0 && i == 0) {
+            msg_json["pos"] = position;
+        }
+        if (effective_total > 1 || !effective_group.empty()) {
+            msg_json["total_items"] = effective_total;
+        }
+        if (i > 0 || merge) {
+            msg_json["merge"] = true;
+        }
+        send(std::move(msg_json));
+    }
+    return true;
+}
+
+void room_client_t::queue_defer_item(const std::string& item_id, bool keep_position) {
+    json_t m = make_message(msg::k_queue_defer);
+    m["item"] = item_id;
+    m["keep_position"] = keep_position;
+    send(std::move(m));
+}
+
+void room_client_t::queue_defer_items(const std::vector<std::string>& item_ids, std::string_view group_id,
+                                      std::string_view group_title) {
+    if (item_ids.empty()) {
+        return;
+    }
+    json_t m = make_message(msg::k_queue_defer);
+    json_t arr = json_t::array();
+    for (const auto& id : item_ids) {
+        arr.push_back(id);
+    }
+    m["items"] = std::move(arr);
+    if (!group_id.empty()) {
+        m["group_id"] = group_id;
+    }
+    if (!group_title.empty()) {
+        m["group_title"] = group_title;
+    }
+    send(std::move(m));
+}
+
+void room_client_t::deferred_take(const std::string& entry_id, std::string_view sub_item_id, std::string_view mode,
+                                  bool from_start) {
+    json_t m = make_message(msg::k_deferred_take);
+    m["entry"] = entry_id;
+    if (!sub_item_id.empty()) {
+        m["item"] = sub_item_id;
+    }
+    m["mode"] = mode;
+    if (from_start && server_supports("watch_progress")) {
+        m["from_start"] = true;
+    }
+    send(std::move(m));
+}
+
+void room_client_t::deferred_remove(const std::string& entry_id, std::string_view sub_item_id) {
+    json_t m = make_message(msg::k_deferred_remove);
+    m["entry"] = entry_id;
+    if (!sub_item_id.empty()) {
+        m["item"] = sub_item_id;
+    }
+    send(std::move(m));
+}
+
+void room_client_t::deferred_move(const std::string& entry_id, size_t index) {
+    json_t m = make_message(msg::k_deferred_move);
+    m["entry"] = entry_id;
+    m["index"] = index;
+    send(std::move(m));
+}
+
+void room_client_t::deferred_set_position(const std::string& entry_id, double position) {
+    json_t m = make_message(msg::k_deferred_update);
+    m["entry"] = entry_id;
+    m["pos"] = std::max(0.0, position);
+    send(std::move(m));
+}
+
+void room_client_t::deferred_clear() {
+    send(make_message(msg::k_deferred_clear));
+}
+
+void room_client_t::progress_forget(std::string_view source, std::string_view locator) {
+    if (!server_supports("watch_progress") || source.empty() || locator.empty()) {
+        return;
+    }
+    json_t m = make_message(msg::k_progress_forget);
+    m["source"] = source;
+    m["locator"] = locator;
     send(std::move(m));
 }
 

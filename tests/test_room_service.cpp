@@ -2074,3 +2074,488 @@ TEST_CASE("room streamers: add, remove, duplicates, permissions, limit and persi
     REQUIRE(joined);
     CHECK((*joined)["snapshot"]["streamers"].size() == limits::k_max_streamers);
 }
+
+TEST_CASE("deferred videos and playlists: commands, permissions, resume position and persistence") {
+    std::optional<persistent_state_t> saved;
+    service_config_t config;
+    config.m_persistent_rooms = {{"laundry", "Прачечная"}};
+    int64_t unix_now = 1'700'000'000;
+    config.m_unix_seconds = [&] { return unix_now; };
+
+    {
+        harness_t h(config);
+        h.m_service.set_state_listener([&](const std::string& id, const persistent_state_t& state) {
+            if (id == "laundry") {
+                saved = state;
+            }
+        });
+        h.connect(1, "Аня");
+        const json_t* welcome = h.last(1, "welcome");
+        REQUIRE(welcome);
+        const auto& features = (*welcome)["features"];
+        CHECK(std::ranges::find(features, "deferred") != features.end());
+
+        h.join(1, "laundry");
+        h.connect(2, "Боря");
+        h.join(2, "laundry");
+
+        // Право queue обязательно для всех операций над «На потом».
+        const std::string borya_id = (*h.last(2, "joined"))["member_id"].get<std::string>();
+        h.send(1, {{"type", "set_permissions"},
+                   {"member", borya_id},
+                   {"perms", {{"control", true}, {"queue", false}, {"stream", true}}}});
+        h.send(2, {{"type", "deferred_add"}, {"items", json_t::array({harness_t::item("https://v/0")})}, {"seq", 1}});
+        REQUIRE(h.last(2, "error"));
+        CHECK((*h.last(2, "error"))["code"] == "permission_denied");
+
+        // 1. Добавление одиночного видео и защита от дубликата.
+        h.send(1, {{"type", "deferred_add"},
+                   {"items", json_t::array({harness_t::item("https://v/1", 600)})},
+                   {"title", "Первое видео"},
+                   {"request_id", "def1"},
+                   {"seq", 2}});
+        const json_t* ack1 = h.last(1, "ack");
+        REQUIRE(ack1);
+        CHECK((*ack1)["request_id"] == "def1");
+        const std::string d1 = (*ack1)["entry"].get<std::string>();
+
+        const json_t* def1 = h.last(2, "deferred");
+        REQUIRE(def1);
+        auto dl1 = parse_deferred_list((*def1)["deferred"]);
+        REQUIRE(dl1);
+        REQUIRE(dl1->m_entries.size() == 1);
+        CHECK(dl1->m_entries[0].m_id == d1);
+        CHECK(dl1->m_entries[0].m_added_by == "Аня");
+        CHECK(dl1->m_entries[0].m_added_at == unix_now);
+
+        h.send(1, {{"type", "deferred_add"},
+                   {"items", json_t::array({harness_t::item("https://v/1", 600)})},
+                   {"seq", 3}});
+        CHECK((*h.last(1, "error"))["code"] == "duplicate");
+
+        // Запрет откладывать live.
+        json_t live_item = harness_t::item("stream:live1", 0);
+        live_item["source"] = "live";
+        live_item["live"] = true;
+        h.send(1, {{"type", "deferred_add"}, {"items", json_t::array({live_item})}, {"seq", 4}});
+        CHECK((*h.last(1, "error"))["code"] == "bad_message");
+
+        // 2. Добавление плейлиста и докачка второй пачкой с merge=true.
+        json_t p1 = harness_t::item("https://pl/1", 300);
+        p1["group_id"] = "pl-1";
+        p1["group_title"] = "Курс";
+        json_t p2 = harness_t::item("https://pl/2", 320);
+        p2["group_id"] = "pl-1";
+        p2["group_title"] = "Курс";
+        h.send(1, {{"type", "deferred_add"},
+                   {"items", json_t::array({p1})},
+                   {"group_id", "pl-1"},
+                   {"title", "Курс"},
+                   {"total_items", 2}});
+        json_t p2_dup = p2;
+        h.send(1, {{"type", "deferred_add"},
+                   {"items", json_t::array({p1, p2_dup})},
+                   {"group_id", "pl-1"},
+                   {"title", "Курс"},
+                   {"total_items", 2},
+                   {"merge", true}});
+        auto dl2 = parse_deferred_list((*h.last(1, "deferred"))["deferred"]);
+        REQUIRE(dl2);
+        REQUIRE(dl2->m_entries.size() == 2);
+        CHECK(dl2->m_entries[0].m_kind == deferred_kind_t::playlist);
+        CHECK(dl2->m_entries[0].m_items.size() == 2);
+        CHECK(dl2->m_entries[0].m_total_items == 2);
+        const std::string d_pl = dl2->m_entries[0].m_id;
+        const std::string sub1_id = dl2->m_entries[0].m_items[0].m_id;
+
+        // 3. Взятие одного видео из плейлиста и возврат в очередь; затем откладывание текущего видео с позицией.
+        h.send(1, {{"type", "deferred_take"}, {"entry", d_pl}, {"item", sub1_id}, {"mode", "play"}});
+        auto q_after_sub = h.queue(1);
+        REQUIRE(q_after_sub.m_items.size() == 1);
+        CHECK(q_after_sub.m_items[0].m_group_id == "pl-1");
+        CHECK(q_after_sub.m_items[0].m_group_title == "Курс");
+
+        auto dl3 = parse_deferred_list((*h.last(1, "deferred"))["deferred"]);
+        REQUIRE(dl3);
+        CHECK(dl3->m_entries[0].m_items.size() == 1);
+        CHECK(dl3->m_entries[0].m_total_items == 2);
+
+        // Запускаем воспроизведение и отматываем на 125 с (> 30 с порога).
+        auto pb = h.playback(1);
+        h.report(1, "ready", pb);
+        h.report(2, "ready", pb);
+        h.send(1, {{"type", "seek"}, {"item", q_after_sub.m_items[0].m_id}, {"pos", 125.0}});
+        h.send(1, {{"type", "queue_add"},
+                   {"items", json_t::array({harness_t::item("https://q/next", 200)})},
+                   {"mode", "end"}});
+
+        // Откладываем видео d1 в конец очереди (нет, проверим откладывание текущего видео из очереди с позицией!).
+        h.send(1, {{"type", "queue_add"},
+                   {"items", json_t::array({harness_t::item("https://q/cur", 500)})},
+                   {"mode", "play"}});
+        pb = h.playback(1);
+        h.report(1, "ready", pb);
+        h.report(2, "ready", pb);
+        h.send(1, {{"type", "seek"}, {"item", pb.m_timeline.m_item_id}, {"pos", 150.0}});
+        h.send(1, {{"type", "queue_defer"}, {"item", pb.m_timeline.m_item_id}, {"keep_position", true}});
+
+        auto dl4 = parse_deferred_list((*h.last(1, "deferred"))["deferred"]);
+        REQUIRE(dl4);
+        CHECK(dl4->m_entries[0].m_kind == deferred_kind_t::video);
+        CHECK(dl4->m_entries[0].m_position == doctest::Approx(150.0).epsilon(0.5));
+        const std::string d_cur = dl4->m_entries[0].m_id;
+
+        // Взятие отложенного с сохранённой позицией в mode="play" должно стартовать со 150 с.
+        h.send(1, {{"type", "deferred_take"}, {"entry", d_cur}, {"mode", "play"}});
+        pb = h.playback(1);
+        CHECK(pb.m_timeline.m_position == doctest::Approx(150.0).epsilon(0.5));
+
+        // 4. Отложить весь блок плейлиста из очереди (включая играющий -> остаток).
+        json_t g1 = harness_t::item("https://g/1", 100);
+        g1["group_id"] = "grp-a";
+        g1["group_title"] = "Сериал";
+        json_t g2 = harness_t::item("https://g/2", 100);
+        g2["group_id"] = "grp-a";
+        g2["group_title"] = "Сериал";
+        json_t g3 = harness_t::item("https://g/3", 100);
+        g3["group_id"] = "grp-a";
+        g3["group_title"] = "Сериал";
+        h.send(1, {{"type", "queue_add"}, {"items", json_t::array({g1, g2, g3})}, {"mode", "play"}});
+        auto q_grp = h.queue(1);
+        std::vector<std::string> grp_rest_ids;
+        for (const auto& qi : q_grp.m_items) {
+            if (qi.m_group_id == "grp-a" && qi.m_locator != "https://g/1") {
+                grp_rest_ids.push_back(qi.m_id);
+            }
+        }
+        REQUIRE(grp_rest_ids.size() == 2);
+        h.send(1, {{"type", "queue_defer"}, {"items", grp_rest_ids}, {"group_id", "grp-a"}, {"group_title", "Сериал"}});
+        auto dl5 = parse_deferred_list((*h.last(1, "deferred"))["deferred"]);
+        REQUIRE(dl5);
+        CHECK(dl5->m_entries[0].m_group_id == "grp-a");
+        CHECK(dl5->m_entries[0].m_items.size() == 2);
+
+        // Проверка перемещения наверх и сброса позиции у d1.
+        h.send(1, {{"type", "deferred_move"}, {"entry", d1}, {"index", 0}});
+        h.send(1, {{"type", "deferred_update"}, {"entry", d1}, {"pos", 45.0}});
+        auto dl6 = parse_deferred_list((*h.last(1, "deferred"))["deferred"]);
+        REQUIRE(dl6);
+        CHECK(dl6->m_entries[0].m_id == d1);
+        CHECK(dl6->m_entries[0].m_position == doctest::Approx(45.0));
+
+        h.send(1, {{"type", "deferred_update"}, {"entry", d1}, {"pos", 0.0}});
+        auto dl7 = parse_deferred_list((*h.last(1, "deferred"))["deferred"]);
+        REQUIRE(dl7);
+        CHECK(dl7->m_entries[0].m_position == 0.0);
+
+        // Проверка, что «Следующим» из полки не разрывает текущий играющий блок grp-a.
+        // Добавим ещё 1 серию grp-a сразу после g1 и возьмём d1 как "next".
+        h.send(1, {{"type", "queue_add"}, {"items", json_t::array({g2})}, {"mode", "next"}});
+        h.send(1, {{"type", "deferred_take"}, {"entry", d1}, {"mode", "next"}});
+        auto q_after_next = h.queue(1);
+        const auto g1_it = std::ranges::find(q_after_next.m_items, "https://g/1", &media_item_t::m_locator);
+        const auto d1_it = std::ranges::find(q_after_next.m_items, "https://v/1", &media_item_t::m_locator);
+        REQUIRE(g1_it != q_after_next.m_items.end());
+        REQUIRE(d1_it != q_after_next.m_items.end());
+        // Между g1 и d1 должен остаться g2 (блок не разорван).
+        CHECK(d1_it - g1_it >= 2);
+        CHECK((g1_it + 1)->m_group_id == "grp-a");
+
+        // Проверка сохранения на диск (flush_state через advance_ms / flush_state).
+        h.m_service.flush_state(h.m_now_us);
+        REQUIRE(saved);
+        CHECK_FALSE(saved->m_deferred.m_entries.empty());
+    }
+
+    // Восстановление постоянной комнаты из state.json и продолжение нумерации d<N>/di<N>.
+    const json_t state_json = to_json(*saved);
+    const auto reparsed = parse_persistent_state(json_t::parse(state_json.dump()));
+    REQUIRE(reparsed);
+    CHECK(reparsed->m_deferred == saved->m_deferred);
+
+    // Старый файл состояния без deferred читается без ошибок.
+    json_t legacy_json = state_json;
+    legacy_json.erase("deferred");
+    const auto legacy_state = parse_persistent_state(legacy_json);
+    REQUIRE(legacy_state);
+    CHECK(legacy_state->m_deferred.m_entries.empty());
+
+    // Испорченное поле deferred отбрасывается без потери настроек и очереди.
+    json_t broken_json = state_json;
+    broken_json["deferred"] = "corrupted";
+    const auto broken_state = parse_persistent_state(broken_json);
+    REQUIRE(broken_state);
+    CHECK(broken_state->m_deferred.m_entries.empty());
+    CHECK(broken_state->m_queue == reparsed->m_queue);
+
+    config.m_persistent_rooms[0].m_saved_state = *reparsed;
+    harness_t h2(config);
+    h2.connect(1, "Аня");
+    h2.join(1, "laundry");
+    const json_t* joined = h2.last(1, "joined");
+    REQUIRE(joined);
+    auto snap_def = parse_deferred_list((*joined)["snapshot"]["deferred"]);
+    REQUIRE(snap_def);
+    CHECK(snap_def->m_entries == reparsed->m_deferred.m_entries);
+
+    // Новая запись после перезапуска получает уникальный id, не конфликтующий со старыми.
+    std::set<std::string> old_ids;
+    for (const auto& e : snap_def->m_entries) {
+        old_ids.insert(e.m_id);
+    }
+    h2.send(1, {{"type", "deferred_add"},
+                {"items", json_t::array({harness_t::item("https://v/after-restart", 120)})},
+                {"request_id", "after-r"}});
+    const json_t* ack_after = h2.last(1, "ack");
+    REQUIRE(ack_after);
+    CHECK_FALSE(old_ids.contains((*ack_after)["entry"].get<std::string>()));
+}
+
+TEST_CASE("watch progress: thresholds, transitions, playlists, forget and persistence") {
+    service_config_t config;
+    int64_t unix_now = 1734000500;
+    config.m_unix_seconds = [&] { return unix_now; };
+    persistent_room_t pr;
+    pr.m_id = "laundry";
+    pr.m_name = "Прачечная";
+    config.m_persistent_rooms = {pr};
+
+    std::optional<persistent_state_t> saved;
+    {
+        harness_t h(config);
+        h.m_service.set_state_listener([&](const std::string& room_id, const persistent_state_t& state) {
+            if (room_id == "laundry") {
+                saved = state;
+            }
+        });
+        h.connect(1, "Аня");
+        const json_t* welcome = h.last(1, "welcome");
+        REQUIRE(welcome);
+        const auto& features = (*welcome)["features"];
+        CHECK(std::ranges::find(features, "watch_progress") != features.end());
+
+        h.join(1, "laundry");
+        h.connect(2, "Боря");
+        h.join(2, "laundry");
+
+        // 1. Порог начала: < 15 с не запоминается, >= 15 с запоминается при уходе на другое видео.
+        h.send(1, {{"type", "queue_add"},
+                   {"items", json_t::array({harness_t::item("https://wp/short-start", 120),
+                                            harness_t::item("https://wp/main", 600),
+                                            harness_t::item("https://wp/zero-dur", 0)})},
+                   {"mode", "end"}});
+        auto q = h.queue(1);
+        REQUIRE(q.m_items.size() == 3);
+        const std::string id_short = q.m_items[0].m_id;
+        const std::string id_main = q.m_items[1].m_id;
+        const std::string id_zero = q.m_items[2].m_id;
+
+        auto pb = h.playback(1);
+        h.report(1, "ready", pb);
+        h.report(2, "ready", pb);
+        h.send(1, {{"type", "seek"}, {"item", id_short}, {"pos", 12.0}});
+        h.send(1, {{"type", "queue_play"}, {"item", id_main}});
+        // У id_short позиция < 15 с — прогресс не сохранился.
+        h.send(1, {{"type", "queue_play"}, {"item", id_short}});
+        CHECK(h.playback(1).m_timeline.m_position == doctest::Approx(0.0));
+
+        // У id_main ставим 125 с, перематываем / паузим -> progress_update всем участникам.
+        h.send(1, {{"type", "queue_play"}, {"item", id_main}});
+        pb = h.playback(1);
+        h.report(1, "ready", pb);
+        h.report(2, "ready", pb);
+        h.send(1, {{"type", "seek"}, {"item", id_main}, {"pos", 125.0}});
+        const json_t* upd = h.last(2, "progress_update");
+        REQUIRE(upd);
+        auto wp = parse_watch_progress((*upd)["progress"]);
+        REQUIRE(wp);
+        CHECK(wp->m_locator == "https://wp/main");
+        CHECK(wp->m_position == doctest::Approx(125.0));
+
+        // 2. Перемотка к самому началу (< 5 с) сбрасывает прогресс.
+        h.send(1, {{"type", "seek"}, {"item", id_main}, {"pos", 2.0}});
+        upd = h.last(2, "progress_update");
+        REQUIRE(upd);
+        wp = parse_watch_progress((*upd)["progress"]);
+        REQUIRE(wp);
+        CHECK(wp->m_position == 0.0);
+
+        // Заново ставим 180 с и переключаемся на другое видео; удаление из очереди и повторное добавление возобновляют.
+        h.send(1, {{"type", "seek"}, {"item", id_main}, {"pos", 180.0}});
+        h.send(1, {{"type", "queue_remove"}, {"item", id_main}});
+        h.send(1, {{"type", "queue_add"},
+                   {"items", json_t::array({harness_t::item("https://wp/main", 600)})},
+                   {"mode", "play"}});
+        CHECK(h.playback(1).m_timeline.m_position == doctest::Approx(180.0).epsilon(0.5));
+
+        // 3. queue_play с from_start=true сбрасывает прогресс и запускает с 0:00.
+        h.send(1, {{"type", "queue_play"}, {"item", h.playback(1).m_timeline.m_item_id}, {"from_start", true}});
+        CHECK(h.playback(1).m_timeline.m_position == doctest::Approx(0.0));
+
+        // 4. Адаптивный 5% порог досмотра (clamp 15..120 с):
+        // 60 с -> порог 15 с (46 с считается досмотренным).
+        h.send(1, {{"type", "queue_add"},
+                   {"items", json_t::array({harness_t::item("https://wp/60s", 60),
+                                            harness_t::item("https://wp/600s", 600),
+                                            harness_t::item("https://wp/7200s", 7200)})},
+                   {"mode", "end"}});
+        auto q2 = h.queue(1);
+        const auto find_id = [&](std::string_view loc) {
+            return std::ranges::find(q2.m_items, loc, &media_item_t::m_locator)->m_id;
+        };
+        const std::string id_60 = find_id("https://wp/60s");
+        const std::string id_600 = find_id("https://wp/600s");
+        const std::string id_7200 = find_id("https://wp/7200s");
+
+        h.send(1, {{"type", "queue_play"}, {"item", id_60}});
+        pb = h.playback(1);
+        h.report(1, "ready", pb);
+        h.report(2, "ready", pb);
+        h.send(1, {{"type", "seek"}, {"item", id_60}, {"pos", 46.0}});
+        h.send(1, {{"type", "queue_play"}, {"item", id_600}});
+        h.send(1, {{"type", "queue_play"}, {"item", id_60}});
+        CHECK(h.playback(1).m_timeline.m_position == doctest::Approx(0.0));
+
+        // 600 с -> 5% = 30 с (560 с ещё не досмотрено, 575 с уже досмотрено).
+        h.send(1, {{"type", "queue_play"}, {"item", id_600}});
+        pb = h.playback(1);
+        h.report(1, "ready", pb);
+        h.report(2, "ready", pb);
+        h.send(1, {{"type", "seek"}, {"item", id_600}, {"pos", 560.0}});
+        h.send(1, {{"type", "queue_play"}, {"item", id_7200}});
+        h.send(1, {{"type", "queue_play"}, {"item", id_600}});
+        CHECK(h.playback(1).m_timeline.m_position == doctest::Approx(560.0).epsilon(0.5));
+        h.send(1, {{"type", "seek"}, {"item", id_600}, {"pos", 575.0}});
+        h.send(1, {{"type", "queue_play"}, {"item", id_7200}});
+        h.send(1, {{"type", "queue_play"}, {"item", id_600}});
+        CHECK(h.playback(1).m_timeline.m_position == doctest::Approx(0.0));
+
+        // 7200 с -> 5% = 360 с, но clamp до 120 с (7050 с ещё не досмотрено, 7090 с уже досмотрено).
+        h.send(1, {{"type", "queue_play"}, {"item", id_7200}});
+        pb = h.playback(1);
+        h.report(1, "ready", pb);
+        h.report(2, "ready", pb);
+        h.send(1, {{"type", "seek"}, {"item", id_7200}, {"pos", 7050.0}});
+        h.send(1, {{"type", "queue_play"}, {"item", id_zero}});
+        h.send(1, {{"type", "queue_play"}, {"item", id_7200}});
+        CHECK(h.playback(1).m_timeline.m_position == doctest::Approx(7050.0).epsilon(0.5));
+
+        // 5. item_ended с duration == 0 должен стереть прогресс и НЕ пересохранить его при advance().
+        h.send(1, {{"type", "queue_play"}, {"item", id_zero}});
+        pb = h.playback(1);
+        h.report(1, "ready", pb);
+        h.report(2, "ready", pb);
+        h.send(1, {{"type", "seek"}, {"item", id_zero}, {"pos", 40.0}});
+        h.send(1, {{"type", "play"}, {"item", id_zero}});
+        pb = h.playback(1);
+        h.report(1, "ready", pb);
+        h.report(2, "ready", pb);
+        h.advance_ms(600);
+        h.send(1, {{"type", "item_ended"}, {"item", id_zero}});
+        h.send(1, {{"type", "queue_play"}, {"item", id_zero}});
+        CHECK(h.playback(1).m_timeline.m_position == doctest::Approx(0.0));
+
+        // 6. Отложить группу плейлиста вместе с текущей серией — сохраняет позицию и восстанавливает при возврате.
+        json_t ep1 = harness_t::item("https://ser/1", 600);
+        ep1["group_id"] = "ser-1";
+        ep1["group_title"] = "Сериал";
+        json_t ep2 = harness_t::item("https://ser/2", 600);
+        ep2["group_id"] = "ser-1";
+        ep2["group_title"] = "Сериал";
+        h.send(1, {{"type", "queue_add"}, {"items", json_t::array({ep1, ep2})}, {"mode", "play"}});
+        auto q3 = h.queue(1);
+        std::vector<std::string> ser_ids;
+        for (const auto& it : q3.m_items) {
+            if (it.m_group_id == "ser-1") {
+                ser_ids.push_back(it.m_id);
+            }
+        }
+        REQUIRE(ser_ids.size() == 2);
+        pb = h.playback(1);
+        h.report(1, "ready", pb);
+        h.report(2, "ready", pb);
+        h.send(1, {{"type", "seek"}, {"item", ser_ids[0]}, {"pos", 220.0}});
+        h.send(1, {{"type", "queue_defer"}, {"items", ser_ids}, {"group_id", "ser-1"}, {"group_title", "Сериал"}});
+        auto dl = parse_deferred_list((*h.last(1, "deferred"))["deferred"]);
+        REQUIRE(dl);
+        REQUIRE(dl->m_entries.size() == 1);
+        const std::string ser_def_id = dl->m_entries[0].m_id;
+        const std::string ser_sub1_id = dl->m_entries[0].m_items[0].m_id;
+
+        // Взятие той же серии из отложенного плейлиста продолжает с 220 с.
+        h.send(1, {{"type", "deferred_take"}, {"entry", ser_def_id}, {"item", ser_sub1_id}, {"mode", "play"}});
+        CHECK(h.playback(1).m_timeline.m_position == doctest::Approx(220.0).epsilon(0.5));
+
+        // Взятие одиночного видео с from_start=true сбрасывает прогресс.
+        h.send(1, {{"type", "deferred_add"},
+                   {"items", json_t::array({harness_t::item("https://wp/def-reset", 500)})},
+                   {"pos", 95.0}});
+        auto dl_r = parse_deferred_list((*h.last(1, "deferred"))["deferred"]);
+        REQUIRE(dl_r);
+        const std::string def_r_id = dl_r->m_entries[0].m_id;
+        h.send(1, {{"type", "deferred_take"}, {"entry", def_r_id}, {"mode", "play"}, {"from_start", true}});
+        CHECK(h.playback(1).m_timeline.m_position == doctest::Approx(0.0));
+
+        // 7. progress_forget требует право queue и сбрасывает и прогресс, и позицию одиночного видео в «На потом».
+        const std::string borya_id = (*h.last(2, "joined"))["member_id"].get<std::string>();
+        h.send(1, {{"type", "set_permissions"},
+                   {"member", borya_id},
+                   {"perms", {{"control", true}, {"queue", false}, {"stream", true}}}});
+        h.send(2, {{"type", "progress_forget"}, {"source", "direct"}, {"locator", "https://wp/7200s"}, {"seq", 10}});
+        REQUIRE(h.last(2, "error"));
+        CHECK((*h.last(2, "error"))["code"] == "permission_denied");
+
+        h.send(1, {{"type", "deferred_add"},
+                   {"items", json_t::array({harness_t::item("https://wp/forget-me", 500)})},
+                   {"pos", 75.0}});
+        h.send(1, {{"type", "progress_forget"}, {"source", "direct"}, {"locator", "https://wp/forget-me"}});
+        auto dl_f = parse_deferred_list((*h.last(1, "deferred"))["deferred"]);
+        REQUIRE(dl_f);
+        CHECK(dl_f->m_entries[0].m_position == 0.0);
+
+        h.m_service.flush_state(h.m_now_us);
+        REQUIRE(saved);
+        CHECK_FALSE(saved->m_progress.empty());
+    }
+
+    // 8. Сохранение в state.json, устойчивость к испорченному полю progress и миграция legacy deferred[*].pos.
+    const json_t state_json = to_json(*saved);
+    const auto reparsed = parse_persistent_state(json_t::parse(state_json.dump()));
+    REQUIRE(reparsed);
+    CHECK(reparsed->m_progress == saved->m_progress);
+
+    json_t broken = state_json;
+    broken["progress"] = "bad";
+    const auto broken_state = parse_persistent_state(broken);
+    REQUIRE(broken_state);
+    CHECK(broken_state->m_progress.empty());
+    CHECK(broken_state->m_queue == reparsed->m_queue);
+
+    // Миграция старого файла без progress, но с deferred[*].pos > 0.
+    persistent_state_t legacy_mig = *reparsed;
+    legacy_mig.m_progress.clear();
+    deferred_entry_t leg_def;
+    leg_def.m_id = "d99";
+    leg_def.m_kind = deferred_kind_t::video;
+    leg_def.m_title = "Старое видео";
+    media_item_t leg_item;
+    leg_item.m_id = "di99";
+    leg_item.m_source = "youtube";
+    leg_item.m_locator = "https://wp/legacy-def";
+    leg_item.m_title = "Старое видео";
+    leg_item.m_duration = 400.0;
+    leg_def.m_items = {leg_item};
+    leg_def.m_position = 111.0;
+    leg_def.m_total_items = 1;
+    legacy_mig.m_deferred.m_entries.push_back(leg_def);
+    config.m_persistent_rooms[0].m_saved_state = legacy_mig;
+
+    harness_t h2(config);
+    h2.connect(1, "Аня");
+    h2.join(1, "laundry");
+    auto snap = parse_room_snapshot((*h2.last(1, "joined"))["snapshot"]);
+    REQUIRE(snap);
+    const auto mig_it = std::ranges::find(snap->m_progress, "https://wp/legacy-def", &watch_progress_t::m_locator);
+    REQUIRE(mig_it != snap->m_progress.end());
+    CHECK(mig_it->m_position == doctest::Approx(111.0));
+}

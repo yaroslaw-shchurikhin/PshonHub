@@ -416,7 +416,7 @@ json_t to_json(const room_snapshot_t& snapshot) {
     for (const auto& streamer : snapshot.m_streamers) {
         streamers.push_back(to_json(streamer));
     }
-    return {
+    json_t j = {
         {"room", snapshot.m_room_id},
         {"settings", to_json(snapshot.m_settings)},
         {"members", std::move(members)},
@@ -425,6 +425,17 @@ json_t to_json(const room_snapshot_t& snapshot) {
         {"playback", to_json(snapshot.m_playback)},
         {"streamers", std::move(streamers)},
     };
+    if (!snapshot.m_deferred.m_entries.empty() || snapshot.m_deferred.m_revision > 0) {
+        j["deferred"] = to_json(snapshot.m_deferred);
+    }
+    if (!snapshot.m_progress.empty()) {
+        json_t progress = json_t::array();
+        for (const auto& entry : snapshot.m_progress) {
+            progress.push_back(to_json(entry));
+        }
+        j["progress"] = std::move(progress);
+    }
+    return j;
 }
 
 // ---- разбор -------------------------------------------------------------------
@@ -732,6 +743,24 @@ result_t<room_snapshot_t> parse_room_snapshot(const json_t& value) {
             snapshot.m_streamers.push_back(std::move(*streamer));
         }
     }
+    if (const json_t* deferred = r.object("deferred", false)) {
+        auto parsed = parse_deferred_list(*deferred);
+        parsed ? void(snapshot.m_deferred = std::move(*parsed)) : r.fail(parsed.error().m_message);
+    }
+    if (const json_t* progress = r.array("progress", limits::k_max_watch_progress, false)) {
+        for (const auto& entry : *progress) {
+            auto parsed = parse_watch_progress(entry);
+            if (!parsed) {
+                r.fail(parsed.error().m_message);
+                break;
+            }
+            if (parsed->m_position <= 0.0) {
+                r.fail("snapshot progress entry must have positive pos");
+                break;
+            }
+            snapshot.m_progress.push_back(std::move(*parsed));
+        }
+    }
     return finish(r, std::move(snapshot), "room snapshot");
 }
 
@@ -776,6 +805,161 @@ result_t<streamer_t> parse_streamer(const json_t& value) {
         }
     }
     return finish(r, std::move(streamer), "streamer");
+}
+
+json_t to_json(const deferred_entry_t& entry) {
+    json_t items = json_t::array();
+    for (const auto& item : entry.m_items) {
+        items.push_back(to_json(item));
+    }
+    json_t j = {
+        {"id", entry.m_id},
+        {"kind", to_string(entry.m_kind)},
+        {"title", entry.m_title},
+        {"items", std::move(items)},
+    };
+    if (!entry.m_group_id.empty()) {
+        j["group_id"] = entry.m_group_id;
+    }
+    if (!entry.m_author.empty()) {
+        j["author"] = entry.m_author;
+    }
+    if (!entry.m_thumbnail.empty()) {
+        j["thumbnail"] = entry.m_thumbnail;
+    }
+    if (!entry.m_added_by.empty()) {
+        j["added_by"] = entry.m_added_by;
+    }
+    if (entry.m_added_at > 0) {
+        j["added_at"] = entry.m_added_at;
+    }
+    if (entry.m_kind == deferred_kind_t::video && entry.m_position > 0) {
+        j["pos"] = entry.m_position;
+    }
+    if (entry.m_total_items > 0) {
+        j["total_items"] = entry.m_total_items;
+    }
+    return j;
+}
+
+json_t to_json(const deferred_list_t& list) {
+    json_t entries = json_t::array();
+    for (const auto& entry : list.m_entries) {
+        entries.push_back(to_json(entry));
+    }
+    return {{"entries", std::move(entries)}, {"rev", list.m_revision}};
+}
+
+result_t<deferred_entry_t> parse_deferred_entry(const json_t& value) {
+    field_reader_t r(value);
+    deferred_entry_t entry;
+    entry.m_id = r.string("id", limits::k_max_id, false);
+    const auto kind = parse_deferred_kind(r.string("kind", 16));
+    entry.m_group_id = r.string("group_id", limits::k_max_group_id, false);
+    entry.m_title = r.string("title", limits::k_max_title, false);
+    entry.m_author = r.string("author", limits::k_max_name * 2, false);
+    entry.m_thumbnail = r.string("thumbnail", limits::k_max_thumbnail, false);
+    std::string raw_added_by = r.string("added_by", limits::k_max_name * 4, false);
+    std::string clean_added_by;
+    clean_added_by.reserve(raw_added_by.size());
+    for (const char c : raw_added_by) {
+        if (static_cast<unsigned char>(c) >= 0x20 && c != 0x7F) {
+            clean_added_by.push_back(c);
+        }
+    }
+    entry.m_added_by = str::truncate_utf8(str::trim(clean_added_by), limits::k_max_name);
+    entry.m_added_at = r.integer("added_at", 0, std::numeric_limits<int64_t>::max() / 2, false, 0);
+    entry.m_position = r.number("pos", 0, limits::k_max_duration, false, 0.0);
+    const auto total_raw = r.integer("total_items", 0, static_cast<int64_t>(limits::k_max_deferred_items), false, 0);
+    if (const json_t* items = r.array("items", limits::k_max_deferred_items)) {
+        for (const auto& item_json : *items) {
+            auto item = parse_media_item(item_json);
+            if (!item) {
+                r.fail(item.error().m_message);
+                break;
+            }
+            if (item->m_is_live || item->m_source == k_live_source) {
+                r.fail("live items cannot be deferred");
+                break;
+            }
+            entry.m_items.push_back(std::move(*item));
+        }
+    }
+    if (r.ok() && !kind) {
+        r.fail("unknown deferred kind");
+    }
+    if (r.ok() && !entry.m_thumbnail.empty() && !str::istarts_with(entry.m_thumbnail, "https://") &&
+        !str::istarts_with(entry.m_thumbnail, "http://")) {
+        r.fail("thumbnail must be http(s) url");
+    }
+    if (r.ok() && entry.m_items.empty()) {
+        r.fail("deferred entry has no items");
+    }
+    if (r.ok() && kind == deferred_kind_t::video && entry.m_items.size() != 1) {
+        r.fail("deferred video must have exactly one item");
+    }
+    entry.m_kind = kind.value_or(deferred_kind_t::video);
+    if (entry.m_kind == deferred_kind_t::playlist) {
+        entry.m_position = 0.0;
+    }
+    entry.m_total_items = static_cast<uint32_t>(
+        std::max<int64_t>(total_raw, static_cast<int64_t>(entry.m_items.size())));
+    return finish(r, std::move(entry), "deferred entry");
+}
+
+result_t<deferred_list_t> parse_deferred_list(const json_t& value) {
+    field_reader_t r(value);
+    deferred_list_t list;
+    list.m_revision = r.integer("rev", 0, std::numeric_limits<int64_t>::max());
+    size_t total_items = 0;
+    if (const json_t* entries = r.array("entries", limits::k_max_deferred_entries)) {
+        for (const auto& entry_json : *entries) {
+            auto entry = parse_deferred_entry(entry_json);
+            if (!entry) {
+                r.fail(entry.error().m_message);
+                break;
+            }
+            total_items += entry->m_items.size();
+            if (total_items > limits::k_max_deferred_items) {
+                r.fail("too many deferred items");
+                break;
+            }
+            list.m_entries.push_back(std::move(*entry));
+        }
+    }
+    return finish(r, std::move(list), "deferred list");
+}
+
+json_t to_json(const watch_progress_t& progress) {
+    json_t j = {
+        {"source", progress.m_source},
+        {"locator", progress.m_locator},
+        {"pos", progress.m_position},
+    };
+    if (progress.m_duration > 0.0) {
+        j["dur"] = progress.m_duration;
+    }
+    if (progress.m_updated_at > 0) {
+        j["updated_at"] = progress.m_updated_at;
+    }
+    return j;
+}
+
+result_t<watch_progress_t> parse_watch_progress(const json_t& value) {
+    field_reader_t r(value);
+    watch_progress_t progress;
+    progress.m_source = r.string("source", limits::k_max_source);
+    progress.m_locator = r.string("locator", limits::k_max_locator);
+    progress.m_position = r.number("pos", 0.0, limits::k_max_duration);
+    progress.m_duration = r.number("dur", 0.0, limits::k_max_duration, false, 0.0);
+    progress.m_updated_at = r.integer("updated_at", 0, std::numeric_limits<int64_t>::max() / 2, false, 0);
+    if (r.ok() && (progress.m_source.empty() || progress.m_locator.empty())) {
+        r.fail("empty source or locator");
+    }
+    if (r.ok() && progress.m_source == k_live_source) {
+        r.fail("live items cannot have watch progress");
+    }
+    return finish(r, std::move(progress), "watch progress");
 }
 
 json_t to_json(const stream_info_t& stream) {
@@ -934,6 +1118,10 @@ const char* to_string(room_playback_state_t value) {
     return "idle";
 }
 
+const char* to_string(deferred_kind_t value) {
+    return value == deferred_kind_t::playlist ? "playlist" : "video";
+}
+
 std::optional<background_fit_t> parse_background_fit(std::string_view text) {
     if (text == "cover") {
         return background_fit_t::cover;
@@ -959,6 +1147,16 @@ std::optional<room_playback_state_t> parse_room_playback_state(std::string_view 
     }
     if (text == "live") {
         return room_playback_state_t::live;
+    }
+    return std::nullopt;
+}
+
+std::optional<deferred_kind_t> parse_deferred_kind(std::string_view text) {
+    if (text == "video") {
+        return deferred_kind_t::video;
+    }
+    if (text == "playlist") {
+        return deferred_kind_t::playlist;
     }
     return std::nullopt;
 }

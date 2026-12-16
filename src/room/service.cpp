@@ -26,7 +26,24 @@ constexpr size_t k_pairing_code_chars = 8;
 constexpr size_t k_max_recent_requests = 64;
 constexpr int64_t k_request_memory_ms = 10 * 60'000;
 constexpr int64_t k_companion_save_step_ms = 24LL * 3600 * 1000;
+constexpr double k_progress_min_position_s = 15.0;
+constexpr double k_progress_rewind_reset_s = 5.0;
+constexpr double k_progress_end_ratio = 0.05;
+constexpr double k_progress_end_min_s = 15.0;
+constexpr double k_progress_end_max_s = 120.0;
 constexpr std::string_view k_code_alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+double progress_end_margin(double duration) {
+    return duration > 0.0 ? std::clamp(duration * k_progress_end_ratio, k_progress_end_min_s, k_progress_end_max_s) : 0.0;
+}
+
+bool is_position_completed(double pos, double duration) {
+    return duration > 0.0 && pos >= duration - progress_end_margin(duration);
+}
+
+bool is_position_resumable(double pos, double duration) {
+    return pos >= k_progress_min_position_s && !is_position_completed(pos, duration);
+}
 
 struct session_t {
     session_id_t m_id = 0;
@@ -111,6 +128,11 @@ struct room_t {
     std::vector<stream_rec_t> m_streams;
     std::optional<live_return_t> m_live_return;
     std::vector<streamer_t> m_streamers;
+    deferred_list_t m_deferred;
+    uint64_t m_next_deferred = 1;
+    uint64_t m_next_deferred_item = 1;
+    // Прогресс недосмотренных видео комнаты по (source, locator), самые свежие — первыми.
+    std::vector<watch_progress_t> m_progress;
 };
 
 bool is_live_item(const media_item_t& item) {
@@ -235,10 +257,160 @@ struct service_t::impl_t {
         broadcast(room, j);
     }
 
+    void broadcast_deferred(const room_t& room) {
+        room.m_state_dirty = room.m_persistent;
+        json_t j = make_message(msg::k_deferred);
+        j["deferred"] = to_json(room.m_deferred);
+        broadcast(room, j);
+    }
+
+    void broadcast_progress_update(const room_t& room, const watch_progress_t& entry) {
+        room.m_state_dirty = room.m_persistent;
+        json_t j = make_message(msg::k_progress_update);
+        j["progress"] = to_json(entry);
+        broadcast(room, j);
+    }
+
+    static watch_progress_t* find_progress(room_t& room, std::string_view source, std::string_view locator) {
+        const auto it = std::ranges::find_if(room.m_progress, [&](const watch_progress_t& p) {
+            return p.m_source == source && p.m_locator == locator;
+        });
+        return it == room.m_progress.end() ? nullptr : &*it;
+    }
+
+    static const watch_progress_t* find_progress(const room_t& room, std::string_view source, std::string_view locator) {
+        const auto it = std::ranges::find_if(room.m_progress, [&](const watch_progress_t& p) {
+            return p.m_source == source && p.m_locator == locator;
+        });
+        return it == room.m_progress.end() ? nullptr : &*it;
+    }
+
+    static double progress_position(const room_t& room, const media_item_t& item) {
+        if (item.m_is_live || is_live_item(item)) {
+            return 0.0;
+        }
+        const auto* p = find_progress(room, item.m_source, item.m_locator);
+        return p ? p->m_position : 0.0;
+    }
+
+    void sync_deferred_position(room_t& room, std::string_view source, std::string_view locator, double pos) {
+        bool changed = false;
+        for (auto& entry : room.m_deferred.m_entries) {
+            if (entry.m_kind != deferred_kind_t::video || entry.m_items.empty()) {
+                continue;
+            }
+            const auto& item = entry.m_items.front();
+            if (item.m_source == source && item.m_locator == locator && std::abs(entry.m_position - pos) > 1e-3) {
+                entry.m_position = pos;
+                changed = true;
+            }
+        }
+        if (changed) {
+            ++room.m_deferred.m_revision;
+            broadcast_deferred(room);
+        }
+    }
+
+    void erase_progress(room_t& room, std::string_view source, std::string_view locator, bool sync_deferred = true) {
+        const size_t erased = std::erase_if(room.m_progress, [&](const watch_progress_t& p) {
+            return p.m_source == source && p.m_locator == locator;
+        });
+        if (erased > 0) {
+            watch_progress_t cleared;
+            cleared.m_source = std::string(source);
+            cleared.m_locator = std::string(locator);
+            cleared.m_position = 0.0;
+            broadcast_progress_update(room, cleared);
+        }
+        if (sync_deferred) {
+            sync_deferred_position(room, source, locator, 0.0);
+        }
+    }
+
+    void set_progress(room_t& room, std::string_view source, std::string_view locator, double pos, double duration,
+                      bool sync_deferred = true) {
+        if (source.empty() || locator.empty() || source == k_live_source) {
+            return;
+        }
+        if (pos <= 0.0) {
+            erase_progress(room, source, locator, sync_deferred);
+            return;
+        }
+        double dur = duration;
+        if (dur <= 0.0) {
+            if (const auto* existing = find_progress(room, source, locator)) {
+                dur = existing->m_duration;
+            }
+        }
+        if (dur > 1.0) {
+            pos = std::min(pos, dur - 1.0);
+        }
+        if (pos <= 0.0) {
+            erase_progress(room, source, locator, sync_deferred);
+            return;
+        }
+        std::erase_if(room.m_progress, [&](const watch_progress_t& p) {
+            return p.m_source == source && p.m_locator == locator;
+        });
+        watch_progress_t entry;
+        entry.m_source = std::string(source);
+        entry.m_locator = std::string(locator);
+        entry.m_position = pos;
+        entry.m_duration = std::max(0.0, dur);
+        entry.m_updated_at = current_unix_seconds();
+        room.m_progress.insert(room.m_progress.begin(), std::move(entry));
+        if (room.m_progress.size() > limits::k_max_watch_progress) {
+            room.m_progress.resize(limits::k_max_watch_progress);
+        }
+        broadcast_progress_update(room, room.m_progress.front());
+        if (sync_deferred) {
+            sync_deferred_position(room, source, locator, pos);
+        }
+    }
+
+    void record_current_progress(room_t& room, bool allow_rewind_reset = false) {
+        const media_item_t* current = find_item(room, room.m_playback.m_timeline.m_item_id);
+        if (!current || current->m_is_live || is_live_item(*current)) {
+            return;
+        }
+        const double pos = std::max(0.0, room.m_playback.m_timeline.position_at(m_now_ms));
+        const double dur = current->m_duration;
+        if (is_position_completed(pos, dur)) {
+            erase_progress(room, current->m_source, current->m_locator);
+        } else if (is_position_resumable(pos, dur)) {
+            set_progress(room, current->m_source, current->m_locator, pos, dur);
+        } else if (allow_rewind_reset && pos < k_progress_rewind_reset_s) {
+            erase_progress(room, current->m_source, current->m_locator);
+        }
+    }
+
+    int64_t current_unix_seconds() const {
+        return m_config.m_unix_seconds ? m_config.m_unix_seconds() : 0;
+    }
+
+    static size_t deferred_item_count(const room_t& room) {
+        size_t count = 0;
+        for (const auto& entry : room.m_deferred.m_entries) {
+            count += entry.m_items.size();
+        }
+        return count;
+    }
+
+    static std::optional<size_t> deferred_index(const room_t& room, std::string_view entry_id) {
+        const auto it = std::ranges::find_if(room.m_deferred.m_entries,
+                                             [&](const auto& e) { return e.m_id == entry_id; });
+        if (it == room.m_deferred.m_entries.end()) {
+            return std::nullopt;
+        }
+        return static_cast<size_t>(it - room.m_deferred.m_entries.begin());
+    }
+
     persistent_state_t persistent_state(const room_t& room) const {
         persistent_state_t state{room.m_settings, room.m_password_hash, room.m_configured_name};
         state.m_queue = room.m_queue;
         state.m_streamers = room.m_streamers;
+        state.m_deferred = room.m_deferred;
+        state.m_progress = room.m_progress;
         state.m_dynamic = room.m_dynamic;
         for (auto& item : state.m_queue.m_items) {
             item.m_added_by.clear();
@@ -246,9 +418,25 @@ struct service_t::impl_t {
         const auto& tl = room.m_playback.m_timeline;
         if (const auto* item = find_item(room, tl.m_item_id)) {
             state.m_current_item = item->m_id;
-            if (!item->m_is_live) {
+            if (!item->m_is_live && !is_live_item(*item)) {
                 const double pos = std::max(0.0, tl.position_at(m_now_ms));
                 state.m_position = item->m_duration > 0 ? std::min(pos, item->m_duration) : pos;
+                if (is_position_resumable(state.m_position, item->m_duration)) {
+                    std::erase_if(state.m_progress, [&](const watch_progress_t& p) {
+                        return p.m_source == item->m_source && p.m_locator == item->m_locator;
+                    });
+                    watch_progress_t entry;
+                    entry.m_source = item->m_source;
+                    entry.m_locator = item->m_locator;
+                    entry.m_position = item->m_duration > 1.0 ? std::min(state.m_position, item->m_duration - 1.0)
+                                                              : state.m_position;
+                    entry.m_duration = std::max(0.0, item->m_duration);
+                    entry.m_updated_at = current_unix_seconds();
+                    state.m_progress.insert(state.m_progress.begin(), std::move(entry));
+                    if (state.m_progress.size() > limits::k_max_watch_progress) {
+                        state.m_progress.resize(limits::k_max_watch_progress);
+                    }
+                }
             }
             state.m_rate = tl.m_rate;
         }
@@ -296,6 +484,8 @@ struct service_t::impl_t {
         s.m_queue = room.m_queue;
         s.m_playback = room.m_playback;
         s.m_streamers = room.m_streamers;
+        s.m_deferred = room.m_deferred;
+        s.m_progress = room.m_progress;
         return s;
     }
 
@@ -401,8 +591,12 @@ struct service_t::impl_t {
         }
     }
 
-    void start_item(room_t& room, const media_item_t* item, bool play) {
+    void start_item(room_t& room, const media_item_t* item, bool play, double start_position = 0.0,
+                    bool from_start = false, bool record_previous = true) {
         auto& pb = room.m_playback;
+        if (record_previous && (!item || item->m_id != pb.m_timeline.m_item_id)) {
+            record_current_progress(room, false);
+        }
         if (item && is_live_item(*item)) {
             const media_item_t* current = find_item(room, pb.m_timeline.m_item_id);
             if (current && !is_live_item(*current)) {
@@ -412,8 +606,26 @@ struct service_t::impl_t {
         } else {
             room.m_live_return.reset();
         }
+        double pos = start_position;
+        if (item && !item->m_is_live && !is_live_item(*item)) {
+            if (from_start) {
+                erase_progress(room, item->m_source, item->m_locator);
+                pos = 0.0;
+            } else if (pos <= 0.0) {
+                const double saved = progress_position(room, *item);
+                if (saved > 0.0 && !is_position_completed(saved, item->m_duration)) {
+                    pos = saved;
+                }
+            }
+            pos = std::max(0.0, pos);
+            if (item->m_duration > 1.0) {
+                pos = std::min(pos, item->m_duration - 1.0);
+            }
+        } else {
+            pos = 0.0;
+        }
         pb.m_timeline.m_item_id = item ? item->m_id : std::string();
-        pb.m_timeline.m_position = 0;
+        pb.m_timeline.m_position = pos;
         pb.m_timeline.m_reference_time = m_now_ms;
         pb.m_timeline.m_paused = true;
         pb.m_is_live = item && item->m_is_live;
@@ -428,16 +640,19 @@ struct service_t::impl_t {
         broadcast_playback(room);
     }
 
-    void advance(room_t& room, bool play) {
+    void advance(room_t& room, bool play, bool record_previous = true) {
         const auto index = item_index(room, room.m_playback.m_timeline.m_item_id);
         const size_t next = index ? *index + 1 : 0;
         if (next < room.m_queue.m_items.size()) {
-            start_item(room, &room.m_queue.m_items[next], play);
+            start_item(room, &room.m_queue.m_items[next], play, 0.0, false, record_previous);
             return;
         }
         if (room.m_settings.m_repeat == repeat_t::all && !room.m_queue.m_items.empty()) {
-            start_item(room, &room.m_queue.m_items.front(), play);
+            start_item(room, &room.m_queue.m_items.front(), play, 0.0, false, record_previous);
             return;
+        }
+        if (record_previous) {
+            record_current_progress(room, false);
         }
         // Очередь закончилась: останавливаемся на конце текущего элемента.
         auto& tl = room.m_playback.m_timeline;
@@ -527,8 +742,8 @@ struct service_t::impl_t {
 
     static bool companion_allowed(std::string_view type) {
         return type == msg::k_leave_room || type == msg::k_play || type == msg::k_pause || type == msg::k_seek ||
-               type == msg::k_set_rate || type.starts_with("queue_") || type == msg::k_set_repeat ||
-               type == msg::k_companion_revoke;
+               type == msg::k_set_rate || type.starts_with("queue_") || type.starts_with("deferred_") ||
+               type == msg::k_set_repeat || type == msg::k_companion_revoke;
     }
 
     void handle_room_message(session_t& session, room_t& room, member_rec_t& member, const std::string& type,
@@ -619,6 +834,10 @@ struct service_t::impl_t {
             on_streamer_add(session, room, member, j, seq);
         } else if (type == msg::k_streamer_remove) {
             on_streamer_remove(session, room, member, j, seq);
+        } else if (type.starts_with("deferred_")) {
+            on_deferred_command(session, room, member, type, j, seq);
+        } else if (type == msg::k_progress_forget) {
+            on_progress_forget(session, room, member, j, seq);
         } else {
             violation(session);
             send_error(session.m_id, error_code::k_bad_message, std::format("unknown type '{}'", type), seq);
@@ -652,7 +871,8 @@ struct service_t::impl_t {
                              {"max_members", m_config.m_max_members_per_room}};
         // Совместимые расширения протокола 1: клиент включает их, только если сервер их назвал.
         welcome["features"] = {"queue_groups", "queue_update", "queue_shuffle", "repeat", "skip_sponsors", "reload", "companion",
-                               "request_id", "live", "live_seek", "persistent_rooms", "streamers"};
+                               "request_id", "live", "live_seek", "persistent_rooms", "streamers", "deferred",
+                               "watch_progress"};
         if (seq) {
             welcome["seq"] = *seq;
         }
@@ -1018,6 +1238,9 @@ struct service_t::impl_t {
                 room.m_resume_playing = true;
                 if (position && !at_edge) {
                     tl.m_position = clamp_pos(*position);
+                    if (!live && item) {
+                        record_current_progress(room, true);
+                    }
                 }
                 bump_playback(room);
                 room.m_hold_revision = pb.m_revision;
@@ -1029,6 +1252,9 @@ struct service_t::impl_t {
             }
             if (position && !at_edge) {
                 tl.m_position = clamp_pos(*position);
+                if (!live && item) {
+                    record_current_progress(room, true);
+                }
             }
             if (room.m_settings.m_buffering_policy == buffering_policy_t::pause_all &&
                 !all_ready(room, 0)) {
@@ -1048,6 +1274,9 @@ struct service_t::impl_t {
             }
             tl.m_paused = true;
             pb.m_hold = hold_t::none;
+            if (!live && item) {
+                record_current_progress(room, true);
+            }
         } else if (type == msg::k_seek) {
             if (to_edge) {
                 if (!live) {
@@ -1070,6 +1299,9 @@ struct service_t::impl_t {
             pb.m_shifted = live;
             tl.m_position = clamp_pos(*position);
             tl.m_reference_time = m_now_ms;
+            if (!live && item) {
+                record_current_progress(room, true);
+            }
             if (was_playing && room.m_settings.m_buffering_policy == buffering_policy_t::pause_all) {
                 // Все перематываются и буферизуют; стартуем вместе, когда готовы.
                 enter_hold(room, hold_t::buffering, true);
@@ -1146,6 +1378,9 @@ struct service_t::impl_t {
                 return;
             }
         }
+        if (!item->m_is_live && !is_live_item(*item)) {
+            erase_progress(room, item->m_source, item->m_locator);
+        }
         if (room.m_settings.m_repeat == repeat_t::one) {
             // Повтор элемента: та же шкала с начала, с запасом на перемотку у всех.
             auto& tl = pb.m_timeline;
@@ -1156,7 +1391,7 @@ struct service_t::impl_t {
             bump_playback(room);
             broadcast_playback(room);
         } else if (room.m_settings.m_auto_advance) {
-            advance(room, true);
+            advance(room, true, false);
         } else {
             auto& tl = pb.m_timeline;
             tl.rebase(m_now_ms);
@@ -1273,13 +1508,18 @@ struct service_t::impl_t {
                 return;
             }
             const bool removing_current = item_id == current;
+            if (removing_current) {
+                record_current_progress(room, false);
+            }
             items.erase(items.begin() + static_cast<std::ptrdiff_t>(*index));
             ++room.m_queue.m_revision;
             broadcast_queue(room);
             if (removing_current) {
                 const bool was_playing = !room.m_playback.m_timeline.m_paused || room.m_resume_playing;
-                start_item(room, *index < items.size() ? &items[*index] : nullptr, was_playing);
+                start_item(room, *index < items.size() ? &items[*index] : nullptr, was_playing, 0.0, false, false);
             }
+        } else if (type == msg::k_queue_defer) {
+            on_queue_defer(session, room, member, j, seq);
         } else if (type == msg::k_queue_move) {
             const std::string item_id = r.string("item", limits::k_max_id);
             const auto to = static_cast<size_t>(r.integer("index", 0, static_cast<int64_t>(limits::k_max_queue)));
@@ -1314,12 +1554,13 @@ struct service_t::impl_t {
             broadcast_queue(room);
         } else if (type == msg::k_queue_play) {
             const std::string item_id = r.string("item", limits::k_max_id);
+            const bool from_start = r.boolean("from_start", false, false);
             const auto* item = r.ok() ? find_item(room, item_id) : nullptr;
             if (!item) {
                 send_error(session.m_id, error_code::k_not_found, "item not found", seq);
                 return;
             }
-            start_item(room, item, true);
+            start_item(room, item, true, 0.0, from_start);
         } else if (type == msg::k_queue_next) {
             // Явно указывается текущий элемент: при одновременных «следующий» от двух
             // участников второй запрос окажется устаревшим и не пропустит лишний элемент.
@@ -1330,10 +1571,11 @@ struct service_t::impl_t {
             }
             advance(room, true);
         } else if (type == msg::k_queue_clear) {
+            record_current_progress(room, false);
             items.clear();
             ++room.m_queue.m_revision;
             broadcast_queue(room);
-            start_item(room, nullptr, false);
+            start_item(room, nullptr, false, 0.0, false, false);
         } else if (type == msg::k_queue_update) {
             on_queue_update(session, room, member, r, seq);
         } else if (type == msg::k_queue_shuffle) {
@@ -1403,6 +1645,16 @@ struct service_t::impl_t {
         if (!changed) {
             send_error(session.m_id, error_code::k_not_found, "item not found", seq);
             return;
+        }
+        if (update->m_duration > 0.0) {
+            if (auto* prog = find_progress(room, update->m_source, update->m_locator); prog && prog->m_duration <= 0.0) {
+                if (is_position_completed(prog->m_position, update->m_duration)) {
+                    erase_progress(room, update->m_source, update->m_locator);
+                } else {
+                    prog->m_duration = update->m_duration;
+                    broadcast_progress_update(room, *prog);
+                }
+            }
         }
         ++room.m_queue.m_revision;
         broadcast_queue(room);
@@ -1491,6 +1743,595 @@ struct service_t::impl_t {
         room.m_streamers.erase(it);
         save_state(room);
         broadcast_streamers(room);
+    }
+
+    static bool same_media(const media_item_t& a, const media_item_t& b) {
+        return a.m_source == b.m_source && a.m_locator == b.m_locator;
+    }
+
+    std::string assign_deferred_item_id(room_t& room) {
+        return std::format("di{}", room.m_next_deferred_item++);
+    }
+
+    void on_queue_defer(session_t& session, room_t& room, member_rec_t& member, const json_t& j,
+                        std::optional<int64_t> seq) {
+        field_reader_t r(j);
+        const auto single_id = r.optional_string("item", limits::k_max_id);
+        const json_t* list_json = r.array("items", limits::k_max_queue, false);
+        const std::string group_id_arg = r.string("group_id", limits::k_max_group_id, false);
+        const std::string group_title_arg = r.string("group_title", limits::k_max_title, false);
+        const bool keep_pos = r.boolean("keep_position", false, true);
+        if (!r.ok() || (single_id && list_json) || (!single_id && !list_json)) {
+            send_error(session.m_id, error_code::k_bad_message,
+                       r.ok() ? "provide either item or items" : r.error(), seq);
+            return;
+        }
+        auto& qitems = room.m_queue.m_items;
+        const std::string current = room.m_playback.m_timeline.m_item_id;
+        const bool was_playing = !room.m_playback.m_timeline.m_paused || room.m_resume_playing;
+        auto& entries = room.m_deferred.m_entries;
+
+        if (single_id) {
+            const auto index = item_index(room, *single_id);
+            if (!index) {
+                send_error(session.m_id, error_code::k_not_found, "item not found", seq);
+                return;
+            }
+            const media_item_t& qitem = qitems[*index];
+            if (is_live_item(qitem) || qitem.m_is_live) {
+                send_error(session.m_id, error_code::k_bad_message, "live items cannot be deferred", seq);
+                return;
+            }
+            double save_pos = 0.0;
+            const bool removing_current = qitem.m_id == current;
+            if (removing_current && keep_pos) {
+                record_current_progress(room, false);
+                save_pos = progress_position(room, qitem);
+            } else if (!removing_current) {
+                save_pos = progress_position(room, qitem);
+            }
+
+            media_item_t stored = qitem;
+            stored.m_id = assign_deferred_item_id(room);
+            stored.m_added_by.clear();
+            stored.m_group_id.clear();
+            stored.m_group_title.clear();
+
+            const auto existing = std::ranges::find_if(entries, [&](const deferred_entry_t& e) {
+                return e.m_kind == deferred_kind_t::video && !e.m_items.empty() && same_media(e.m_items.front(), stored);
+            });
+            std::string entry_id;
+            if (existing != entries.end()) {
+                if (save_pos > 0.0) {
+                    existing->m_position = save_pos;
+                } else if (removing_current && keep_pos) {
+                    existing->m_position = 0.0;
+                }
+                existing->m_added_by = member.m_info.m_name;
+                existing->m_added_at = current_unix_seconds();
+                if (!stored.m_title.empty()) {
+                    existing->m_title = stored.m_title;
+                }
+                if (!stored.m_thumbnail.empty()) {
+                    existing->m_thumbnail = stored.m_thumbnail;
+                }
+                entry_id = existing->m_id;
+                std::rotate(entries.begin(), existing, existing + 1);
+            } else {
+                if (entries.size() >= limits::k_max_deferred_entries ||
+                    deferred_item_count(room) + 1 > limits::k_max_deferred_items) {
+                    send_error(session.m_id, error_code::k_limit, "deferred list is full", seq);
+                    return;
+                }
+                deferred_entry_t entry;
+                entry.m_id = std::format("d{}", room.m_next_deferred++);
+                entry.m_kind = deferred_kind_t::video;
+                entry.m_title = stored.m_title.empty() ? stored.m_locator : stored.m_title;
+                entry.m_author = stored.m_author;
+                entry.m_thumbnail = stored.m_thumbnail;
+                entry.m_added_by = member.m_info.m_name;
+                entry.m_added_at = current_unix_seconds();
+                entry.m_position = save_pos;
+                entry.m_total_items = 1;
+                entry.m_items.push_back(std::move(stored));
+                entry_id = entry.m_id;
+                entries.insert(entries.begin(), std::move(entry));
+            }
+
+            qitems.erase(qitems.begin() + static_cast<std::ptrdiff_t>(*index));
+            ++room.m_queue.m_revision;
+            ++room.m_deferred.m_revision;
+            m_ack["entry"] = entry_id;
+            broadcast_queue(room);
+            broadcast_deferred(room);
+            if (removing_current) {
+                start_item(room, *index < qitems.size() ? &qitems[*index] : nullptr, was_playing, 0.0, false, false);
+            }
+            return;
+        }
+
+        // Откладывание набора элементов очереди (плейлист / остаток плейлиста).
+        std::set<std::string> requested_ids;
+        for (const auto& id_json : *list_json) {
+            if (!id_json.is_string()) {
+                send_error(session.m_id, error_code::k_bad_message, "items must be string ids", seq);
+                return;
+            }
+            const auto& id = id_json.get_ref<const std::string&>();
+            if (id.size() > limits::k_max_id) {
+                send_error(session.m_id, error_code::k_bad_message, "item id too long", seq);
+                return;
+            }
+            requested_ids.insert(id);
+        }
+        std::vector<size_t> matched_indices;
+        bool had_live = false;
+        for (size_t i = 0; i < qitems.size(); ++i) {
+            if (!requested_ids.contains(qitems[i].m_id)) {
+                continue;
+            }
+            if (is_live_item(qitems[i]) || qitems[i].m_is_live) {
+                had_live = true;
+                continue;
+            }
+            matched_indices.push_back(i);
+        }
+        if (matched_indices.empty()) {
+            send_error(session.m_id, had_live ? error_code::k_bad_message : error_code::k_not_found,
+                       had_live ? "live items cannot be deferred" : "items not found", seq);
+            return;
+        }
+
+        std::string gid = group_id_arg;
+        std::string gtitle = group_title_arg;
+        for (const size_t idx : matched_indices) {
+            if (gid.empty() && !qitems[idx].m_group_id.empty()) {
+                gid = qitems[idx].m_group_id;
+            }
+            if (gtitle.empty() && !qitems[idx].m_group_title.empty()) {
+                gtitle = qitems[idx].m_group_title;
+            }
+        }
+        if (gid.empty()) {
+            gid = std::format("dg{}", room.m_next_deferred);
+        }
+        if (gtitle.empty()) {
+            const auto& first = qitems[matched_indices.front()];
+            gtitle = first.m_title.empty() ? first.m_locator : first.m_title;
+        }
+
+        const auto existing_pl = std::ranges::find_if(entries, [&](const deferred_entry_t& e) {
+            return e.m_kind == deferred_kind_t::playlist && e.m_group_id == gid;
+        });
+
+        std::string entry_id;
+        const size_t cur_total = deferred_item_count(room);
+        if (existing_pl != entries.end()) {
+            std::vector<media_item_t> to_append;
+            for (const size_t idx : matched_indices) {
+                media_item_t stored = qitems[idx];
+                stored.m_added_by.clear();
+                stored.m_group_id.clear();
+                stored.m_group_title.clear();
+                const bool dup_existing = std::ranges::any_of(existing_pl->m_items, [&](const media_item_t& x) {
+                    return same_media(x, stored);
+                });
+                const bool dup_new = std::ranges::any_of(to_append, [&](const media_item_t& x) {
+                    return same_media(x, stored);
+                });
+                if (!dup_existing && !dup_new) {
+                    to_append.push_back(std::move(stored));
+                }
+            }
+            if (cur_total + to_append.size() > limits::k_max_deferred_items) {
+                send_error(session.m_id, error_code::k_limit, "deferred list is full", seq);
+                return;
+            }
+            for (auto& item : to_append) {
+                item.m_id = assign_deferred_item_id(room);
+                existing_pl->m_items.push_back(std::move(item));
+            }
+            existing_pl->m_total_items =
+                std::max<uint32_t>(existing_pl->m_total_items, static_cast<uint32_t>(existing_pl->m_items.size()));
+            existing_pl->m_added_by = member.m_info.m_name;
+            existing_pl->m_added_at = current_unix_seconds();
+            entry_id = existing_pl->m_id;
+            std::rotate(entries.begin(), existing_pl, existing_pl + 1);
+        } else {
+            if (entries.size() >= limits::k_max_deferred_entries ||
+                cur_total + matched_indices.size() > limits::k_max_deferred_items) {
+                send_error(session.m_id, error_code::k_limit, "deferred list is full", seq);
+                return;
+            }
+            deferred_entry_t entry;
+            entry.m_id = std::format("d{}", room.m_next_deferred++);
+            entry.m_kind = deferred_kind_t::playlist;
+            entry.m_group_id = gid;
+            entry.m_title = str::truncate_utf8(gtitle, limits::k_max_title);
+            entry.m_author = qitems[matched_indices.front()].m_author;
+            entry.m_thumbnail = qitems[matched_indices.front()].m_thumbnail;
+            entry.m_added_by = member.m_info.m_name;
+            entry.m_added_at = current_unix_seconds();
+            entry.m_total_items = static_cast<uint32_t>(matched_indices.size());
+            entry.m_items.reserve(matched_indices.size());
+            for (const size_t idx : matched_indices) {
+                media_item_t stored = qitems[idx];
+                stored.m_id = assign_deferred_item_id(room);
+                stored.m_added_by.clear();
+                stored.m_group_id.clear();
+                stored.m_group_title.clear();
+                entry.m_items.push_back(std::move(stored));
+            }
+            entry_id = entry.m_id;
+            entries.insert(entries.begin(), std::move(entry));
+        }
+
+        const auto cur_idx = item_index(room, current);
+        const bool cur_removed = cur_idx && std::ranges::binary_search(matched_indices, *cur_idx);
+        size_t next_after_removal = 0;
+        if (cur_removed) {
+            for (const size_t idx : matched_indices) {
+                if (idx < *cur_idx) {
+                    ++next_after_removal;
+                }
+            }
+            next_after_removal = *cur_idx - next_after_removal;
+        }
+        std::set<std::string> remove_ids;
+        for (const size_t idx : matched_indices) {
+            remove_ids.insert(qitems[idx].m_id);
+        }
+        if (cur_removed && keep_pos) {
+            record_current_progress(room, false);
+        }
+        std::erase_if(qitems, [&](const media_item_t& item) { return remove_ids.contains(item.m_id); });
+        ++room.m_queue.m_revision;
+        ++room.m_deferred.m_revision;
+        m_ack["entry"] = entry_id;
+        broadcast_queue(room);
+        broadcast_deferred(room);
+        if (cur_removed) {
+            start_item(room, next_after_removal < qitems.size() ? &qitems[next_after_removal] : nullptr, was_playing,
+                       0.0, false, false);
+        }
+    }
+
+    void on_deferred_command(session_t& session, room_t& room, member_rec_t& member, const std::string& type,
+                             const json_t& j, std::optional<int64_t> seq) {
+        if (!can(member, &permissions_t::m_queue)) {
+            send_error(session.m_id, error_code::k_permission_denied, "no queue permission", seq);
+            return;
+        }
+        field_reader_t r(j);
+        auto& entries = room.m_deferred.m_entries;
+
+        if (type == msg::k_deferred_add) {
+            const json_t* list = r.array("items", limits::k_max_deferred_items_per_add);
+            const std::string group_id = r.string("group_id", limits::k_max_group_id, false);
+            const std::string title = r.string("title", limits::k_max_title, false);
+            const double pos = r.number("pos", 0, limits::k_max_duration, false, 0.0);
+            const auto total_req =
+                r.integer("total_items", 0, static_cast<int64_t>(limits::k_max_deferred_items), false, 0);
+            const bool merge = r.boolean("merge", false, false);
+            if (!r.ok() || !list || list->empty()) {
+                send_error(session.m_id, error_code::k_bad_message, r.ok() ? "empty items" : r.error(), seq);
+                return;
+            }
+            std::vector<media_item_t> parsed_items;
+            parsed_items.reserve(list->size());
+            for (const auto& item_json : *list) {
+                auto item = parse_media_item(item_json);
+                if (!item) {
+                    send_error(session.m_id, error_code::k_bad_message, item.error().m_message, seq);
+                    return;
+                }
+                if (is_live_item(*item) || item->m_is_live) {
+                    send_error(session.m_id, error_code::k_bad_message, "live items cannot be deferred", seq);
+                    return;
+                }
+                item->m_added_by.clear();
+                item->m_title = str::truncate_utf8(item->m_title.empty() ? item->m_locator : item->m_title,
+                                                   limits::k_max_title);
+                parsed_items.push_back(std::move(*item));
+            }
+
+            const bool is_playlist = !group_id.empty() || parsed_items.size() > 1 ||
+                                     (!parsed_items.front().m_group_id.empty() && !title.empty());
+            const size_t cur_total = deferred_item_count(room);
+            if (!is_playlist) {
+                media_item_t& item = parsed_items.front();
+                const bool dup = std::ranges::any_of(entries, [&](const deferred_entry_t& e) {
+                    return e.m_kind == deferred_kind_t::video && !e.m_items.empty() &&
+                           same_media(e.m_items.front(), item);
+                });
+                if (dup) {
+                    send_error(session.m_id, error_code::k_duplicate, "already in deferred", seq);
+                    return;
+                }
+                if (entries.size() >= limits::k_max_deferred_entries ||
+                    cur_total + 1 > limits::k_max_deferred_items) {
+                    send_error(session.m_id, error_code::k_limit, "deferred list is full", seq);
+                    return;
+                }
+                item.m_id = assign_deferred_item_id(room);
+                item.m_group_id.clear();
+                item.m_group_title.clear();
+                double effective_pos = pos;
+                if (pos > 0.0) {
+                    set_progress(room, item.m_source, item.m_locator, pos, item.m_duration, false);
+                } else {
+                    effective_pos = progress_position(room, item);
+                }
+                deferred_entry_t entry;
+                entry.m_id = std::format("d{}", room.m_next_deferred++);
+                entry.m_kind = deferred_kind_t::video;
+                entry.m_title = str::truncate_utf8(title.empty() ? item.m_title : title, limits::k_max_title);
+                entry.m_author = item.m_author;
+                entry.m_thumbnail = item.m_thumbnail;
+                entry.m_added_by = member.m_info.m_name;
+                entry.m_added_at = current_unix_seconds();
+                entry.m_position = effective_pos;
+                entry.m_total_items = 1;
+                entry.m_items.push_back(std::move(item));
+                m_ack["entry"] = entry.m_id;
+                entries.insert(entries.begin(), std::move(entry));
+            } else {
+                std::string gid = !group_id.empty() ? group_id : parsed_items.front().m_group_id;
+                if (gid.empty()) {
+                    gid = std::format("dg{}", room.m_next_deferred);
+                }
+                const auto existing = std::ranges::find_if(entries, [&](const deferred_entry_t& e) {
+                    return e.m_kind == deferred_kind_t::playlist && e.m_group_id == gid;
+                });
+                if (existing != entries.end()) {
+                    if (!merge) {
+                        send_error(session.m_id, error_code::k_duplicate, "already in deferred", seq);
+                        return;
+                    }
+                    std::vector<media_item_t> to_append;
+                    for (auto& item : parsed_items) {
+                        item.m_group_id.clear();
+                        item.m_group_title.clear();
+                        const bool dup_existing = std::ranges::any_of(
+                            existing->m_items, [&](const media_item_t& x) { return same_media(x, item); });
+                        const bool dup_new =
+                            std::ranges::any_of(to_append, [&](const media_item_t& x) { return same_media(x, item); });
+                        if (!dup_existing && !dup_new) {
+                            to_append.push_back(std::move(item));
+                        }
+                    }
+                    if (cur_total + to_append.size() > limits::k_max_deferred_items) {
+                        send_error(session.m_id, error_code::k_limit, "deferred list is full", seq);
+                        return;
+                    }
+                    for (auto& item : to_append) {
+                        item.m_id = assign_deferred_item_id(room);
+                        existing->m_items.push_back(std::move(item));
+                    }
+                    existing->m_total_items = static_cast<uint32_t>(std::max<size_t>(
+                        {existing->m_total_items, static_cast<size_t>(total_req), existing->m_items.size()}));
+                    m_ack["entry"] = existing->m_id;
+                } else {
+                    if (entries.size() >= limits::k_max_deferred_entries ||
+                        cur_total + parsed_items.size() > limits::k_max_deferred_items) {
+                        send_error(session.m_id, error_code::k_limit, "deferred list is full", seq);
+                        return;
+                    }
+                    std::string resolved_title = title;
+                    if (resolved_title.empty()) {
+                        resolved_title = !parsed_items.front().m_group_title.empty()
+                                             ? parsed_items.front().m_group_title
+                                             : parsed_items.front().m_title;
+                    }
+                    deferred_entry_t entry;
+                    entry.m_id = std::format("d{}", room.m_next_deferred++);
+                    entry.m_kind = deferred_kind_t::playlist;
+                    entry.m_group_id = gid;
+                    entry.m_title = str::truncate_utf8(resolved_title, limits::k_max_title);
+                    entry.m_author = parsed_items.front().m_author;
+                    entry.m_thumbnail = parsed_items.front().m_thumbnail;
+                    entry.m_added_by = member.m_info.m_name;
+                    entry.m_added_at = current_unix_seconds();
+                    entry.m_total_items = static_cast<uint32_t>(
+                        std::max<size_t>(static_cast<size_t>(total_req), parsed_items.size()));
+                    for (auto& item : parsed_items) {
+                        item.m_id = assign_deferred_item_id(room);
+                        item.m_group_id.clear();
+                        item.m_group_title.clear();
+                        entry.m_items.push_back(std::move(item));
+                    }
+                    m_ack["entry"] = entry.m_id;
+                    entries.insert(entries.begin(), std::move(entry));
+                }
+            }
+            ++room.m_deferred.m_revision;
+            broadcast_deferred(room);
+        } else if (type == msg::k_deferred_take) {
+            const std::string entry_id = r.string("entry", limits::k_max_id);
+            const std::string sub_item_id = r.string("item", limits::k_max_id, false);
+            const std::string mode = r.string("mode", 8, false, "end");
+            const bool from_start = r.boolean("from_start", false, false);
+            if (!r.ok() || (mode != "end" && mode != "next" && mode != "play")) {
+                send_error(session.m_id, error_code::k_bad_message, r.ok() ? "bad mode" : r.error(), seq);
+                return;
+            }
+            const auto eidx = deferred_index(room, entry_id);
+            if (!eidx) {
+                send_error(session.m_id, error_code::k_not_found, "deferred entry not found", seq);
+                return;
+            }
+            deferred_entry_t& entry = entries[*eidx];
+            std::vector<media_item_t> taken;
+            std::optional<size_t> sub_idx;
+            if (!sub_item_id.empty()) {
+                const auto it = std::ranges::find_if(entry.m_items,
+                                                     [&](const media_item_t& i) { return i.m_id == sub_item_id; });
+                if (it == entry.m_items.end()) {
+                    send_error(session.m_id, error_code::k_not_found, "deferred item not found", seq);
+                    return;
+                }
+                sub_idx = static_cast<size_t>(it - entry.m_items.begin());
+                taken.push_back(*it);
+            } else {
+                taken = entry.m_items;
+            }
+            auto& qitems = room.m_queue.m_items;
+            if (qitems.size() + taken.size() > limits::k_max_queue) {
+                send_error(session.m_id, error_code::k_limit, "queue is full", seq);
+                return;
+            }
+            const double legacy_pos =
+                (entry.m_kind == deferred_kind_t::video && !sub_idx) ? entry.m_position : 0.0;
+            const bool from_playlist = entry.m_kind == deferred_kind_t::playlist;
+            const std::string group_id = from_playlist ? entry.m_group_id : std::string();
+            const std::string group_title = from_playlist ? entry.m_title : std::string();
+
+            m_ack["items"] = json_t::array();
+            for (auto& item : taken) {
+                item.m_id = std::format("i{}", room.m_next_item++);
+                item.m_added_by = member.m_info.m_id;
+                if (from_playlist) {
+                    item.m_group_id = group_id;
+                    item.m_group_title = group_title;
+                }
+                m_ack["items"].push_back(item.m_id);
+            }
+            const std::string first_id = taken.front().m_id;
+            if (from_start && !taken.empty()) {
+                erase_progress(room, taken.front().m_source, taken.front().m_locator, false);
+            } else if (legacy_pos > 0.0 && progress_position(room, taken.front()) <= 0.0) {
+                set_progress(room, taken.front().m_source, taken.front().m_locator, legacy_pos,
+                             taken.front().m_duration, false);
+            }
+
+            // Удаляем из полки взятое видео или всю запись.
+            if (sub_idx) {
+                entry.m_items.erase(entry.m_items.begin() + static_cast<std::ptrdiff_t>(*sub_idx));
+                if (entry.m_items.empty()) {
+                    entries.erase(entries.begin() + static_cast<std::ptrdiff_t>(*eidx));
+                }
+            } else {
+                entries.erase(entries.begin() + static_cast<std::ptrdiff_t>(*eidx));
+            }
+
+            const std::string current = room.m_playback.m_timeline.m_item_id;
+            auto insert_at = qitems.end();
+            if (mode != "end") {
+                if (const auto cur_idx = item_index(room, current)) {
+                    size_t pos_idx = *cur_idx + 1;
+                    // «Следующим» не разрывает блок плейлиста, который сейчас играет.
+                    if (mode == "next" && !qitems[*cur_idx].m_group_id.empty() &&
+                        qitems[*cur_idx].m_group_id != group_id) {
+                        while (pos_idx < qitems.size() && qitems[pos_idx].m_group_id == qitems[*cur_idx].m_group_id) {
+                            ++pos_idx;
+                        }
+                    }
+                    insert_at = qitems.begin() + static_cast<std::ptrdiff_t>(pos_idx);
+                }
+            }
+            qitems.insert(insert_at, std::make_move_iterator(taken.begin()), std::make_move_iterator(taken.end()));
+            ++room.m_deferred.m_revision;
+            ++room.m_queue.m_revision;
+            broadcast_deferred(room);
+            broadcast_queue(room);
+
+            const bool nothing_playing = current.empty() || !find_item(room, current) ||
+                                         (room.m_playback.m_timeline.m_paused &&
+                                          room.m_playback.m_hold == hold_t::none && is_finished(room));
+            if ((mode == "play" && can(member, &permissions_t::m_control)) || nothing_playing) {
+                start_item(room, find_item(room, first_id), true, 0.0, from_start);
+            }
+        } else if (type == msg::k_deferred_remove) {
+            const std::string entry_id = r.string("entry", limits::k_max_id);
+            const std::string sub_item_id = r.string("item", limits::k_max_id, false);
+            const auto eidx = r.ok() ? deferred_index(room, entry_id) : std::nullopt;
+            if (!eidx) {
+                send_error(session.m_id, error_code::k_not_found, "deferred entry not found", seq);
+                return;
+            }
+            if (!sub_item_id.empty()) {
+                auto& sub_items = entries[*eidx].m_items;
+                const auto it = std::ranges::find_if(sub_items,
+                                                     [&](const media_item_t& i) { return i.m_id == sub_item_id; });
+                if (it == sub_items.end()) {
+                    send_error(session.m_id, error_code::k_not_found, "deferred item not found", seq);
+                    return;
+                }
+                sub_items.erase(it);
+                if (sub_items.empty()) {
+                    entries.erase(entries.begin() + static_cast<std::ptrdiff_t>(*eidx));
+                }
+            } else {
+                entries.erase(entries.begin() + static_cast<std::ptrdiff_t>(*eidx));
+            }
+            ++room.m_deferred.m_revision;
+            broadcast_deferred(room);
+        } else if (type == msg::k_deferred_move) {
+            const std::string entry_id = r.string("entry", limits::k_max_id);
+            const auto to =
+                static_cast<size_t>(r.integer("index", 0, static_cast<int64_t>(limits::k_max_deferred_entries)));
+            const auto eidx = r.ok() ? deferred_index(room, entry_id) : std::nullopt;
+            if (!eidx) {
+                send_error(session.m_id, error_code::k_not_found, "deferred entry not found", seq);
+                return;
+            }
+            deferred_entry_t moved = std::move(entries[*eidx]);
+            entries.erase(entries.begin() + static_cast<std::ptrdiff_t>(*eidx));
+            const size_t target = std::min(to, entries.size());
+            entries.insert(entries.begin() + static_cast<std::ptrdiff_t>(target), std::move(moved));
+            ++room.m_deferred.m_revision;
+            broadcast_deferred(room);
+        } else if (type == msg::k_deferred_update) {
+            const std::string entry_id = r.string("entry", limits::k_max_id);
+            const double pos = r.number("pos", 0, limits::k_max_duration);
+            const auto eidx = r.ok() ? deferred_index(room, entry_id) : std::nullopt;
+            if (!r.ok()) {
+                send_error(session.m_id, error_code::k_bad_message, r.error(), seq);
+                return;
+            }
+            if (!eidx) {
+                send_error(session.m_id, error_code::k_not_found, "deferred entry not found", seq);
+                return;
+            }
+            if (entries[*eidx].m_kind != deferred_kind_t::video) {
+                send_error(session.m_id, error_code::k_bad_message, "position is only for deferred videos", seq);
+                return;
+            }
+            entries[*eidx].m_position = pos;
+            if (!entries[*eidx].m_items.empty()) {
+                const auto& item = entries[*eidx].m_items.front();
+                if (pos > 0.0) {
+                    set_progress(room, item.m_source, item.m_locator, pos, item.m_duration, false);
+                } else {
+                    erase_progress(room, item.m_source, item.m_locator, false);
+                }
+            }
+            ++room.m_deferred.m_revision;
+            broadcast_deferred(room);
+        } else if (type == msg::k_deferred_clear) {
+            entries.clear();
+            ++room.m_deferred.m_revision;
+            broadcast_deferred(room);
+        } else {
+            send_error(session.m_id, error_code::k_bad_message, "unknown deferred command", seq);
+        }
+    }
+
+    void on_progress_forget(session_t& session, room_t& room, member_rec_t& member, const json_t& j,
+                            std::optional<int64_t> seq) {
+        if (!can(member, &permissions_t::m_queue)) {
+            send_error(session.m_id, error_code::k_permission_denied, "no queue permission", seq);
+            return;
+        }
+        field_reader_t r(j);
+        const std::string source = r.string("source", limits::k_max_source);
+        const std::string locator = r.string("locator", limits::k_max_locator);
+        if (!r.ok() || source.empty() || locator.empty()) {
+            send_error(session.m_id, error_code::k_bad_message,
+                       r.ok() ? "empty source or locator" : r.error(), seq);
+            return;
+        }
+        erase_progress(room, source, locator, true);
     }
 
     bool is_finished(const room_t& room) const {
@@ -2207,9 +3048,7 @@ struct service_t::impl_t {
             const auto back = room.m_live_return;
             const media_item_t* previous = back ? find_item(room, back->m_item) : nullptr;
             if (previous) {
-                start_item(room, previous, back->m_playing);
-                room.m_playback.m_timeline.m_position = back->m_position;
-                broadcast_playback(room);
+                start_item(room, previous, back->m_playing, back->m_position);
             } else {
                 const size_t next = current_index ? std::min(*current_index, items.size()) : items.size();
                 start_item(room, next < items.size() ? &items[next] : nullptr, false);
@@ -2395,6 +3234,54 @@ void restore_queue(room_t& room, const persistent_state_t& saved) {
     pb.m_revision = 1;
 }
 
+void bump_prefixed_id(std::string_view id, std::string_view prefix, uint64_t& next_counter) {
+    if (id.size() <= prefix.size() || !id.starts_with(prefix)) {
+        return;
+    }
+    uint64_t n = 0;
+    const char* begin = id.data() + prefix.size();
+    const char* end = id.data() + id.size();
+    const auto [ptr, ec] = std::from_chars(begin, end, n);
+    if (ec == std::errc{} && ptr == end && n < (1ULL << 53)) {
+        next_counter = std::max(next_counter, n + 1);
+    }
+}
+
+void restore_deferred(room_t& room, const persistent_state_t& saved) {
+    room.m_deferred = saved.m_deferred;
+    if (!room.m_deferred.m_entries.empty()) {
+        room.m_deferred.m_revision = std::max<int64_t>(room.m_deferred.m_revision, 1);
+    }
+    for (const auto& entry : room.m_deferred.m_entries) {
+        bump_prefixed_id(entry.m_id, "d", room.m_next_deferred);
+        for (const auto& item : entry.m_items) {
+            bump_prefixed_id(item.m_id, "di", room.m_next_deferred_item);
+        }
+    }
+}
+
+void restore_progress(room_t& room, const persistent_state_t& saved) {
+    room.m_progress = saved.m_progress;
+    for (const auto& entry : room.m_deferred.m_entries) {
+        if (entry.m_kind != deferred_kind_t::video || entry.m_position <= 0.0 || entry.m_items.empty()) {
+            continue;
+        }
+        const auto& item = entry.m_items.front();
+        const bool exists = std::ranges::any_of(room.m_progress, [&](const watch_progress_t& p) {
+            return p.m_source == item.m_source && p.m_locator == item.m_locator;
+        });
+        if (!exists && room.m_progress.size() < limits::k_max_watch_progress) {
+            watch_progress_t wp;
+            wp.m_source = item.m_source;
+            wp.m_locator = item.m_locator;
+            wp.m_position = entry.m_position;
+            wp.m_duration = item.m_duration;
+            wp.m_updated_at = entry.m_added_at;
+            room.m_progress.push_back(std::move(wp));
+        }
+    }
+}
+
 } // namespace
 
 service_t::service_t(service_config_t config, crypto_t crypto)
@@ -2414,6 +3301,8 @@ service_t::service_t(service_config_t config, crypto_t crypto)
                 room.m_settings.m_name = fallback_name;
             }
             restore_queue(room, *saved);
+            restore_deferred(room, *saved);
+            restore_progress(room, *saved);
             room.m_streamers = saved->m_streamers;
         } else {
             room.m_settings.m_name = fallback_name;
@@ -2447,6 +3336,16 @@ json_t to_json(const persistent_state_t& state) {
             streamers.push_back(to_json(s));
         }
         j["streamers"] = std::move(streamers);
+    }
+    if (!state.m_deferred.m_entries.empty()) {
+        j["deferred"] = to_json(state.m_deferred);
+    }
+    if (!state.m_progress.empty()) {
+        json_t progress = json_t::array();
+        for (const auto& entry : state.m_progress) {
+            progress.push_back(to_json(entry));
+        }
+        j["progress"] = std::move(progress);
     }
     if (state.m_dynamic) {
         j["dynamic"] = true;
@@ -2519,6 +3418,48 @@ std::optional<persistent_state_t> parse_persistent_state(const json_t& value) {
         }
         if (valid) {
             state.m_streamers = std::move(loaded);
+        }
+    }
+    if (const auto it = value.find("deferred"); it != value.end()) {
+        if (auto deferred = parse_deferred_list(*it)) {
+            std::set<std::string> entry_ids;
+            std::set<std::string> item_ids;
+            const bool valid = std::ranges::all_of(deferred->m_entries, [&](const deferred_entry_t& entry) {
+                if (entry.m_id.empty() || !entry_ids.insert(entry.m_id).second) {
+                    return false;
+                }
+                return std::ranges::all_of(entry.m_items, [&](const media_item_t& item) {
+                    return !item.m_id.empty() && item_ids.insert(item.m_id).second && !is_live_item(item) &&
+                           !item.m_is_live;
+                });
+            });
+            if (valid) {
+                for (auto& entry : deferred->m_entries) {
+                    entry.m_added_by = sanitize_name(entry.m_added_by, "", limits::k_max_name);
+                    for (auto& item : entry.m_items) {
+                        item.m_added_by.clear();
+                    }
+                }
+                state.m_deferred = std::move(*deferred);
+            }
+        }
+    }
+    if (const auto it = value.find("progress"); it != value.end() && it->is_array() &&
+        it->size() <= limits::k_max_watch_progress) {
+        std::vector<watch_progress_t> loaded;
+        std::set<std::pair<std::string, std::string>> keys;
+        bool valid = true;
+        for (const auto& entry : *it) {
+            auto parsed = parse_watch_progress(entry);
+            if (!parsed || parsed->m_position <= 0.0 ||
+                !keys.emplace(parsed->m_source, parsed->m_locator).second) {
+                valid = false;
+                break;
+            }
+            loaded.push_back(std::move(*parsed));
+        }
+        if (valid) {
+            state.m_progress = std::move(loaded);
         }
     }
     state.m_dynamic = r.boolean("dynamic", false, false);

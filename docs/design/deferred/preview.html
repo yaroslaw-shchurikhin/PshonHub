@@ -1,0 +1,461 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PshonHub · «На потом» — макет</title>
+<style>
+@font-face{font-family:Inter;src:url(../../../assets/fonts/Inter-Regular.ttf)}@font-face{font-family:Inter;src:url(../../../assets/fonts/Inter-SemiBold.ttf);font-weight:600}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:#0b0b0b;color:#fff;font:14px/1.45 Inter,system-ui,sans-serif}
+main{max-width:1240px;margin:auto}h1,h2,h3,p{margin:0}
+.review{display:flex;flex-wrap:wrap;gap:10px 18px;margin:8px 0 14px;align-items:end}
+.review label{display:grid;gap:4px;color:#aaa;font-size:13px}
+.review select,.review button{min-height:32px;border:1px solid #333;border-radius:6px;background:#151515;color:inherit;padding:0 10px;font:inherit;cursor:pointer}
+.hint{margin-top:14px;display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:8px 20px;color:#aaa;font-size:13px}
+.hint b{color:#fff;font-weight:600}
+/* ---- приложение ---- */
+#app{--bg:#000;--panel:#151515;--raised:#222;--line:#333;--fg:#fff;--dim:#aaa;--accent:#f90;--ok:#3fb950;--err:#f04747;--warn:#ffc107;--overlay:rgb(0 0 0/.72);
+ position:relative;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:8px;overflow:hidden;min-width:0}
+#app.light{--bg:#f2f2f2;--panel:#fff;--raised:#e8e8e8;--line:#d6d6d6;--fg:#111;--dim:#666;--accent:#f28c00;--ok:#1a7f37;--err:#cf222e;--warn:#9a6700}
+#app button,#app input{font:inherit;color:inherit}
+#app button{min-height:36px;border:0;border-radius:6px;background:var(--raised);padding:0 12px;cursor:pointer;white-space:nowrap}
+#app button:hover:not(:disabled){box-shadow:inset 0 0 0 1px var(--dim)}
+#app button:disabled{opacity:.4;cursor:default}
+#app button:focus-visible,#app input:focus-visible{outline:2px solid var(--fg);outline-offset:1px}
+#app input[type=text]{min-height:36px;border:0;border-radius:6px;background:var(--raised);padding:0 10px;min-width:0;width:100%}
+svg.ico{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;flex:none;vertical-align:middle}
+.sm svg.ico,svg.ico.sm{width:16px;height:16px}
+#app .ib{width:36px;padding:0;display:inline-grid;place-items:center;flex:none}
+#app .ib.s{width:28px;min-height:28px}
+#app .quiet{background:transparent}
+#app .primary{background:var(--accent);color:#000;font-weight:600}
+#app .play{border-radius:50%;width:40px;height:40px;min-height:40px}.play svg{fill:currentColor}
+.row,.grp{display:flex;align-items:center;gap:8px;min-width:0}.fill{flex:1;min-width:0}
+.dim{color:var(--dim)}.small{font-size:13px}.tiny{font-size:12px}.semi{font-weight:600}.num{font-variant-numeric:tabular-nums;white-space:nowrap}
+.ell{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.bar{display:flex;justify-content:space-between;align-items:center;min-height:48px;padding:4px 16px;background:var(--panel);border-bottom:1px solid var(--line);gap:8px}
+.brand{font-size:18px;font-weight:600;white-space:nowrap}.brand b{color:#000;background:var(--accent);padding:0 4px;border-radius:4px;margin-left:2px}
+.dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--ok)}
+.ws{padding:16px;display:grid;grid-template-columns:minmax(0,1fr) clamp(300px,34%,380px);gap:16px;align-items:start}
+.frame{aspect-ratio:16/9;background:#000 url(../pshonhub-0.6/film-frame.jpg) center/cover no-repeat;border-radius:8px;position:relative;overflow:hidden}
+.frame.empty{background:#000;display:grid;place-items:center;color:#aaa;text-align:center;padding:16px}
+.seek{height:4px;margin:10px 0;background:var(--line);border-radius:4px}.seek b{display:block;height:100%;background:var(--accent);border-radius:4px}
+.transport{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+.side{background:var(--panel);border-radius:8px;min-width:0;display:flex;flex-direction:column;max-height:680px}
+.tabs{display:flex;gap:2px;padding:6px 8px;border-bottom:1px solid var(--line)}
+#app .tabs button{flex:1;background:transparent;display:grid;place-items:center;gap:2px;padding:4px 2px;font-size:12px;line-height:1.2;position:relative;min-width:0}
+#app .tabs button.on{box-shadow:inset 0 -2px var(--accent);font-weight:600}
+.body{padding:12px;display:flex;flex-direction:column;gap:10px;overflow:auto;min-height:0}
+/* сегмент «Очередь | На потом» */
+.seg{display:grid;grid-template-columns:1fr 1fr;background:var(--raised);border-radius:8px;padding:3px;gap:3px}
+#app .seg button{background:transparent;min-height:30px;display:flex;justify-content:center;align-items:center;gap:6px;font-size:13px;border-radius:6px}
+#app .seg button.on{background:var(--panel);font-weight:600;box-shadow:0 0 0 1px var(--line)}
+.cnt{font-size:12px;color:var(--dim);font-weight:400;font-variant-numeric:tabular-nums}
+/* цели переноса */
+.dragging-q [data-drop=deferred],.dragging-d [data-drop=queue]{outline:2px dashed var(--accent)!important;outline-offset:-2px}
+[data-drop].over{background:color-mix(in srgb,var(--accent) 18%,transparent)!important}
+/* строки */
+.list{display:flex;flex-direction:column}
+.it{display:grid;grid-template-columns:56px minmax(0,1fr) auto;gap:8px;align-items:center;min-height:56px;padding:4px 2px 4px 6px;border-radius:4px}
+.it+.it,.gh+.it,.it+.gh,.gh+.gh,.sub+.it,.sub+.gh{border-top:1px solid var(--line)}
+.it:hover,.sub:hover,.gh:hover{background:color-mix(in srgb,var(--raised) 60%,transparent)}
+.it.cur{background:var(--raised);box-shadow:inset 2px 0 var(--accent)}
+.it .acts,.sub .acts{display:flex;gap:2px;align-items:center}
+.th{width:56px;height:32px;border-radius:4px;position:relative;display:grid;place-items:center;color:rgb(255 255 255/.85);overflow:visible}
+.th.pl::before,.th.pl::after{content:"";position:absolute;left:4px;right:4px;height:3px;border-radius:3px 3px 0 0;background:inherit;filter:brightness(.6);top:-4px}
+.th.pl::after{left:8px;right:8px;top:-7px;filter:brightness(.4)}
+.th .n{position:absolute;right:2px;bottom:2px;background:rgb(0 0 0/.75);color:#fff;font-size:11px;line-height:14px;padding:0 3px;border-radius:3px;font-weight:600}
+.th .pr{position:absolute;left:0;right:0;bottom:0;height:3px;background:rgb(255 255 255/.25);border-radius:0 0 4px 4px;overflow:hidden}.th .pr b{display:block;height:100%;background:var(--accent)}
+.gh{display:flex;align-items:center;gap:6px;min-height:40px;padding:2px;border-radius:4px}
+.sub{display:grid;grid-template-columns:22px minmax(0,1fr) auto;gap:8px;align-items:center;min-height:40px;padding:2px 2px 2px 22px;border-radius:4px}
+.sub .ix{font-size:12px;color:var(--dim);text-align:right;font-variant-numeric:tabular-nums}
+.sub.cur{background:var(--raised);box-shadow:inset 2px 0 var(--accent)}
+.ingrp{padding-left:16px}
+.pill{display:inline-flex;align-items:center;gap:4px;font-size:12px;border-radius:4px;padding:0 5px;background:var(--raised);color:var(--fg)}
+.pill.acc{background:color-mix(in srgb,var(--accent) 22%,transparent)}
+.hdr{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.add{display:flex;gap:4px}
+#app .split{display:flex}#app .split>button:first-child{border-radius:6px 0 0 6px}#app .split>button:last-child{border-radius:0 6px 6px 0;width:24px;padding:0;border-left:1px solid var(--bg)}
+.note{border-left:2px solid var(--line);padding:2px 0 2px 8px;font-size:13px;color:var(--dim)}
+.empty-card{border:1px dashed var(--line);border-radius:8px;padding:16px;display:grid;gap:8px;justify-items:start}
+/* меню и уведомление */
+#menu{position:fixed;z-index:20;min-width:220px;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:4px;box-shadow:0 8px 24px rgb(0 0 0/.45);display:none}
+#menu.open{display:block}
+#app #menu button{display:flex;width:100%;align-items:center;gap:10px;background:transparent;min-height:32px;padding:0 10px;font-size:13px;text-align:left}
+#app #menu button:hover:not(:disabled){background:var(--raised);box-shadow:none}
+#menu hr{border:0;border-top:1px solid var(--line);margin:4px 0}
+#menu .cap{font-size:12px;color:var(--dim);padding:4px 10px 2px}
+#toast{position:absolute;left:50%;bottom:16px;transform:translateX(-50%);width:min(360px,calc(100% - 24px));background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 8px 8px 12px;display:none;align-items:center;gap:8px;box-shadow:0 8px 24px rgb(0 0 0/.45);z-index:15}
+#toast.open{display:flex}
+@media(max-width:820px){.ws{grid-template-columns:1fr}.side{max-height:none}}
+</style>
+<main>
+<h1 style="font-size:20px">PshonHub · «На потом» (общий список комнаты)</h1>
+<div class="review">
+ <label>Мои права<select id="o-perm"><option value="edit">Могу менять очередь</option><option value="view">Только смотрю</option></select></label>
+ <label>Тема<select id="o-theme"><option value="dark">Тёмная</option><option value="light">Светлая</option></select></label>
+ <button id="o-reset" type="button">Сбросить данные</button>
+</div>
+<div id="app"></div>
+<div class="hint">
+ <div><b>Отложить</b> — «⋯» у видео или плейлиста в очереди, перетащить строку на «На потом», или добавить ссылку через стрелку у «+».</div>
+ <div><b>Вернуть</b> — кнопка со списком у записи (в конец очереди), «⋯» → «Следующим» / «Включить сейчас», или перетащить на «Очередь».</div>
+ <div><b>Плейлисты</b> — раскройте «MIT 6.006»: можно взять одну лекцию, остальное останется отложенным.</div>
+ <div><b>Текущее видео</b> — «⋯» у играющего → «На потом с 12:30»: позиция запомнится. Нажмите «Следующее», пока очередь не кончится.</div>
+</div>
+</main>
+<script>
+const $=s=>document.querySelector(s);
+const app=$('#app');
+const P={
+ 'list-video':'<path d="M12 12H3"/><path d="M16 6H3"/><path d="M12 18H3"/><path d="m16 12 5 3-5 3v-6Z"/>',
+ search:'<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
+ history:'<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/>',
+ users:'<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
+ bookmark:'<path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/>',
+ 'bookmark-plus':'<path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/><line x1="12" x2="12" y1="7" y2="13"/><line x1="15" x2="9" y1="10" y2="10"/>',
+ 'list-plus':'<path d="M11 12H3"/><path d="M16 6H3"/><path d="M16 18H3"/><path d="M18 9v6"/><path d="M21 12h-6"/>',
+ 'list-start':'<path d="M16 12H3"/><path d="M16 18H3"/><path d="M10 6H3"/><path d="M21 18V8a2 2 0 0 0-2-2h-5"/><path d="m16 8-2-2 2-2"/>',
+ 'arrow-up':'<path d="m5 12 7-7 7 7"/><path d="M12 19V5"/>',
+ trash:'<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>',
+ 'chevron-down':'<path d="m6 9 6 6 6-6"/>','chevron-right':'<path d="m9 18 6-6-6-6"/>',
+ play:'<polygon points="6 3 20 12 6 21 6 3"/>',pause:'<rect x="14" y="4" width="4" height="16" rx="1"/><rect x="6" y="4" width="4" height="16" rx="1"/>',
+ 'skip-forward':'<polygon points="5 4 15 12 5 20 5 4"/><line x1="19" x2="19" y1="5" y2="19"/>',
+ ellipsis:'<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>',
+ x:'<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',plus:'<path d="M5 12h14"/><path d="M12 5v14"/>',
+ shuffle:'<path d="m18 14 4 4-4 4"/><path d="m18 2 4 4-4 4"/><path d="M2 18h1.973a4 4 0 0 0 3.3-1.7l5.454-8.6a4 4 0 0 1 3.3-1.7H22"/><path d="M2 6h1.972a4 4 0 0 1 3.6 2.2"/><path d="M22 18h-6.041a4 4 0 0 1-3.3-1.8l-.359-.45"/>',
+ repeat:'<path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/>',
+ volume:'<path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"/><path d="M16 9a5 5 0 0 1 0 6"/>',
+ maximize:'<path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/>',
+ settings:'<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/>',
+ 'log-out':'<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/>',
+ 'link-2':'<path d="M9 17H7A5 5 0 0 1 7 7h2"/><path d="M15 7h2a5 5 0 1 1 0 10h-2"/><line x1="8" x2="16" y1="12" y2="12"/>',
+ 'rotate-ccw':'<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>'
+};
+const ico=(n,c='')=>'<svg class="ico '+c+'" viewBox="0 0 24 24" aria-hidden="true">'+P[n]+'</svg>';
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const fmt=s=>{s=Math.round(s);const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;return (h?h+':'+String(m).padStart(2,'0'):m)+':'+String(x).padStart(2,'0');};
+const fmtLong=s=>{const h=Math.floor(s/3600),m=Math.round(s%3600/60);return h?h+' ч '+m+' мин':m+' мин';};
+const plural=(n,a,b,c)=>{const m=n%10,h=n%100;return n+' '+(m===1&&h!==11?a:m>=2&&m<=4&&(h<10||h>=20)?b:c);};
+const hue=id=>{let h=0;for(const ch of String(id))h=(h*31+ch.charCodeAt(0))%360;return h;};
+const thumb=(id,o={})=>'<span class="th'+(o.pl?' pl':'')+'" style="background:linear-gradient(135deg,hsl('+hue(id)+' 55% 38%),hsl('+(hue(id)+50)%360+' 60% 22%))">'+ico(o.pl?'list-video':'play','sm')+(o.n?'<span class="n">'+o.n+'</span>':'')+(o.pr!=null?'<span class="pr"><b style="width:'+o.pr+'%"></b></span>':'')+'</span>';
+let uid=100;const nid=p=>p+(uid++);
+
+// ---------- данные ----------
+const ME='Саша';
+function seed(){
+ const mit=['Введение и задача поиска пика','Модели вычислений','Сортировка вставками и слиянием','Кучи и пирамидальная сортировка','Деревья двоичного поиска','АВЛ-деревья','Сортировка подсчётом','Хеширование с цепочками','Открытая адресация','Поиск в ширину','Поиск в глубину','Кратчайшие пути','Алгоритм Дейкстры','Беллман — Форд','Динамическое программирование I','Динамическое программирование II','Динамическое программирование III','Динамическое программирование IV','Теория сложности','Числовые алгоритмы','Ньютон и квадратные корни','Геометрия','Сжатие','Итоги курса']
+  .map((t,i)=>({id:'mit'+i,title:'Лекция '+(i+1)+'. '+t,dur:2900+((i*397)%700)}));
+ return {
+  queue:[
+   {id:'q1',title:'Как устроен JPEG',ch:'Reducible',dur:1122,by:'Марина'},
+   {id:'q2',title:'Чёрные дыры',ch:'Kurzgesagt',dur:612,g:'kz',gt:'Kurzgesagt — Космос',by:ME},
+   {id:'q3',title:'Что, если Солнце исчезнет?',ch:'Kurzgesagt',dur:540,g:'kz',gt:'Kurzgesagt — Космос',by:ME},
+   {id:'q4',title:'Самая большая звезда во Вселенной',ch:'Kurzgesagt',dur:588,g:'kz',gt:'Kurzgesagt — Космос',by:ME},
+   {id:'q5',title:'Sintel',ch:'Blender Foundation',dur:888,by:'Марина'}],
+  cur:'q1',pos:750,
+  deferred:[
+   {id:'d1',kind:'video',title:'Big Buck Bunny',ch:'Blender Foundation',dur:634,by:'Марина',ago:'2 дня назад'},
+   {id:'d2',kind:'playlist',gid:'mit',title:'MIT 6.006 · Введение в алгоритмы',ch:'MIT OpenCourseWare',items:mit.slice(3),total:24,by:ME,ago:'неделю назад'},
+   {id:'d3',kind:'video',title:'Tears of Steel',ch:'Blender Foundation',dur:734,by:ME,ago:'вчера',pos:301},
+   {id:'d4',kind:'video',title:'Как работает GPS — полный разбор',ch:'Branch Education',dur:1490,by:'Олег',ago:'3 недели назад'},
+   {id:'d5',kind:'playlist',gid:'dune',title:'Дюна: разбор книги',ch:'Книжный клуб',items:[1,2,3,4,5].map(i=>({id:'dn'+i,title:'Часть '+i,dur:1500+i*130})),total:5,by:'Марина',ago:'месяц назад'}],
+  history:[
+   {id:'h1',title:'Elephants Dream',ch:'Blender Foundation',dur:654},
+   {id:'h2',title:'Почему небо синее',ch:'Veritasium',dur:741},
+   {id:'h3',title:'История Unix за 20 минут',ch:'Computerphile',dur:1206}],
+  open:{}
+ };
+}
+let S=seed();
+const ui={tab:'queue',view:'queue',menu:null,undo:null,toastTimer:0,filter:''};
+const O={perm:'edit',theme:'dark'};
+const results=[
+ {id:'r1',title:'Как работают нейросети — полный курс',ch:'3Blue1Brown',dur:1150,kind:'playlist',n:7},
+ {id:'r2',title:'Космос за 10 минут',ch:'Kurzgesagt',dur:603},
+ {id:'r3',title:'Docker для начинающих',ch:'TechWorld',dur:3800},
+ {id:'r4',title:'Тайна Тунгусского метеорита',ch:'Научпоп',dur:1320}];
+
+const canEdit=()=>O.perm==='edit';
+const vidCount=e=>e.kind==='playlist'?e.items.length:1;
+const entryDur=e=>e.kind==='playlist'?e.items.reduce((a,b)=>a+b.dur,0):e.dur;
+const curIdx=()=>S.queue.findIndex(q=>q.id===S.cur);
+const byLine=e=>(e.by===ME?'вы':e.by)+' · '+e.ago;
+
+// ---------- действия ----------
+function snap(){return JSON.stringify(S);}
+function act(label,fn){
+ const before=snap();const r=fn();if(r===false)return;
+ ui.undo=before;render();toast(label,true);
+}
+function insertQueue(items,mode){
+ const ci=curIdx();
+ if(mode==='end'||ci<0){S.queue.push(...items);}
+ else{
+  let at=ci+1;const g=S.queue[ci].g;
+  // «Следующим» не разрывает блок плейлиста, который сейчас играет
+  if(g&&!items.some(i=>i.g===g)){while(at<S.queue.length&&S.queue[at].g===g)at++;}
+  S.queue.splice(at,0,...items);
+ }
+ if(mode==='play'&&S.cur){
+  // в макете просмотренное уходит в историю, чтобы очередь оставалась «на сегодня»
+  const old=S.queue.find(q=>q.id===S.cur);S.queue=S.queue.filter(q=>q!==old);
+  S.history.unshift({id:nid('h'),title:old.title,ch:old.ch,dur:old.dur});
+ }
+ if(mode==='play'||!S.cur){S.cur=items[0].id;S.pos=items[0].resume||0;}
+}
+function entryToItems(e){
+ if(e.kind==='playlist')return e.items.map(i=>({id:nid('q'),title:i.title,ch:e.ch,dur:i.dur,g:e.gid,gt:e.title,by:e.by}));
+ return [{id:nid('q'),title:e.title,ch:e.ch,dur:e.dur,by:e.by,resume:e.pos}];
+}
+function advance(){
+ const ci=curIdx();if(ci<0)return;
+ const done=S.queue[ci];S.queue.splice(ci,1);
+ S.history.unshift({id:nid('h'),title:done.title,ch:done.ch,dur:done.dur});
+ const nx=S.queue[ci];S.cur=nx?nx.id:null;S.pos=nx?(nx.resume||0):0;
+}
+function deferQueueItems(ids,asPlaylist){
+ const items=S.queue.filter(q=>ids.includes(q.id));if(!items.length)return;
+ const wasCur=ids.includes(S.cur);
+ let entry;
+ if(asPlaylist){
+  const f=items[0];
+  const exist=S.deferred.find(d=>d.kind==='playlist'&&d.gid===f.g);
+  if(exist){exist.items.push(...items.map(i=>({id:nid('i'),title:i.title,dur:i.dur})));S.deferred=[exist,...S.deferred.filter(d=>d!==exist)];}
+  else{entry={id:nid('d'),kind:'playlist',gid:f.g,title:f.gt,ch:f.ch,items:items.map(i=>({id:nid('i'),title:i.title,dur:i.dur})),total:items.length,by:ME,ago:'только что'};}
+ }else{
+  const i=items[0];entry={id:nid('d'),kind:'video',title:i.title,ch:i.ch,dur:i.dur,by:ME,ago:'только что',pos:i.id===S.cur&&S.pos>30?S.pos:undefined};
+ }
+ if(entry)S.deferred.unshift(entry);
+ if(wasCur){
+  const ci=curIdx();let nx=null;
+  for(let k=ci+1;k<S.queue.length;k++){if(!ids.includes(S.queue[k].id)){nx=S.queue[k];break;}}
+  S.cur=nx?nx.id:null;S.pos=nx?(nx.resume||0):0;
+ }
+ S.queue=S.queue.filter(q=>!ids.includes(q.id));
+}
+const modeLabel={end:'в конец очереди',next:'следующим',play:'и включено'};
+const C={
+ skip(){act('Следующее видео',()=>{if(!S.cur)return false;advance();});},
+ 'q.play'(id){act('Включено',()=>{S.cur=id;S.pos=S.queue.find(q=>q.id===id).resume||0;});},
+ 'q.next'(id){act('Будет следующим',()=>{const it=S.queue.find(q=>q.id===id);S.queue=S.queue.filter(q=>q!==it);insertQueue([it],'next');});},
+ 'q.defer'(id){const it=S.queue.find(q=>q.id===id);const p=id===S.cur&&S.pos>30;
+  act('«'+it.title+'» — на потом'+(p?' с '+fmt(S.pos):''),()=>deferQueueItems([id],false));},
+ 'q.remove'(id){act('Удалено из очереди',()=>{if(id===S.cur){advance();S.history.shift();}else S.queue=S.queue.filter(q=>q.id!==id);});},
+ 'g.defer'(gid){const ci=curIdx();const inG=S.queue.filter(q=>q.g===gid);const curIn=inG.some(q=>q.id===S.cur);
+  const ids=(curIn?inG.filter(q=>S.queue.indexOf(q)>ci):inG).map(q=>q.id);
+  act('Плейлист отложен · '+plural(ids.length,'видео','видео','видео'),()=>{if(!ids.length)return false;deferQueueItems(ids,true);});},
+ 'g.remove'(gid){act('Плейлист удалён из очереди',()=>{if(S.queue.find(q=>q.id===S.cur)?.g===gid){S.cur=null;}S.queue=S.queue.filter(q=>q.g!==gid);if(!S.cur&&S.queue[0]){S.cur=S.queue[0].id;S.pos=0;}});},
+ 'd.take'(id,mode){const e=S.deferred.find(d=>d.id===id);
+  act((e.kind==='playlist'?'Плейлист':'Видео')+' добавлено '+modeLabel[mode],()=>{S.deferred=S.deferred.filter(d=>d!==e);insertQueue(entryToItems(e),mode);});},
+ 'd.takeItem'(id,iid,mode){const e=S.deferred.find(d=>d.id===id);const it=e.items.find(i=>i.id===iid);
+  act('«'+it.title+'» добавлено '+modeLabel[mode]+' · в плейлисте осталось '+(e.items.length-1),()=>{
+   e.items=e.items.filter(i=>i!==it);if(!e.items.length)S.deferred=S.deferred.filter(d=>d!==e);
+   insertQueue([{id:nid('q'),title:it.title,ch:e.ch,dur:it.dur,g:e.gid,gt:e.title,by:e.by}],mode);});},
+ 'd.remove'(id){act('Удалено из «На потом»',()=>{S.deferred=S.deferred.filter(d=>d.id!==id);});},
+ 'd.removeItem'(id,iid){act('Видео удалено из плейлиста',()=>{const e=S.deferred.find(d=>d.id===id);e.items=e.items.filter(i=>i.id!==iid);if(!e.items.length)S.deferred=S.deferred.filter(d=>d!==e);});},
+ 'd.top'(id){act('Поднято наверх',()=>{const e=S.deferred.find(d=>d.id===id);S.deferred=[e,...S.deferred.filter(d=>d!==e)];});},
+ 'd.forget'(id){act('Позиция сброшена',()=>{S.deferred.find(d=>d.id===id).pos=undefined;});},
+ 'd.clear'(){act('Список «На потом» очищен',()=>{S.deferred=[];});},
+ 'r.add'(rid,mode){const r=results.find(x=>x.id===rid);act(mode==='defer'?'«'+r.title+'» — на потом':'Добавлено '+modeLabel[mode],()=>addNew(r,mode));},
+ 'h.add'(hid,mode){const h=S.history.find(x=>x.id===hid);act(mode==='defer'?'«'+h.title+'» — на потом':'Снова в очереди',()=>addNew(h,mode));},
+ 'url.add'(mode){const inp=$('#url');const v=(inp&&inp.value.trim())||'https://youtu.be/dQw4w9WgXcQ';const pl=/list=/.test(v);
+  const r={id:nid('u'),title:pl?'Новый плейлист':'Видео по ссылке',ch:v.replace(/^https?:\/\//,'').slice(0,28),dur:420,kind:pl?'playlist':'video',n:6};
+  act(mode==='defer'?'Ссылка отложена на потом':'Добавлено '+modeLabel[mode],()=>{addNew(r,mode);if(inp)inp.value='';});},
+ toggle(id){S.open[id]=id.startsWith('qg:')?S.open[id]===false:!S.open[id];render();},
+ view(v){ui.view=v;ui.tab='queue';render();},
+ tab(t){ui.tab=t;render();},
+ undo(){if(ui.undo){S=JSON.parse(ui.undo);ui.undo=null;hideToast();render();}}
+};
+function addNew(r,mode){
+ const pl=r.kind==='playlist';const gid=nid('g');
+ const items=pl?Array.from({length:r.n||5},(_,i)=>({id:nid('i'),title:r.title.split(' —')[0]+' · часть '+(i+1),dur:Math.round(r.dur/(r.n||5))+60*i})):null;
+ if(mode==='defer'){
+  if(S.deferred.some(d=>d.title===r.title)){toast('Уже есть в «На потом»',false);return false;}
+  S.deferred.unshift(pl?{id:nid('d'),kind:'playlist',gid,title:r.title,ch:r.ch,items,total:items.length,by:ME,ago:'только что'}:{id:nid('d'),kind:'video',title:r.title,ch:r.ch,dur:r.dur,by:ME,ago:'только что'});
+ }else{
+  insertQueue(pl?items.map(i=>({id:nid('q'),title:i.title,ch:r.ch,dur:i.dur,g:gid,gt:r.title,by:ME})):[{id:nid('q'),title:r.title,ch:r.ch,dur:r.dur,by:ME}],mode);
+ }
+}
+
+// ---------- меню ----------
+const M=(label,icon,cmd,args=[],dis=false)=>({label,icon,cmd,args,dis});
+function menuFor(kind,id,extra){
+ const dis=!canEdit();
+ if(kind==='q'){const cur=id===S.cur;const p=cur&&S.pos>30;
+  return [...(cur?[]:[M('Включить сейчас','play','q.play',[id],dis),M('Следующим','list-start','q.next',[id],dis)]),
+   M(p?'На потом с '+fmt(S.pos):'На потом','bookmark-plus','q.defer',[id],dis),'-',M('Удалить из очереди','trash','q.remove',[id],dis)];}
+ if(kind==='g'){const inG=S.queue.filter(x=>x.g===id);const curIn=inG.some(x=>x.id===S.cur);const rest=curIn?inG.filter(x=>S.queue.indexOf(x)>curIdx()).length:inG.length;
+  return [M(curIn?'Отложить оставшееся ('+rest+')':'Отложить весь плейлист','bookmark-plus','g.defer',[id],dis||!rest),'-',M('Удалить плейлист из очереди','trash','g.remove',[id],dis)];}
+ if(kind==='d'){const e=S.deferred.find(x=>x.id===id);
+  return [{cap:e.kind==='playlist'?'Весь плейлист · '+plural(e.items.length,'видео','видео','видео'):'Взять в очередь'+(e.pos?' · продолжим с '+fmt(e.pos):'')},
+   M('Включить сейчас','play','d.take',[id,'play'],dis),M('Следующим','list-start','d.take',[id,'next'],dis),M('В конец очереди','list-plus','d.take',[id,'end'],dis),'-',
+   M('Поднять наверх','arrow-up','d.top',[id],dis||S.deferred[0]===e),...(e.pos?[M('Забыть позицию '+fmt(e.pos),'rotate-ccw','d.forget',[id],dis)]:[]),M('Удалить из «На потом»','trash','d.remove',[id],dis)];}
+ if(kind==='di'){return [M('Включить сейчас','play','d.takeItem',[id,extra,'play'],dis),M('Следующим','list-start','d.takeItem',[id,extra,'next'],dis),M('В конец очереди','list-plus','d.takeItem',[id,extra,'end'],dis),'-',M('Удалить из плейлиста','trash','d.removeItem',[id,extra],dis)];}
+ if(kind==='r'){return [M('В конец очереди','list-plus','r.add',[id,'end'],dis),M('Следующим','list-start','r.add',[id,'next'],dis),M('Включить сейчас','play','r.add',[id,'play'],dis),'-',M('На потом','bookmark-plus','r.add',[id,'defer'],dis)];}
+ if(kind==='h'){return [M('Снова в очередь','list-plus','h.add',[id,'end'],dis),M('На потом','bookmark-plus','h.add',[id,'defer'],dis)];}
+ if(kind==='url'){return [M('В конец очереди','list-plus','url.add',['end'],dis),M('Следующим','list-start','url.add',['next'],dis),M('Включить сейчас','play','url.add',['play'],dis),'-',M('На потом','bookmark-plus','url.add',['defer'],dis)];}
+ if(kind==='dl'){return [M('Очистить «На потом»','trash','d.clear',[],dis||!S.deferred.length)];}
+ return [];
+}
+function openMenu(btn,items){
+ const m=$('#menu');ui.menu=items;
+ m.innerHTML=items.map((it,i)=>it==='-'?'<hr>':it.cap?'<div class="cap">'+esc(it.cap)+'</div>':'<button type="button" data-mi="'+i+'" '+(it.dis?'disabled':'')+'>'+ico(it.icon,'sm')+esc(it.label)+'</button>').join('');
+ m.classList.add('open');
+ const r=btn.getBoundingClientRect(),mw=m.offsetWidth,mh=m.offsetHeight;
+ let x=Math.min(r.right-mw,innerWidth-mw-8);x=Math.max(8,x);
+ let y=r.bottom+4;if(y+mh>innerHeight-8)y=Math.max(8,r.top-mh-4);
+ m.style.left=x+'px';m.style.top=y+'px';
+}
+function closeMenu(){$('#menu')?.classList.remove('open');ui.menu=null;}
+function toast(text,undo){
+ const t=$('#toast');t.innerHTML='<span class="fill small">'+esc(text)+'</span>'+(undo?'<button type="button" data-cmd="undo" class="quiet semi" style="color:var(--accent)">Отменить</button>':'')+'<button type="button" class="ib s quiet" data-cmd="hideToast" aria-label="Закрыть">'+ico('x','sm')+'</button>';
+ t.classList.add('open');clearTimeout(ui.toastTimer);ui.toastTimer=setTimeout(hideToast,5000);
+}
+function hideToast(){$('#toast')?.classList.remove('open');}
+
+// ---------- отрисовка ----------
+const B=(icon,label,attrs='',cls='')=>'<button type="button" class="ib quiet '+cls+'" title="'+esc(label)+'" aria-label="'+esc(label)+'" '+attrs+'>'+ico(icon)+'</button>';
+const BS=(icon,label,attrs='',cls='')=>'<button type="button" class="ib s quiet sm '+cls+'" title="'+esc(label)+'" aria-label="'+esc(label)+'" '+attrs+'>'+ico(icon)+'</button>';
+function player(){
+ const cur=S.queue.find(q=>q.id===S.cur);
+ if(!cur)return '<div class="frame empty"><div><div class="semi" style="color:#fff;font-size:16px">Ничего не играет</div><div class="small">Добавьте видео в очередь'+(S.deferred.length?' или возьмите из «На потом»':'')+'</div></div></div><div class="seek"><b style="width:0"></b></div><div class="transport">'+B('play','Воспроизвести','disabled','primary play')+B('skip-forward','Следующее','disabled')+'</div>';
+ const pct=Math.min(100,S.pos/cur.dur*100);
+ return '<div class="frame"></div><div class="seek"><b style="width:'+pct+'%"></b></div><div class="transport">'+B('pause','Пауза','','primary play')+B('rotate-ccw','Назад 10 с')+B('skip-forward','Следующее','data-cmd="skip"')+B('volume','Звук')+'<span class="small num" style="margin-left:6px">'+fmt(S.pos)+' / '+fmt(cur.dur)+'</span><span class="fill"></span>'+B('maximize','На весь экран')+'</div>'+
+ '<div style="margin-top:8px"><h3 class="ell" style="font-size:16px">'+esc(cur.title)+'</h3><div class="small dim ell">'+esc(cur.ch)+(cur.gt?' · '+esc(cur.gt):'')+(cur.resume?' · продолжили с '+fmt(cur.resume):'')+'</div></div>';
+}
+function seg(){
+ const n=S.queue.length,d=S.deferred.length;
+ return '<div class="seg" role="tablist"><button type="button" role="tab" data-cmd="view" data-a="queue" data-drop="queue" class="'+(ui.view==='queue'?'on':'')+'">Очередь <span class="cnt">'+n+'</span></button>'+
+  '<button type="button" role="tab" data-cmd="view" data-a="deferred" data-drop="deferred" class="'+(ui.view==='deferred'?'on':'')+'">'+ico('bookmark','sm')+'На потом <span class="cnt">'+d+'</span></button></div>';
+}
+function addRow(def){
+ const can=canEdit();
+ return '<div class="add"><input id="url" type="text" placeholder="'+(def?'Ссылка — отложить на потом':'Вставьте ссылку на видео')+'" '+(can?'':'disabled')+'>'+
+  '<div class="split"><button type="button" class="ib" title="'+(def?'На потом':'В очередь')+'" data-cmd="url.add" data-a="'+(def?'defer':'end')+'" '+(can?'':'disabled')+'>'+ico(def?'bookmark-plus':'plus')+'</button>'+
+  '<button type="button" title="Куда добавить" data-menu="url" '+(can?'':'disabled')+'>'+ico('chevron-down','sm')+'</button></div></div>';
+}
+function queueView(){
+ let h=addRow(false);
+ const total=S.queue.reduce((a,b)=>a+b.dur,0);
+ h+='<div class="hdr"><span class="small dim">'+plural(S.queue.length,'видео','видео','видео')+(S.queue.length?' · '+fmtLong(total):'')+'</span><div class="grp">'+BS('shuffle','Перемешать')+BS('repeat','Повтор')+'</div></div>';
+ if(!S.queue.length){
+  h+='<div class="empty-card"><div class="semi">Очередь пуста</div>'+(S.deferred.length?
+   '<div class="small dim">В «На потом» '+plural(S.deferred.length,'запись','записи','записей')+'. Следующей будет «'+esc(S.deferred[0].title)+'».</div><div class="grp"><button type="button" class="primary" data-cmd="d.take" data-a="'+S.deferred[0].id+'" data-b="play" '+(canEdit()?'':'disabled')+'>Включить её</button><button type="button" data-cmd="view" data-a="deferred">Открыть «На потом»</button></div>'
+   :'<div class="small dim">Вставьте ссылку или найдите видео в поиске.</div>')+'</div>';
+  return h;
+ }
+ h+='<div class="list">';
+ for(let i=0;i<S.queue.length;i++){
+  const it=S.queue[i];
+  if(it.g){
+   const grp=[];while(i<S.queue.length&&S.queue[i].g===it.g){grp.push(S.queue[i]);i++;}i--;
+   const k='qg:'+it.g;const open=S.open[k]!==false;const curIn=grp.some(x=>x.id===S.cur);
+   h+='<div class="gh" draggable="'+canEdit()+'" data-drag="g:'+it.g+'">'+BS(open?'chevron-down':'chevron-right',open?'Свернуть':'Развернуть','data-cmd="toggle" data-a="'+k+'"')+
+    '<div class="fill"><div class="ell semi small">'+esc(it.gt)+'</div><div class="tiny dim">Плейлист · '+plural(grp.length,'видео','видео','видео')+(curIn?' · играет':'')+'</div></div>'+BS('ellipsis','Действия с плейлистом','data-menu="g" data-id="'+it.g+'"')+'</div>';
+   if(open)h+='<div class="ingrp">'+grp.map(row).join('')+'</div>';
+  }else h+=row(it);
+ }
+ return h+'</div>';
+ function row(it){
+  const cur=it.id===S.cur;
+  return '<div class="it'+(cur?' cur':'')+'" draggable="'+canEdit()+'" data-drag="q:'+it.id+'">'+thumb(it.title,{pr:cur?S.pos/it.dur*100:(it.resume?it.resume/it.dur*100:null)})+
+   '<div><div class="ell small semi" title="'+esc(it.title)+'">'+esc(it.title)+'</div><div class="ell tiny dim">'+(cur?'<span style="color:var(--accent)">Сейчас играет</span> · ':'')+esc(it.ch)+' · '+fmt(it.dur)+'</div></div>'+
+   '<div class="acts">'+BS('ellipsis','Действия с видео','data-menu="q" data-id="'+it.id+'"')+'</div></div>';
+ }
+}
+function deferredView(){
+ let h=addRow(true);
+ const vids=S.deferred.reduce((a,e)=>a+vidCount(e),0),dur=S.deferred.reduce((a,e)=>a+entryDur(e),0);
+ h+='<div class="hdr"><span class="small dim">'+(S.deferred.length?plural(vids,'видео','видео','видео')+' · '+fmtLong(dur):'Пусто')+'</span><div class="grp"><span class="pill">Общий список комнаты</span>'+BS('ellipsis','Действия со списком','data-menu="dl"')+'</div></div>';
+ if(!canEdit())h+='<div class="note">Только просмотр: менять список могут участники с правом «Очередь».</div>';
+ if(S.deferred.length>4)h+='<input id="flt" type="text" placeholder="Найти в «На потом»" value="'+esc(ui.filter)+'">';
+ if(!S.deferred.length)return h+'<div class="empty-card"><div class="semi">Здесь пока пусто</div><div class="small dim">Отложите видео или плейлист из очереди, поиска или истории — оно не будет мешать в очереди и дождётся своего вечера.</div></div>';
+ const f=ui.filter.toLowerCase();
+ const list=S.deferred.filter(e=>!f||e.title.toLowerCase().includes(f)||e.ch.toLowerCase().includes(f)||(e.items||[]).some(i=>i.title.toLowerCase().includes(f)));
+ h+='<div class="list">';
+ for(const e of list){
+  const pl=e.kind==='playlist';const k='d:'+e.id;const open=!!S.open[k]||(f&&pl);
+  const sub=pl?'Плейлист · '+(e.items.length<e.total?'осталось '+e.items.length+' из '+e.total:plural(e.items.length,'видео','видео','видео'))+' · '+fmtLong(entryDur(e))
+   :esc(e.ch)+' · '+fmt(e.dur);
+  h+='<div class="it" draggable="'+canEdit()+'" data-drag="d:'+e.id+'">'+
+   '<span style="position:relative">'+thumb(e.title,{pl,n:pl?e.items.length:null,pr:e.pos?e.pos/e.dur*100:null})+'</span>'+
+   '<div><div class="ell small semi" title="'+esc(e.title)+'">'+esc(e.title)+'</div><div class="ell tiny dim">'+sub+'</div>'+
+   '<div class="ell tiny dim">'+(e.pos?'<span class="pill acc">с '+fmt(e.pos)+'</span> ':'')+esc(byLine(e))+'</div></div>'+
+   '<div class="acts">'+(pl?BS(open?'chevron-down':'chevron-right',open?'Свернуть':'Показать видео','data-cmd="toggle" data-a="'+k+'"'):'')+
+   BS('list-plus',pl?'Весь плейлист в конец очереди':'В конец очереди','data-cmd="d.take" data-a="'+e.id+'" data-b="end" '+(canEdit()?'':'disabled'))+BS('ellipsis','Ещё','data-menu="d" data-id="'+e.id+'"')+'</div></div>';
+  if(pl&&open){
+   const off=e.total-e.items.length;
+   e.items.forEach((it,j)=>{if(f&&!it.title.toLowerCase().includes(f)&&!e.title.toLowerCase().includes(f))return;
+    h+='<div class="sub"><span class="ix">'+(off+j+1)+'</span><div class="ell small" title="'+esc(it.title)+'">'+esc(it.title)+' <span class="tiny dim">· '+fmt(it.dur)+'</span></div><div class="acts">'+
+    BS('list-plus','Только это видео — в конец очереди','data-cmd="d.takeItem" data-a="'+e.id+'" data-b="'+it.id+'" data-c="end" '+(canEdit()?'':'disabled'))+BS('ellipsis','Ещё','data-menu="di" data-id="'+e.id+'" data-x="'+it.id+'"')+'</div></div>';});
+  }
+ }
+ return h+'</div>';
+}
+function searchView(){
+ return '<input type="text" placeholder="Название или автор" value="космос, курсы…">'+'<div class="list">'+results.map(r=>'<div class="it">'+thumb(r.title,{pl:r.kind==='playlist',n:r.n})+
+  '<div><div class="ell small semi">'+esc(r.title)+'</div><div class="ell tiny dim">'+esc(r.ch)+' · '+(r.kind==='playlist'?'плейлист · '+r.n+' видео':fmt(r.dur))+'</div></div><div class="acts">'+
+  BS('plus','В конец очереди','data-cmd="r.add" data-a="'+r.id+'" data-b="end" '+(canEdit()?'':'disabled'))+BS('bookmark-plus','На потом','data-cmd="r.add" data-a="'+r.id+'" data-b="defer" '+(canEdit()?'':'disabled'))+BS('ellipsis','Ещё','data-menu="r" data-id="'+r.id+'"')+'</div></div>').join('')+'</div>';
+}
+function historyView(){
+ return '<div class="small dim">Уже смотрели в этой комнате</div><div class="list">'+S.history.map(r=>'<div class="it">'+thumb(r.title)+
+  '<div><div class="ell small semi">'+esc(r.title)+'</div><div class="ell tiny dim">'+esc(r.ch)+' · '+fmt(r.dur)+'</div></div><div class="acts">'+BS('ellipsis','Ещё','data-menu="h" data-id="'+r.id+'"')+'</div></div>').join('')+'</div>';
+}
+function membersView(){return '<div class="small dim">Участники · 3</div><div>Саша (вы)'+(O.perm==='edit'?' · очередь':' · только просмотр')+'</div><div>Марина · владелец</div><div>Олег</div>';}
+function side(){
+ const tabs=[['queue','list-video','Очередь'],['search','search','Поиск'],['history','history','История'],['members','users','Участники']];
+ let body;
+ if(ui.tab==='queue')body=seg()+(ui.view==='deferred'?deferredView():queueView());
+ else if(ui.tab==='search')body=searchView();
+ else if(ui.tab==='history')body=historyView();
+ else body=membersView();
+ return '<aside class="side"><nav class="tabs">'+tabs.map(([id,ic,l])=>'<button type="button" class="'+(ui.tab===id?'on':'')+'" data-cmd="tab" data-a="'+id+'" title="'+l+'">'+ico(ic)+'<span>'+l+'</span></button>').join('')+
+  '</nav><div class="body">'+body+'</div></aside>';
+}
+function render(){
+ const focusId=document.activeElement?.id,selStart=document.activeElement?.selectionStart;
+ const scroll=app.querySelector('.body')?.scrollTop||0;
+ app.className=O.theme==='light'?'light':'';
+ app.innerHTML='<header class="bar"><div class="grp"><span class="brand">Pshon<b>Hub</b></span><strong class="ell">Прачечная</strong><span class="small dim grp"><i class="dot"></i>В комнате</span></div><div class="grp">'+B('link-2','Приглашение')+B('settings','Настройки')+B('log-out','Выйти')+'</div></header>'+
+  '<div class="ws"><section>'+player()+'</section>'+side()+'</div><div id="menu" role="menu"></div><div id="toast" role="status"></div>';
+ const b=app.querySelector('.body');if(b)b.scrollTop=scroll;
+ if(focusId){const el=document.getElementById(focusId);if(el){el.focus();if(selStart!=null&&el.setSelectionRange)el.setSelectionRange(selStart,selStart);}}
+}
+
+// ---------- события ----------
+app.addEventListener('click',ev=>{
+ const mi=ev.target.closest('[data-mi]');
+ if(mi){const it=ui.menu[+mi.dataset.mi];closeMenu();C[it.cmd](...it.args);return;}
+ const mb=ev.target.closest('[data-menu]');
+ if(mb){ev.stopPropagation();if($('#menu').classList.contains('open')&&ui.menuBtn===mb){closeMenu();return;}ui.menuBtn=mb;openMenu(mb,menuFor(mb.dataset.menu,mb.dataset.id,mb.dataset.x));return;}
+ closeMenu();
+ const c=ev.target.closest('[data-cmd]');if(!c)return;
+ const cmd=c.dataset.cmd;
+ if(cmd==='hideToast'){hideToast();return;}
+ const args=[c.dataset.a,c.dataset.b,c.dataset.c].filter(x=>x!==undefined);
+ C[cmd](...args);
+});
+app.addEventListener('input',ev=>{if(ev.target.id==='flt'){ui.filter=ev.target.value;render();}});
+app.addEventListener('keydown',ev=>{if(ev.target.id==='url'&&ev.key==='Enter'){C['url.add'](ui.view==='deferred'?'defer':'end');}});
+document.addEventListener('keydown',ev=>{if(ev.key==='Escape')closeMenu();});
+document.addEventListener('click',ev=>{if(!app.contains(ev.target))closeMenu();});
+addEventListener('scroll',closeMenu,true);
+// перетаскивание между очередью и «На потом»
+let drag=null;
+app.addEventListener('dragstart',ev=>{const d=ev.target.closest?.('[data-drag]');if(!d)return;drag=d.dataset.drag;ev.dataTransfer.setData('text/plain',drag);ev.dataTransfer.effectAllowed='move';
+ setTimeout(()=>app.classList.add(drag[0]==='d'?'dragging-d':'dragging-q'),0);});
+app.addEventListener('dragend',()=>{drag=null;app.classList.remove('dragging-d','dragging-q');app.querySelectorAll('.over').forEach(e=>e.classList.remove('over'));});
+app.addEventListener('dragover',ev=>{const z=ev.target.closest('[data-drop]');if(!z||!drag)return;const ok=(z.dataset.drop==='deferred')===(drag[0]!=='d');if(!ok)return;ev.preventDefault();z.classList.add('over');});
+app.addEventListener('dragleave',ev=>{const z=ev.target.closest('[data-drop]');if(z)z.classList.remove('over');});
+app.addEventListener('drop',ev=>{const z=ev.target.closest('[data-drop]');if(!z||!drag)return;ev.preventDefault();const [k,id]=[drag[0],drag.slice(2)];drag=null;
+ app.classList.remove('dragging-d','dragging-q');
+ if(!canEdit())return toast('Нет права менять очередь и «На потом»',false);
+ if(z.dataset.drop==='deferred'){if(k==='q')C['q.defer'](id);else if(k==='g')C['g.defer'](id);}
+ else if(k==='d'){C['d.take'](id,'end');}
+});
+for(const [k,el] of Object.entries({perm:'#o-perm',theme:'#o-theme'}))$(el).addEventListener('change',e=>{O[k]=e.target.value;render();});
+$('#o-reset').addEventListener('click',()=>{S=seed();ui.filter='';render();});
+render();
+</script>
+</html>

@@ -136,6 +136,14 @@ icon_source_t icon_source(icon_t icon) {
         return {"O12 12 10 M12 6L12 12L16 14"};
     case icon_t::check: // check
         return {"M20 6L9 17L4 12"};
+    case icon_t::bookmark: // bookmark
+        return {"M19 21l-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"};
+    case icon_t::bookmark_plus: // bookmark-plus
+        return {"M19 21l-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z M12 7v6 M15 10H9"};
+    case icon_t::list_plus: // list-plus
+        return {"M11 12H3 M16 6H3 M16 18H3 M18 9v6 M21 12h-6"};
+    case icon_t::arrow_up: // arrow-up
+        return {"M5 12l7-7 7 7 M12 19V5"};
     case icon_t::count_: break;
     }
     return {};
