@@ -13,6 +13,7 @@
 
 #include <pshon/updater/process.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <format>
 #include <fstream>

@@ -35,7 +35,8 @@ struct persistent_state_t {
     std::vector<protocol::streamer_t> m_streamers;
     protocol::deferred_list_t m_deferred;
     std::vector<protocol::watch_progress_t> m_progress;
-    bool m_dynamic = false; // создана клиентом, а не через --room
+    bool m_has_progress = false; // true, если состояние сохранено сервером с поддержкой watch_progress
+    bool m_dynamic = false;      // создана клиентом, а не через --room
     bool operator==(const persistent_state_t&) const = default;
 };
 

@@ -3,6 +3,7 @@
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <format>
 #include <map>
 #include <set>
@@ -2532,8 +2533,12 @@ TEST_CASE("watch progress: thresholds, transitions, playlists, forget and persis
     CHECK(broken_state->m_queue == reparsed->m_queue);
 
     // Миграция старого файла без progress, но с deferred[*].pos > 0.
-    persistent_state_t legacy_mig = *reparsed;
-    legacy_mig.m_progress.clear();
+    json_t legacy_json = state_json;
+    legacy_json.erase("progress");
+    const auto legacy_mig_parsed = parse_persistent_state(legacy_json);
+    REQUIRE(legacy_mig_parsed);
+    CHECK_FALSE(legacy_mig_parsed->m_has_progress);
+    persistent_state_t legacy_mig = *legacy_mig_parsed;
     deferred_entry_t leg_def;
     leg_def.m_id = "d99";
     leg_def.m_kind = deferred_kind_t::video;
@@ -2558,4 +2563,188 @@ TEST_CASE("watch progress: thresholds, transitions, playlists, forget and persis
     const auto mig_it = std::ranges::find(snap->m_progress, "https://wp/legacy-def", &watch_progress_t::m_locator);
     REQUIRE(mig_it != snap->m_progress.end());
     CHECK(mig_it->m_position == doctest::Approx(111.0));
+    h2.send(1, {{"type", "deferred_take"}, {"entry", "d99"}, {"mode", "play"}});
+    CHECK(h2.playback(1).m_timeline.m_position == doctest::Approx(111.0).epsilon(0.5));
+}
+
+TEST_CASE("watch progress eviction stays synchronized with deferred shelf and persistent state") {
+    service_config_t config;
+    int64_t unix_now = 1734001000;
+    config.m_unix_seconds = [&] { return unix_now; };
+    persistent_room_t pr;
+    pr.m_id = "laundry";
+    pr.m_name = "Прачечная";
+    config.m_persistent_rooms = {pr};
+
+    // 1. Вытеснение 501-м ключом в реальном времени, синхронизация со вторым участником и возврат с полки.
+    std::optional<persistent_state_t> saved;
+    {
+        harness_t h(config);
+        h.m_service.set_state_listener([&](const std::string& room_id, const persistent_state_t& state) {
+            if (room_id == "laundry") {
+                saved = state;
+            }
+        });
+        h.connect(1, "Аня");
+        h.join(1, "laundry");
+        h.connect(2, "Боря");
+        h.join(2, "laundry");
+
+        h.send(1, {{"type", "deferred_add"},
+                   {"items", json_t::array({harness_t::item("https://evict/old", 600)})},
+                   {"pos", 40.0}});
+        auto dl0 = parse_deferred_list((*h.last(2, "deferred"))["deferred"]);
+        REQUIRE(dl0);
+        REQUIRE(dl0->m_entries.size() == 1);
+        CHECK(dl0->m_entries[0].m_position == doctest::Approx(40.0));
+        const std::string old_def_id = dl0->m_entries[0].m_id;
+
+        for (size_t i = 0; i < limits::k_max_watch_progress; ++i) {
+            const std::string loc = std::format("https://evict/fill-{}", i);
+            h.send(1, {{"type", "queue_add"},
+                       {"items", json_t::array({harness_t::item(loc, 600)})},
+                       {"mode", "play"}});
+            const auto q = h.queue(1);
+            REQUIRE(q.m_items.size() == 1);
+            const std::string qid = q.m_items[0].m_id;
+            h.send(1, {{"type", "seek"}, {"item", qid}, {"pos", 30.0}});
+            h.send(1, {{"type", "queue_remove"}, {"item", qid}});
+            h.advance_ms(250);
+        }
+
+        // Второй участник должен получить progress_update(pos=0) и обновлённую полку deferred (pos=0).
+        bool saw_clear_update = false;
+        for (const auto& msg : h.m_inbox[2]) {
+            if (msg.value("type", "") == "progress_update" && msg.contains("progress")) {
+                auto wp = parse_watch_progress(msg["progress"]);
+                if (wp && wp->m_locator == "https://evict/old" && wp->m_position == 0.0) {
+                    saw_clear_update = true;
+                }
+            }
+        }
+        CHECK(saw_clear_update);
+
+        auto dl_after = parse_deferred_list((*h.last(2, "deferred"))["deferred"]);
+        REQUIRE(dl_after);
+        REQUIRE(dl_after->m_entries.size() == 1);
+        CHECK(dl_after->m_entries[0].m_position == 0.0);
+
+        h.m_service.flush_state(h.m_now_us);
+        REQUIRE(saved);
+        CHECK(saved->m_progress.size() == limits::k_max_watch_progress);
+        CHECK(std::ranges::find(saved->m_progress, "https://evict/old", &watch_progress_t::m_locator) ==
+              saved->m_progress.end());
+        REQUIRE(saved->m_deferred.m_entries.size() == 1);
+        CHECK(saved->m_deferred.m_entries[0].m_position == 0.0);
+
+        // 2. Освобождаем 1 слот после вытеснения, сохраняем и восстанавливаем комнату.
+        h.send(1, {{"type", "progress_forget"}, {"source", "direct"}, {"locator", "https://evict/fill-499"}});
+        h.m_service.flush_state(h.m_now_us);
+        REQUIRE(saved);
+        CHECK(saved->m_progress.size() == limits::k_max_watch_progress - 1);
+
+        const auto reparsed = parse_persistent_state(json_t::parse(to_json(*saved).dump()));
+        REQUIRE(reparsed);
+        config.m_persistent_rooms[0].m_saved_state = *reparsed;
+
+        harness_t h2(config);
+        h2.connect(1, "Аня");
+        h2.join(1, "laundry");
+        const auto snap = parse_room_snapshot((*h2.last(1, "joined"))["snapshot"]);
+        REQUIRE(snap);
+        CHECK(snap->m_progress.size() == limits::k_max_watch_progress - 1);
+        CHECK(std::ranges::find(snap->m_progress, "https://evict/old", &watch_progress_t::m_locator) ==
+              snap->m_progress.end());
+        REQUIRE(snap->m_deferred.m_entries.size() == 1);
+        CHECK(snap->m_deferred.m_entries[0].m_position == 0.0);
+
+        h2.send(1, {{"type", "deferred_take"}, {"entry", old_def_id}, {"mode", "play"}});
+        CHECK(h2.playback(1).m_timeline.m_position == doctest::Approx(0.0));
+    }
+
+    // 3. Современный state.json (с полем progress < 500) и устаревшим deferred.pos > 0 не должен воскрешать позицию.
+    {
+        json_t modern_stale = to_json(*saved);
+        modern_stale["progress"] = json_t::array({to_json(watch_progress_t{"direct", "https://evict/keep", 50.0, 600.0, unix_now})});
+        modern_stale["deferred"]["entries"][0]["pos"] = 40.0;
+        const auto parsed_modern = parse_persistent_state(modern_stale);
+        REQUIRE(parsed_modern);
+        config.m_persistent_rooms[0].m_saved_state = *parsed_modern;
+
+        harness_t h_mod(config);
+        h_mod.connect(1, "Аня");
+        h_mod.join(1, "laundry");
+        const auto snap = parse_room_snapshot((*h_mod.last(1, "joined"))["snapshot"]);
+        REQUIRE(snap);
+        CHECK(snap->m_progress.size() == 1);
+        CHECK(std::ranges::find(snap->m_progress, "https://evict/old", &watch_progress_t::m_locator) ==
+              snap->m_progress.end());
+        REQUIRE(snap->m_deferred.m_entries.size() == 1);
+        CHECK(snap->m_deferred.m_entries[0].m_position == 0.0);
+    }
+
+    // 4. Вытеснение при сохранении текущего воспроизводимого видео в persistent_state().
+    {
+        config.m_persistent_rooms[0].m_saved_state.reset();
+        std::optional<persistent_state_t> saved_cur;
+        harness_t h3(config);
+        h3.m_service.set_state_listener([&](const std::string& room_id, const persistent_state_t& state) {
+            if (room_id == "laundry") {
+                saved_cur = state;
+            }
+        });
+        h3.connect(1, "Аня");
+        h3.join(1, "laundry");
+
+        h3.send(1, {{"type", "deferred_add"},
+                    {"items", json_t::array({harness_t::item("https://evict/snap-old", 600)})},
+                    {"pos", 40.0}});
+        for (size_t i = 0; i < limits::k_max_watch_progress - 1; ++i) {
+            const std::string loc = std::format("https://evict/sfill-{}", i);
+            h3.send(1, {{"type", "queue_add"},
+                        {"items", json_t::array({harness_t::item(loc, 600)})},
+                        {"mode", "play"}});
+            const auto q = h3.queue(1);
+            REQUIRE(q.m_items.size() == 1);
+            const std::string qid = q.m_items[0].m_id;
+            h3.send(1, {{"type", "seek"}, {"item", qid}, {"pos", 30.0}});
+            h3.send(1, {{"type", "queue_remove"}, {"item", qid}});
+            h3.advance_ms(250);
+        }
+
+        // Добавляем 501-й ключ как текущее видео и даём ему проиграть 25 с без seek/pause.
+        h3.send(1, {{"type", "queue_add"},
+                    {"items", json_t::array({harness_t::item("https://evict/snap-cur", 600)})},
+                    {"mode", "play"}});
+        auto pb = h3.playback(1);
+        h3.report(1, "ready", pb);
+        h3.advance_ms(25'000);
+
+        h3.m_service.flush_state(h3.m_now_us);
+        REQUIRE(saved_cur);
+        REQUIRE(saved_cur->m_progress.size() == limits::k_max_watch_progress);
+        CHECK(saved_cur->m_progress.front().m_locator == "https://evict/snap-cur");
+        CHECK(std::ranges::find(saved_cur->m_progress, "https://evict/snap-old", &watch_progress_t::m_locator) ==
+              saved_cur->m_progress.end());
+        REQUIRE(saved_cur->m_deferred.m_entries.size() == 1);
+        CHECK(saved_cur->m_deferred.m_entries[0].m_position == 0.0);
+
+        // Восстановление из этого состояния и запуск с полки -> старт с 0:00.
+        const auto reparsed_cur = parse_persistent_state(json_t::parse(to_json(*saved_cur).dump()));
+        REQUIRE(reparsed_cur);
+        config.m_persistent_rooms[0].m_saved_state = *reparsed_cur;
+
+        harness_t h4(config);
+        h4.connect(1, "Аня");
+        h4.join(1, "laundry");
+        const auto snap4 = parse_room_snapshot((*h4.last(1, "joined"))["snapshot"]);
+        REQUIRE(snap4);
+        CHECK(std::ranges::find(snap4->m_progress, "https://evict/snap-old", &watch_progress_t::m_locator) ==
+              snap4->m_progress.end());
+        REQUIRE(snap4->m_deferred.m_entries.size() == 1);
+        CHECK(snap4->m_deferred.m_entries[0].m_position == 0.0);
+
+        h4.send(1, {{"type", "deferred_take"}, {"entry", snap4->m_deferred.m_entries[0].m_id}, {"mode", "play"}});
+        CHECK(h4.playback(1).m_timeline.m_position == doctest::Approx(0.0));
+    }
 }

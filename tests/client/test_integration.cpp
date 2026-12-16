@@ -11,10 +11,12 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
-#include <mutex>
-
 #include <cmath>
 #include <deque>
+#include <format>
+#include <mutex>
+#include <string>
+#include <vector>
 
 using namespace ph;
 using namespace ph::test;

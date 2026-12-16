@@ -3,6 +3,9 @@
 
 #include <doctest/doctest.h>
 
+#include <format>
+#include <string>
+
 using namespace ph;
 using namespace ph::protocol;
 

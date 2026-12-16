@@ -9,8 +9,10 @@
 #include <cmath>
 #include <deque>
 #include <format>
+#include <iterator>
 #include <limits>
 #include <random>
+#include <utility>
 
 namespace ph::room {
 
@@ -293,7 +295,7 @@ struct service_t::impl_t {
         return p ? p->m_position : 0.0;
     }
 
-    void sync_deferred_position(room_t& room, std::string_view source, std::string_view locator, double pos) {
+    static bool update_deferred_position(room_t& room, std::string_view source, std::string_view locator, double pos) {
         bool changed = false;
         for (auto& entry : room.m_deferred.m_entries) {
             if (entry.m_kind != deferred_kind_t::video || entry.m_items.empty()) {
@@ -305,7 +307,11 @@ struct service_t::impl_t {
                 changed = true;
             }
         }
-        if (changed) {
+        return changed;
+    }
+
+    void sync_deferred_position(room_t& room, std::string_view source, std::string_view locator, double pos) {
+        if (update_deferred_position(room, source, locator, pos)) {
             ++room.m_deferred.m_revision;
             broadcast_deferred(room);
         }
@@ -359,12 +365,28 @@ struct service_t::impl_t {
         entry.m_duration = std::max(0.0, dur);
         entry.m_updated_at = current_unix_seconds();
         room.m_progress.insert(room.m_progress.begin(), std::move(entry));
+        std::vector<watch_progress_t> evicted;
         if (room.m_progress.size() > limits::k_max_watch_progress) {
+            evicted.assign(std::make_move_iterator(room.m_progress.begin() + limits::k_max_watch_progress),
+                           std::make_move_iterator(room.m_progress.end()));
             room.m_progress.resize(limits::k_max_watch_progress);
         }
         broadcast_progress_update(room, room.m_progress.front());
+        bool deferred_changed = false;
         if (sync_deferred) {
-            sync_deferred_position(room, source, locator, pos);
+            deferred_changed |= update_deferred_position(room, source, locator, pos);
+        }
+        for (const auto& old : evicted) {
+            watch_progress_t cleared;
+            cleared.m_source = old.m_source;
+            cleared.m_locator = old.m_locator;
+            cleared.m_position = 0.0;
+            broadcast_progress_update(room, cleared);
+            deferred_changed |= update_deferred_position(room, old.m_source, old.m_locator, 0.0);
+        }
+        if (deferred_changed && sync_deferred) {
+            ++room.m_deferred.m_revision;
+            broadcast_deferred(room);
         }
     }
 
@@ -411,6 +433,7 @@ struct service_t::impl_t {
         state.m_streamers = room.m_streamers;
         state.m_deferred = room.m_deferred;
         state.m_progress = room.m_progress;
+        state.m_has_progress = true;
         state.m_dynamic = room.m_dynamic;
         for (auto& item : state.m_queue.m_items) {
             item.m_added_by.clear();
@@ -421,7 +444,11 @@ struct service_t::impl_t {
             if (!item->m_is_live && !is_live_item(*item)) {
                 const double pos = std::max(0.0, tl.position_at(m_now_ms));
                 state.m_position = item->m_duration > 0 ? std::min(pos, item->m_duration) : pos;
-                if (is_position_resumable(state.m_position, item->m_duration)) {
+                if (is_position_completed(state.m_position, item->m_duration)) {
+                    std::erase_if(state.m_progress, [&](const watch_progress_t& p) {
+                        return p.m_source == item->m_source && p.m_locator == item->m_locator;
+                    });
+                } else if (is_position_resumable(state.m_position, item->m_duration)) {
                     std::erase_if(state.m_progress, [&](const watch_progress_t& p) {
                         return p.m_source == item->m_source && p.m_locator == item->m_locator;
                     });
@@ -439,6 +466,16 @@ struct service_t::impl_t {
                 }
             }
             state.m_rate = tl.m_rate;
+        }
+        for (auto& entry : state.m_deferred.m_entries) {
+            if (entry.m_kind != deferred_kind_t::video || entry.m_items.empty()) {
+                continue;
+            }
+            const auto& d_item = entry.m_items.front();
+            const auto it = std::ranges::find_if(state.m_progress, [&](const watch_progress_t& p) {
+                return p.m_source == d_item.m_source && p.m_locator == d_item.m_locator;
+            });
+            entry.m_position = it != state.m_progress.end() ? it->m_position : 0.0;
         }
         return state;
     }
@@ -1782,14 +1819,15 @@ struct service_t::impl_t {
                 send_error(session.m_id, error_code::k_bad_message, "live items cannot be deferred", seq);
                 return;
             }
-            double save_pos = 0.0;
             const bool removing_current = qitem.m_id == current;
-            if (removing_current && keep_pos) {
-                record_current_progress(room, false);
-                save_pos = progress_position(room, qitem);
-            } else if (!removing_current) {
-                save_pos = progress_position(room, qitem);
+            if (removing_current) {
+                if (keep_pos) {
+                    record_current_progress(room, false);
+                } else {
+                    erase_progress(room, qitem.m_source, qitem.m_locator, false);
+                }
             }
+            const double save_pos = progress_position(room, qitem);
 
             media_item_t stored = qitem;
             stored.m_id = assign_deferred_item_id(room);
@@ -1802,11 +1840,7 @@ struct service_t::impl_t {
             });
             std::string entry_id;
             if (existing != entries.end()) {
-                if (save_pos > 0.0) {
-                    existing->m_position = save_pos;
-                } else if (removing_current && keep_pos) {
-                    existing->m_position = 0.0;
-                }
+                existing->m_position = save_pos;
                 existing->m_added_by = member.m_info.m_name;
                 existing->m_added_at = current_unix_seconds();
                 if (!stored.m_title.empty()) {
@@ -2056,12 +2090,10 @@ struct service_t::impl_t {
                 item.m_id = assign_deferred_item_id(room);
                 item.m_group_id.clear();
                 item.m_group_title.clear();
-                double effective_pos = pos;
                 if (pos > 0.0) {
                     set_progress(room, item.m_source, item.m_locator, pos, item.m_duration, false);
-                } else {
-                    effective_pos = progress_position(room, item);
                 }
+                const double effective_pos = progress_position(room, item);
                 deferred_entry_t entry;
                 entry.m_id = std::format("d{}", room.m_next_deferred++);
                 entry.m_kind = deferred_kind_t::video;
@@ -2180,8 +2212,6 @@ struct service_t::impl_t {
                 send_error(session.m_id, error_code::k_limit, "queue is full", seq);
                 return;
             }
-            const double legacy_pos =
-                (entry.m_kind == deferred_kind_t::video && !sub_idx) ? entry.m_position : 0.0;
             const bool from_playlist = entry.m_kind == deferred_kind_t::playlist;
             const std::string group_id = from_playlist ? entry.m_group_id : std::string();
             const std::string group_title = from_playlist ? entry.m_title : std::string();
@@ -2199,9 +2229,6 @@ struct service_t::impl_t {
             const std::string first_id = taken.front().m_id;
             if (from_start && !taken.empty()) {
                 erase_progress(room, taken.front().m_source, taken.front().m_locator, false);
-            } else if (legacy_pos > 0.0 && progress_position(room, taken.front()) <= 0.0) {
-                set_progress(room, taken.front().m_source, taken.front().m_locator, legacy_pos,
-                             taken.front().m_duration, false);
             }
 
             // Удаляем из полки взятое видео или всю запись.
@@ -2297,7 +2324,6 @@ struct service_t::impl_t {
                 send_error(session.m_id, error_code::k_bad_message, "position is only for deferred videos", seq);
                 return;
             }
-            entries[*eidx].m_position = pos;
             if (!entries[*eidx].m_items.empty()) {
                 const auto& item = entries[*eidx].m_items.front();
                 if (pos > 0.0) {
@@ -2305,6 +2331,9 @@ struct service_t::impl_t {
                 } else {
                     erase_progress(room, item.m_source, item.m_locator, false);
                 }
+                entries[*eidx].m_position = impl_t::progress_position(room, item);
+            } else {
+                entries[*eidx].m_position = pos;
             }
             ++room.m_deferred.m_revision;
             broadcast_deferred(room);
@@ -3262,23 +3291,44 @@ void restore_deferred(room_t& room, const persistent_state_t& saved) {
 
 void restore_progress(room_t& room, const persistent_state_t& saved) {
     room.m_progress = saved.m_progress;
-    for (const auto& entry : room.m_deferred.m_entries) {
-        if (entry.m_kind != deferred_kind_t::video || entry.m_position <= 0.0 || entry.m_items.empty()) {
+    if (!saved.m_has_progress) {
+        // Миграция старого файла состояния (до 1.5.0, без поля progress): переносим
+        // сохранённые позиции одиночных видео с полки «На потом» в таблицу прогресса.
+        for (auto& entry : room.m_deferred.m_entries) {
+            if (entry.m_kind != deferred_kind_t::video || entry.m_position <= 0.0 || entry.m_items.empty()) {
+                continue;
+            }
+            const auto& item = entry.m_items.front();
+            const auto it = std::ranges::find_if(room.m_progress, [&](const watch_progress_t& p) {
+                return p.m_source == item.m_source && p.m_locator == item.m_locator;
+            });
+            if (it != room.m_progress.end()) {
+                entry.m_position = it->m_position;
+            } else if (room.m_progress.size() < limits::k_max_watch_progress) {
+                watch_progress_t wp;
+                wp.m_source = item.m_source;
+                wp.m_locator = item.m_locator;
+                wp.m_position = entry.m_position;
+                wp.m_duration = item.m_duration;
+                wp.m_updated_at = entry.m_added_at;
+                room.m_progress.push_back(std::move(wp));
+            } else {
+                entry.m_position = 0.0;
+            }
+        }
+        return;
+    }
+    // В современном файле состояния таблица progress — единственный источник правды:
+    // вытесненные или сброшенные позиции не возвращаются через deferred.pos.
+    for (auto& entry : room.m_deferred.m_entries) {
+        if (entry.m_kind != deferred_kind_t::video || entry.m_items.empty()) {
             continue;
         }
         const auto& item = entry.m_items.front();
-        const bool exists = std::ranges::any_of(room.m_progress, [&](const watch_progress_t& p) {
+        const auto it = std::ranges::find_if(room.m_progress, [&](const watch_progress_t& p) {
             return p.m_source == item.m_source && p.m_locator == item.m_locator;
         });
-        if (!exists && room.m_progress.size() < limits::k_max_watch_progress) {
-            watch_progress_t wp;
-            wp.m_source = item.m_source;
-            wp.m_locator = item.m_locator;
-            wp.m_position = entry.m_position;
-            wp.m_duration = item.m_duration;
-            wp.m_updated_at = entry.m_added_at;
-            room.m_progress.push_back(std::move(wp));
-        }
+        entry.m_position = it != room.m_progress.end() ? it->m_position : 0.0;
     }
 }
 
@@ -3340,7 +3390,7 @@ json_t to_json(const persistent_state_t& state) {
     if (!state.m_deferred.m_entries.empty()) {
         j["deferred"] = to_json(state.m_deferred);
     }
-    if (!state.m_progress.empty()) {
+    if (state.m_has_progress || !state.m_progress.empty()) {
         json_t progress = json_t::array();
         for (const auto& entry : state.m_progress) {
             progress.push_back(to_json(entry));
@@ -3460,6 +3510,7 @@ std::optional<persistent_state_t> parse_persistent_state(const json_t& value) {
         }
         if (valid) {
             state.m_progress = std::move(loaded);
+            state.m_has_progress = true;
         }
     }
     state.m_dynamic = r.boolean("dynamic", false, false);
