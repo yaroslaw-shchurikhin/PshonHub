@@ -1,5 +1,11 @@
 build*
 .git
-subprojects/imgui
-subprojects/doctest-*
+subprojects/*
+!subprojects/doctest.wrap
+!subprojects/pshon-core.wrap
+!subprojects/pshon-net.wrap
+!subprojects/packagefiles/
+subprojects/packagefiles/*
+!subprojects/packagefiles/pshon-core.tar.gz
+!subprojects/packagefiles/pshon-net.tar.gz
 assets

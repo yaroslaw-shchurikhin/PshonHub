@@ -1,3 +1,4 @@
+#include <pshon/core/file.hpp>
 #include "server/asset_store.hpp"
 
 #include "core/log.hpp"
@@ -69,19 +70,9 @@ result_t<asset_t> asset_store_t::put(std::string_view data) {
         return make_error(errc_t::limit_exceeded, "хранилище сервера заполнено");
     }
     const fs::path path = m_config.m_dir / std::format("{}.{}", id, file_extension(info->m_format));
-    const fs::path temp = path.string() + ".tmp";
-    {
-        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-        out.write(data.data(), static_cast<std::streamsize>(data.size()));
-        if (!out) {
-            return make_error(errc_t::internal, "не удалось записать файл");
-        }
-    }
-    std::error_code ec;
-    fs::rename(temp, path, ec);
-    if (ec) {
-        fs::remove(temp, ec);
-        return make_error(errc_t::internal, std::format("не удалось сохранить файл: {}", ec.message()));
+    if (auto result = pshon::core::write_file_atomic(path, data); !result) {
+        const auto action = result.m_stage == pshon::core::stage_t::replace ? "сохранить" : "записать";
+        return make_error(errc_t::internal, std::format("не удалось {} файл: {}", action, result.m_error.message()));
     }
     asset_t asset{id, *info, data.size(), path};
     m_assets[id] = asset;

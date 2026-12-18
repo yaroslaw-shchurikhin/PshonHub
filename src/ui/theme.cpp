@@ -1,4 +1,5 @@
 #include "ui/theme.hpp"
+#include <pshon/ui/ui.hpp>
 
 #include "core/log.hpp"
 #include "core/paths.hpp"
@@ -179,25 +180,25 @@ void apply_theme(config::theme_t theme, float scale) {
     g_palette = theme == config::theme_t::light ? &k_light : &k_dark;
     g_theme = theme;
     const palette_t& p = *g_palette;
-    ImGuiStyle style;
-    ImGui::StyleColorsDark(&style);
-    style.WindowRounding = tok::radius_lg;
-    style.ChildRounding = tok::radius_lg;
-    style.FrameRounding = tok::radius_md;
-    style.PopupRounding = tok::radius_md;
-    style.ScrollbarRounding = tok::radius_sm;
-    style.GrabRounding = tok::radius_sm;
-    style.TabRounding = tok::radius_sm;
+    ImGuiStyle style = pshon::ui::make_style({
+        .m_dark = true,
+        .m_window_radius = tok::radius_lg,
+        .m_frame_radius = tok::radius_md,
+        .m_popup_radius = tok::radius_md,
+        .m_scrollbar_radius = tok::radius_sm,
+        .m_grab_radius = tok::radius_sm,
+        .m_tab_radius = tok::radius_sm,
+        .m_window_padding = ImVec2(tok::space_lg, tok::space_lg),
+        .m_frame_padding = ImVec2(tok::space_md, (tok::control_h - tok::font_body) * 0.5f),
+        .m_item_spacing = ImVec2(tok::space_sm, tok::space_sm),
+        .m_cell_padding = ImVec2(tok::space_sm, tok::space_xs),
+    });
     style.WindowBorderSize = 0.0f;
     style.ChildBorderSize = 0.0f;
     style.PopupBorderSize = tok::line;
     style.FrameBorderSize = 0.0f;
-    style.WindowPadding = ImVec2(tok::space_lg, tok::space_lg);
     // Высота полей и кнопок — tok::control_h при основном шрифте.
-    style.FramePadding = ImVec2(tok::space_md, (tok::control_h - tok::font_body) * 0.5f);
-    style.ItemSpacing = ImVec2(tok::space_sm, tok::space_sm);
     style.ItemInnerSpacing = ImVec2(tok::space_sm, tok::space_xs);
-    style.CellPadding = ImVec2(tok::space_sm, tok::space_xs);
     style.ScrollbarSize = tok::space_sm;
     style.GrabMinSize = tok::space_xs; // узкий ползунок меньше перекрывает значение в поле
     style.IndentSpacing = tok::space_lg;

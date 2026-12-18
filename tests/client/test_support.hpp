@@ -263,8 +263,9 @@ private:
 // Эхо-сервер: возвращает всё полученное. Для HTTP отвечает фиксированным ответом.
 class echo_server_t {
 public:
-    explicit echo_server_t(asio::io_context& io, bool http = false)
+    explicit echo_server_t(asio::io_context& io, bool http = false, std::string response = {})
         : m_state(std::make_shared<state_t>(io, http)) {
+        m_state->m_response = std::move(response);
         m_state->start();
     }
 
@@ -329,7 +330,8 @@ private:
                     const std::string body = "hello through proxy";
                     const std::string response = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: " +
                                                  std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
-                    co_await asio::async_write(*socket, asio::buffer(response), use_nothrow);
+                    co_await asio::async_write(*socket, asio::buffer(m_response.empty() ? response : m_response),
+                                               use_nothrow);
                     co_return;
                 }
                 if (auto [wec, wn] = co_await asio::async_write(*socket, asio::buffer(buf.data(), n), use_nothrow);
@@ -354,6 +356,7 @@ private:
         tcp::acceptor m_acceptor;
         uint16_t m_port = 0;
         bool m_http;
+        std::string m_response;
         std::atomic<bool> m_stopped{false};
         mutable std::mutex m_mutex;
         std::string m_last_request;

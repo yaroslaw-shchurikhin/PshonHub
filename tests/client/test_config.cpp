@@ -1,3 +1,5 @@
+#include "core/worker_pool.hpp"
+#include <fstream>
 #include "client/room_client.hpp"
 #include "config/settings.hpp"
 #include "net/proxy.hpp"
@@ -154,6 +156,7 @@ TEST_CASE("pip keeps main window visible by default and migrates v1 settings") {
     CHECK_FALSE(config::settings_t{}.m_pip_hide_main);
     CHECK_FALSE(config::deserialize("{}").m_pip_hide_main);
     CHECK_FALSE(config::deserialize(R"({"version":1,"pip_hide_main":true})").m_pip_hide_main);
+    CHECK(config::deserialize(R"({"version":4294967297,"pip_hide_main":true})").m_pip_hide_main);
     CHECK_FALSE(config::deserialize(R"({"pip_hide_main":true})").m_pip_hide_main);
 
     config::settings_t s;
@@ -226,4 +229,29 @@ TEST_CASE("notification sound settings defaults, round trip, clamping and old fi
     const auto broken = config::deserialize(R"({"notify_sounds":"yes","notify_volume":"loud"})");
     CHECK(broken.m_notify_sounds);
     CHECK(broken.m_notify_volume == 70);
+}
+
+TEST_CASE("settings writer drains queued snapshots and preserves legacy input") {
+    const auto dir = std::filesystem::temp_directory_path() / "pshonhub_settings_queue";
+    std::filesystem::create_directories(dir);
+    const auto file = dir / u8"настройки.json";
+    std::ofstream(file) << R"({"volume":42})";
+    auto loaded = config::load(file);
+    REQUIRE(loaded);
+    REQUIRE(loaded->m_volume == 42);
+    worker_pool_t writer(1);
+    for (int volume : {43, 44}) {
+        loaded->m_volume = volume;
+        writer.submit([file, snapshot = *loaded] {
+            auto result = config::save(file, snapshot);
+            static_cast<void>(result);
+        });
+    }
+    writer.shutdown();
+    std::ifstream in(file, std::ios::binary);
+    const std::string bytes(std::istreambuf_iterator<char>{in}, {});
+    CHECK(bytes == config::serialize(*loaded));
+    in.close();
+    CHECK_FALSE(config::save(file / "child", *loaded));
+    std::filesystem::remove_all(dir);
 }

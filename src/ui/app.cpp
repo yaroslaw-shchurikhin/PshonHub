@@ -1,3 +1,4 @@
+#include <pshon/core/file.hpp>
 #include "ui/app.hpp"
 
 #include "app/sources_setup.hpp"
@@ -206,6 +207,7 @@ app_t::~app_t() {
     log::debug(k_log, "shutdown: resetting player");
     m_player.reset();
     log::debug(k_log, "shutdown: stopping worker pool");
+    m_settings_writer.shutdown();
     m_pool.shutdown(); // задачи пула ссылаются на сервисы приложения
 #if PH_HAVE_LIVE
     log::debug(k_log, "shutdown: resetting live service");
@@ -395,9 +397,15 @@ void app_t::build_services(bool null_audio) {
 }
 
 void app_t::save_settings() {
-    if (auto status = config::save(m_paths.m_settings_file, m_settings); !status) {
-        log::warn(k_log, "cannot save settings: {}", status.error().m_message);
-    }
+    m_settings_writer.submit([file = m_paths.m_settings_file, settings = m_settings] {
+        try {
+            if (auto status = config::save(file, settings); !status) {
+                log::warn(k_log, "cannot save settings: {}", status.error().m_message);
+            }
+        } catch (const std::exception& error) {
+            log::warn(k_log, "cannot save settings: {}", error.what());
+        }
+    });
 }
 
 void app_t::tick(int64_t now_us) {
@@ -1010,20 +1018,8 @@ void app_t::save_history() {
             return;
         }
         writer->m_written = generation;
-        std::error_code ec;
-        std::filesystem::create_directories(file.parent_path(), ec);
-        const auto temp = std::filesystem::path(file).concat(".tmp");
-        {
-            std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-            out << *text;
-            if (!out) {
-                log::warn(k_log, "cannot write {}", path_to_utf8(temp));
-                return;
-            }
-        }
-        std::filesystem::rename(temp, file, ec);
-        if (ec) {
-            log::warn(k_log, "cannot save watch history: {}", ec.message());
+        if (auto result = pshon::core::write_file_atomic(file, *text); !result) {
+            log::warn(k_log, "cannot save watch history: {}", result.m_error.message());
         }
     });
 }

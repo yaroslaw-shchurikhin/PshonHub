@@ -1,3 +1,5 @@
+#include <pshon/core/config.hpp>
+#include <pshon/core/file.hpp>
 #include "config/settings.hpp"
 
 #include <nlohmann/json.hpp>
@@ -134,8 +136,14 @@ settings_t deserialize(std::string_view text) {
     if (j.is_discarded() || !j.is_object()) {
         return s;
     }
-    int version = 1;
-    read(j, "version", version);
+    const auto schema = pshon::core::config_version(j, "version", 1, k_settings_version);
+    int version = schema.value;
+    if (schema.state == pshon::core::version_state_t::invalid) {
+        version = 1;
+        if (j.contains("version") && j["version"].is_number_float()) {
+            read(j, "version", version);
+        }
+    }
     read(j, "display_name", s.m_display_name);
     std::string theme;
     read(j, "theme", theme);
@@ -278,20 +286,9 @@ result_t<settings_t> load(const fs::path& file) {
 }
 
 status_t save(const fs::path& file, const settings_t& settings) {
-    std::error_code ec;
-    fs::create_directories(file.parent_path(), ec);
-    // Запись во временный файл и переименование: при сбое старые настройки не теряются.
-    const fs::path temp = file.string() + ".tmp";
-    {
-        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-        out << serialize(settings);
-        if (!out) {
-            return make_error(errc_t::internal, std::format("cannot write {}", temp.string()));
-        }
-    }
-    fs::rename(temp, file, ec);
-    if (ec) {
-        return make_error(errc_t::internal, std::format("cannot replace settings: {}", ec.message()));
+    if (auto result = pshon::core::write_file_atomic(file, serialize(settings)); !result) {
+        const auto action = result.m_stage == pshon::core::stage_t::replace ? "replace" : "write";
+        return make_error(errc_t::internal, std::format("cannot {} settings: {}", action, result.m_error.message()));
     }
     return {};
 }

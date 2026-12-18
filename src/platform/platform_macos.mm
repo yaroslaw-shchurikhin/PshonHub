@@ -4,7 +4,6 @@
 #include "core/paths.hpp"
 #include "platform/aspect_resize.hpp"
 
-#include <SDL3/SDL_misc.h>
 #include <SDL3/SDL_stdinc.h>
 #include <SDL3/SDL_properties.h>
 #include <SDL3/SDL_video.h>
@@ -309,7 +308,7 @@ std::filesystem::path zen_browser_dir() {
 }
 
 bool open_browser_data_access_settings() {
-    return SDL_OpenURL("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles");
+    return open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles");
 }
 
 bool app_icon_from_bundle() {

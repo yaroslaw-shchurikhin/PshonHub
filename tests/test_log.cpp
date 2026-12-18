@@ -116,3 +116,11 @@ TEST_CASE("open_run_log never deletes the newly created file when clock moves ba
     CHECK(fs::exists(current.m_path));
     CHECK(list_names(dir.m_path).size() == 2);
 }
+
+TEST_CASE("native log path spelling survives conversion") {
+    const std::string name = "logs/\xd0\xaf\xf0\x9f\x8e\xae.log";
+    CHECK(ph::path_to_utf8(ph::utf8_to_path(name)) == name);
+#ifndef _WIN32
+    CHECK(ph::path_to_utf8(ph::utf8_to_path("\xff")) == "\xff");
+#endif
+}

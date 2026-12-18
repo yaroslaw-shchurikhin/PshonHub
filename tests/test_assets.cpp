@@ -93,6 +93,15 @@ TEST_CASE("asset store: content addressing, deduplication, validation, garbage c
     {
         server::asset_store_t store(config);
         const auto png = test::make_png(40, 30);
+        const auto id = net::sha256_hex(png);
+        const auto blocked = dir / (id + ".png");
+        REQUIRE(fs::create_directory(blocked));
+        const auto failed = store.put(png);
+        REQUIRE_FALSE(failed);
+        CHECK(failed.error().m_code == errc_t::internal);
+        CHECK(store.used_bytes() == 0);
+        CHECK_FALSE(store.get(id));
+        fs::remove(blocked);
         auto first = store.put(png);
         REQUIRE(first);
         CHECK(first->m_id == net::sha256_hex(png));

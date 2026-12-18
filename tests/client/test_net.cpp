@@ -339,3 +339,40 @@ TEST_CASE("http bridge stop closes active tunnels") {
         silent_target.close(ec);
     });
 }
+
+TEST_CASE("HTTP rejects malformed, interrupted and oversized loopback replies") {
+    io_thread_t io;
+    net::http_client_t client(io.io());
+    auto fetch = [&](std::string wire) {
+        echo_server_t server(io.io(), true, std::move(wire));
+        net::http_request_t request;
+        request.m_url = "http://127.0.0.1:" + std::to_string(server.port()) + "/";
+        request.m_max_body = 3;
+        request.m_max_redirects = 1;
+        return client.get_blocking(request, {});
+    };
+    for (const auto* wire : {"invalid\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nab",
+                             "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n"}) {
+        auto result = fetch(wire);
+        REQUIRE_FALSE(result);
+        CHECK(result.error().m_code == errc_t::network);
+    }
+    auto oversized = fetch("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n2\r\ncd\r\n0\r\n\r\n");
+    REQUIRE_FALSE(oversized);
+    CHECK(oversized.error().m_code == errc_t::limit_exceeded);
+    auto valid = fetch("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc");
+    REQUIRE(valid);
+    CHECK(valid->m_body == "abc");
+}
+
+TEST_CASE("HTTP times out awaiting loopback response headers") {
+    io_thread_t io;
+    tcp::acceptor silent(io.io(), tcp::endpoint(asio::ip::address_v4::loopback(), 0));
+    net::http_client_t client(io.io());
+    net::http_request_t request;
+    request.m_url = "http://127.0.0.1:" + std::to_string(silent.local_endpoint().port()) + "/";
+    request.m_timeout = std::chrono::milliseconds(250);
+    auto result = client.get_blocking(request, {});
+    REQUIRE_FALSE(result);
+    CHECK(result.error().m_code == errc_t::timeout);
+}

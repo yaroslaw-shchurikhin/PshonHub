@@ -1,3 +1,4 @@
+#include <pshon/net/net.hpp>
 #include "net/http_client.hpp"
 
 #include "core/strings.hpp"
@@ -82,47 +83,41 @@ asio::awaitable<result_t<exchange_t>> exchange(stream_t& stream, const str::url_
     }
     out.m_content_type = std::string(head.get()[http::field::content_type]);
     out.m_location = std::string(head.get()[http::field::location]);
-    if (request.m_on_body && out.m_status == 200) {
-        http::response_parser<http::buffer_body> parser(std::move(head));
-        parser.body_limit(boost::none);
-        const uint64_t total = parser.content_length().value_or(0);
-        if (request.m_on_progress) {
-            request.m_on_progress(0, total);
-        }
-        std::vector<char> chunk(k_stream_chunk);
-        while (!parser.is_done()) {
-            parser.get().body().data = chunk.data();
-            parser.get().body().size = chunk.size();
-            beast::get_lowest_layer(stream).expires_after(request.m_timeout);
-            auto [ec, n] = co_await http::async_read(stream, buffer, parser, use_nothrow);
-            if (ec && ec != http::error::need_buffer) {
-                co_return read_error(ec);
-            }
-            const size_t got = chunk.size() - parser.get().body().size;
-            if (got == 0) {
-                continue;
-            }
-            out.m_received += got;
-            if (!request.m_on_body(std::string_view(chunk.data(), got))) {
-                co_return make_error(errc_t::cancelled, "http: body consumer stopped");
-            }
-            if (request.m_on_progress) {
-                request.m_on_progress(out.m_received, total);
-            }
-        }
-        co_return out;
-    }
-    if (head.content_length().value_or(0) > request.m_max_body) {
+    const bool streaming = request.m_on_body && out.m_status == 200;
+    const auto total = head.content_length().value_or(0);
+    using pshon::net::body_receiver_t;
+    using pshon::net::body_result_t;
+    auto body = streaming ? body_receiver_t(std::ref(request.m_on_body), total, request.m_on_progress)
+                          : body_receiver_t(out.m_body, request.m_max_body);
+    if (!body.fits(total)) {
         co_return make_error(errc_t::limit_exceeded, "http: response too large");
     }
-    http::response_parser<http::string_body> parser(std::move(head));
-    parser.body_limit(request.m_max_body);
-    beast::get_lowest_layer(stream).expires_after(request.m_timeout);
-    if (auto [ec, n] = co_await http::async_read(stream, buffer, parser, use_nothrow); ec) {
-        co_return read_error(ec);
+    http::response_parser<http::buffer_body> parser(std::move(head));
+    if (!streaming) {
+        parser.body_limit(request.m_max_body);
+        beast::get_lowest_layer(stream).expires_after(request.m_timeout);
     }
-    out.m_body = std::move(parser.get().body());
-    out.m_received = out.m_body.size();
+    std::vector<char> chunk(k_stream_chunk);
+    while (!parser.is_done()) {
+        parser.get().body().data = chunk.data();
+        parser.get().body().size = chunk.size();
+        if (streaming) {
+            beast::get_lowest_layer(stream).expires_after(request.m_timeout);
+        }
+        auto [ec, n] = co_await http::async_read(stream, buffer, parser, use_nothrow);
+        if (ec && ec != http::error::need_buffer) {
+            co_return read_error(ec);
+        }
+        const size_t got = chunk.size() - parser.get().body().size;
+        const auto result = body.push(std::string_view(chunk.data(), got));
+        if (result == body_result_t::too_large) {
+            co_return make_error(errc_t::limit_exceeded, "http: response too large");
+        }
+        if (result == body_result_t::refused) {
+            co_return make_error(errc_t::cancelled, "http: body consumer stopped");
+        }
+    }
+    out.m_received = body.received();
     co_return out;
 }
 

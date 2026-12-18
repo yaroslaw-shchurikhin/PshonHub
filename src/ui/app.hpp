@@ -331,6 +331,7 @@ private:
     std::function<void()> m_wakeup;
     config::settings_t m_settings;
     task_queue_t m_queue;
+    worker_pool_t m_settings_writer{1};
     worker_pool_t m_pool{3};
     net::net_thread_t m_net;
     net::http_client_t m_http{m_net.io()};

@@ -15,7 +15,8 @@ endif
 # --- platform: платформозависимые операции ------------------------------------------
 sdl3_dep = dependency('sdl3', version : '>=3.2.0')
 platform_sources = ['../platform/platform_common.cpp']
-platform_deps = [sdl3_dep, core_dep]
+external_dep = subproject('pshon-platform').get_variable('pshon_platform_dep')
+platform_deps = [sdl3_dep, core_dep, external_dep]
 platform_args = []
 if host_system == 'darwin'
   platform_sources += '../platform/platform_macos.mm'
@@ -39,6 +40,9 @@ platform_dep = declare_dependency(link_with : platform_lib, dependencies : platf
 
 # --- ui: Dear ImGui + SDL3 + OpenGL, точка входа клиента ------------------------------
 imgui_dep = dependency('imgui', fallback : ['imgui', 'imgui_dep'])
+pshon_app_dep = subproject('pshon-app',
+  default_options : ['imgui=enabled']).get_variable('pshon_app_imgui_dep')
+pshon_ui_dep = subproject('pshon-ui').get_variable('pshon_ui_dep')
 
 client_resources = []
 if host_system == 'windows'
@@ -63,7 +67,7 @@ client_exe = executable('pshonhub',
   '../ui/backdrop.cpp',
   '../ui/sound_player.cpp',
   include_directories : [src_inc, stb_inc],
-  dependencies : [imgui_dep, sdl3_dep, platform_dep, image_dep, client_core_dep, sources_dep, player_dep, config_dep, tools_dep,
+  dependencies : [pshon_app_dep, pshon_ui_dep, sdl3_dep, platform_dep, image_dep, client_core_dep, sources_dep, player_dep, config_dep, tools_dep,
                   update_dep, updater_imgui_dep] + live_client_deps,
   win_subsystem : 'windows',
   install : true)

@@ -1,4 +1,5 @@
 #include "ui/widgets.hpp"
+#include <pshon/ui/ui.hpp>
 
 #include "core/strings.hpp"
 #include "ui/theme.hpp"
@@ -731,12 +732,7 @@ bool icon_button(const char* id, icon_t icon, const icon_button_options_t& o) {
     const float glyph = scaled(o.m_icon);
     draw_icon(dl, icon, snap(ImVec2(center.x - glyph * 0.5f, center.y - glyph * 0.5f)), glyph, color(fg));
     focus_ring(pos, max, rounding, o.m_on_overlay);
-    if (hovered_any) {
-        const char* tip = disabled && o.m_disabled_tooltip ? o.m_disabled_tooltip : o.m_tooltip;
-        if (tip) {
-            ImGui::SetTooltip("%s", tip);
-        }
-    }
+    pshon::ui::hover_tooltip(hovered_any, disabled, o.m_tooltip, o.m_disabled_tooltip);
     return pressed && !disabled;
 }
 
@@ -846,12 +842,7 @@ bool icon_text_button(const char* id, std::string_view label, const icon_text_bu
         draw_icon(dl, icon_t::chevron_down, snap(ImVec2(x, cy - m.m_glyph * 0.5f)), m.m_glyph, color(fg));
     }
     focus_ring(pos, max, rounding);
-    if (hovered_any) {
-        const char* tip = disabled && o.m_disabled_tooltip ? o.m_disabled_tooltip : o.m_tooltip;
-        if (tip) {
-            ImGui::SetTooltip("%s", tip);
-        }
-    }
+    pshon::ui::hover_tooltip(hovered_any, disabled, o.m_tooltip, o.m_disabled_tooltip);
     return pressed && !disabled;
 }
 
@@ -1258,9 +1249,7 @@ bool accent_button(const char* label, ImVec2 size, bool enabled) {
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, mix(p.m_accent, p.m_accent_text, 0.12f));
     ImGui::PushStyleColor(ImGuiCol_Text, p.m_accent_text);
     push_role(text_role_t::body_strong);
-    ImGui::BeginDisabled(!enabled);
-    const bool pressed = ImGui::Button(label, size);
-    ImGui::EndDisabled();
+    const bool pressed = pshon::ui::button(label, size, enabled);
     ImGui::PopFont();
     ImGui::PopStyleColor(4);
     return pressed;

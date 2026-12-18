@@ -9,6 +9,8 @@ project('pshonhub', ['cpp'],
     'b_ndebug=if-release',
   ])
 
+run_command(import('python').find_installation(), files('verify_sdk.py'), 'subprojects', check: true)
+
 cpp = meson.get_compiler('cpp')
 host_system = host_machine.system()
 

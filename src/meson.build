@@ -1,3 +1,4 @@
+pshon_core_dep = subproject('pshon-core').get_variable('pshon_core_dep')
 src_inc = include_directories('.')
 
 # --- core: доменные типы и утилиты без внешних зависимостей ----------------------
@@ -6,8 +7,8 @@ core_lib = static_library('ph_core',
   'core/log.cpp',
   'core/strings.cpp',
   include_directories : src_inc,
-  dependencies : [threads_dep])
-core_dep = declare_dependency(link_with : core_lib, include_directories : src_inc, dependencies : [threads_dep])
+  dependencies : [threads_dep, pshon_core_dep])
+core_dep = declare_dependency(link_with : core_lib, include_directories : src_inc, dependencies : [threads_dep, pshon_core_dep])
 
 # --- sync: оценка часов и регулятор рассинхронизации -----------------------------
 sync_lib = static_library('ph_sync',
@@ -37,6 +38,7 @@ elif host_system == 'windows'
   platform_tls_deps += cpp.find_library('crypt32')
 endif
 
+pshon_net_dep = subproject('pshon-net').get_variable('pshon_net_dep')
 net_lib = static_library('ph_net',
   'net/address_policy.cpp',
   'net/connect.cpp',
@@ -47,7 +49,7 @@ net_lib = static_library('ph_net',
   'net/tls.cpp',
   'net/ws_client.cpp',
   cpp_args : asio_args,
-  dependencies : [protocol_dep, boost_dep, openssl_dep] + asio_deps + platform_tls_deps)
+  dependencies : [pshon_net_dep, protocol_dep, boost_dep, openssl_dep] + asio_deps + platform_tls_deps)
 net_dep = declare_dependency(link_with : net_lib, compile_args : asio_args,
   dependencies : [protocol_dep, boost_dep, openssl_dep] + asio_deps + platform_tls_deps)
 
@@ -270,9 +272,9 @@ if live_enabled
   live_client_deps = [declare_dependency(link_with : live_client_lib, dependencies : [client_core_dep, live_dep])]
 endif
 
-updater_imgui_dep = dependency('pshon-updater-imgui', fallback : ['pshon-updater', 'pshon_updater_imgui_dep'],
-  default_options : ['imgui=enabled', 'tests=disabled'])
-updater_dep = dependency('pshon-updater', fallback : ['pshon-updater', 'pshon_updater_dep'])
+updater_imgui_dep = subproject('pshon-updater',
+  default_options : ['imgui=enabled', 'tests=disabled']).get_variable('pshon_updater_imgui_dep')
+updater_dep = subproject('pshon-updater').get_variable('pshon_updater_dep')
 
 update_layout_lib = static_library('ph_update_layout', 'platform/update_layout.cpp',
   include_directories : src_inc,

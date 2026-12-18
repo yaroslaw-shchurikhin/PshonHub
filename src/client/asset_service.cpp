@@ -1,3 +1,4 @@
+#include <pshon/core/file.hpp>
 #include "client/asset_service.hpp"
 
 #include "core/log.hpp"
@@ -34,21 +35,6 @@ result_t<std::string> read_file(const fs::path& path, size_t max_bytes) {
         return make_error(errc_t::internal, "не удалось прочитать файл");
     }
     return data;
-}
-
-bool write_atomic(const fs::path& path, std::string_view data) {
-    std::error_code ec;
-    fs::create_directories(path.parent_path(), ec);
-    const fs::path temp = path.string() + ".part";
-    {
-        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-        out.write(data.data(), static_cast<std::streamsize>(data.size()));
-        if (!out) {
-            return false;
-        }
-    }
-    fs::rename(temp, path, ec);
-    return !ec;
 }
 
 } // namespace
@@ -109,7 +95,7 @@ result_t<asset_ref_t> asset_service_t::store_local(std::string_view data) const 
         return info.error();
     }
     const std::string id = net::sha256_hex(data);
-    if (!fs::exists(cache_path(id)) && !write_atomic(cache_path(id), data)) {
+    if (!fs::exists(cache_path(id)) && !pshon::core::write_file_atomic(cache_path(id), data)) {
         return make_error(errc_t::internal, "не удалось сохранить изображение в кэш");
     }
     return asset_ref_t{id, info->m_width, info->m_height};
@@ -182,7 +168,7 @@ std::shared_ptr<cancel_source_t> asset_service_t::upload_file(fs::path file, ref
             auto ref = post(ep, "/api/assets", *data, "application/octet-stream", cancel);
             if (ref) {
                 // Свой файл сразу кладём в кэш — не придётся скачивать обратно.
-                write_atomic(cache_path(ref->m_id), *data);
+                pshon::core::write_file_atomic(cache_path(ref->m_id), *data);
             }
             return ref;
         },
@@ -245,7 +231,7 @@ std::shared_ptr<cancel_source_t> asset_service_t::fetch(std::string id, path_cal
             if (net::sha256_hex(response->m_body) != id) {
                 return make_error(errc_t::parse, "контрольная сумма изображения не совпала");
             }
-            if (!write_atomic(path, response->m_body)) {
+            if (!pshon::core::write_file_atomic(path, response->m_body)) {
                 return make_error(errc_t::internal, "не удалось сохранить изображение в кэш");
             }
             log::debug(k_log, "cached {}", id.substr(0, 12));

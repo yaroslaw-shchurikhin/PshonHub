@@ -1,14 +1,14 @@
 # Сервер комнат PshonHub: сборка и минимальный образ для запуска.
 FROM debian:trixie-slim AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        g++ meson ninja-build pkg-config libboost-dev libssl-dev nlohmann-json3-dev ca-certificates \
+        g++ git meson ninja-build pkg-config libboost-dev libssl-dev nlohmann-json3-dev ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-COPY meson.build meson.options ./
+COPY verify_sdk.py meson.build meson.options ./
 COPY src ./src
 COPY tests ./tests
 COPY third_party ./third_party
-COPY subprojects/doctest.wrap ./subprojects/
+COPY subprojects ./subprojects
 RUN meson setup /build -Dclient=false -Dbuildtype=release \
     && ninja -C /build \
     && /build/tests/server_tests \

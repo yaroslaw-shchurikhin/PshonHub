@@ -21,6 +21,7 @@
 
 #include <SDL3/SDL.h>
 #include <imgui.h>
+#include <pshon/app/imgui.hpp>
 #include <imgui_impl_opengl3.h>
 #include <imgui_impl_sdl3.h>
 
@@ -142,7 +143,7 @@ void wakeup() {
 
 struct window_t {
     SDL_Window* m_window = nullptr;
-    ImGuiContext* m_imgui = nullptr;
+    pshon::app::session_t m_session;
     int64_t m_redraw_until_ms = 0;
     // Кадр к этому моменту без событий ввода (window_requests_t::m_redraw_at_ms последнего кадра; 0 — нет).
     int64_t m_redraw_at_ms = 0;
@@ -185,29 +186,23 @@ float ui_scale_for(SDL_Window* window, const config::settings_t& settings) {
     return scale > 0 ? scale : 1.0f;
 }
 
-ImGuiContext* create_imgui(SDL_Window* window, SDL_GLContext gl, const std::filesystem::path& resources,
-                           const config::settings_t& settings) {
-    ImGuiContext* ctx = ImGui::CreateContext();
-    ImGui::SetCurrentContext(ctx);
-    ImGuiIO& io = ImGui::GetIO();
-    io.IniFilename = nullptr;
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-    ui::load_fonts(io.Fonts, resources);
-    ImGui_ImplSDL3_InitForOpenGL(window, gl);
-    ImGui_ImplOpenGL3_Init(k_glsl);
-    ui::apply_theme(settings.m_theme, ui_scale_for(window, settings));
-    return ctx;
-}
-
-void destroy_imgui(window_t& w) {
-    if (!w.m_imgui) {
-        return;
+bool create_imgui(window_t& target, SDL_GLContext gl, const std::filesystem::path& resources,
+                  const config::settings_t& settings) {
+    if (!target.m_session.start(
+            [&](ImGuiIO& io) {
+                io.IniFilename = nullptr;
+                ui::load_fonts(io.Fonts, resources);
+                return true;
+            },
+            [&] { return ImGui_ImplSDL3_InitForOpenGL(target.m_window, gl); },
+            {ImGui_ImplSDL3_Shutdown, ImGui_ImplSDL3_NewFrame},
+            [] { return ImGui_ImplOpenGL3_Init(k_glsl); },
+            {ImGui_ImplOpenGL3_Shutdown, ImGui_ImplOpenGL3_NewFrame})) {
+        log::error(k_log, "ImGui initialization failed");
+        return false;
     }
-    ImGui::SetCurrentContext(w.m_imgui);
-    ImGui_ImplOpenGL3_Shutdown();
-    ImGui_ImplSDL3_Shutdown();
-    ImGui::DestroyContext(w.m_imgui);
-    w.m_imgui = nullptr;
+    ui::apply_theme(settings.m_theme, ui_scale_for(target.m_window, settings));
+    return true;
 }
 
 SDL_WindowID event_window(const SDL_Event& e) {
@@ -589,7 +584,9 @@ bool application_t::init() {
         m_app->broadcast_layout() = {};
     }
     const auto& settings = m_app->settings();
-    m_main.m_imgui = create_imgui(m_main.m_window, m_gl, m_resources, settings);
+    if (!create_imgui(m_main, m_gl, m_resources, settings)) {
+        return false;
+    }
 
 #if defined(__linux__)
     const SDL_PropertiesID props = SDL_GetWindowProperties(m_main.m_window);
@@ -739,8 +736,14 @@ void application_t::open_pip() {
             }
         }
         SDL_GL_MakeCurrent(m_pip.m_window, m_gl);
-        m_pip.m_imgui = create_imgui(m_pip.m_window, m_gl, m_resources, s);
-        ImGui::SetCurrentContext(m_main.m_imgui);
+        if (!create_imgui(m_pip, m_gl, m_resources, s)) {
+            SDL_GL_MakeCurrent(m_main.m_window, m_gl);
+            SDL_DestroyWindow(m_pip.m_window);
+            m_pip.m_window = nullptr;
+            m_app->notify("Не удалось инициализировать PiP", ui::toast_level_t::error);
+            return;
+        }
+        ImGui::SetCurrentContext(m_main.m_session.context());
     }
     apply_pip_window();
     SDL_ShowWindow(m_pip.m_window);
@@ -772,11 +775,11 @@ void application_t::open_pip() {
 }
 
 void application_t::release_pip_mouse_buttons(SDL_MouseButtonFlags os_buttons_mask) {
-    if (!m_pip.m_window || !m_pip.m_imgui) {
+    if (!m_pip.m_window || !m_pip.m_session.context()) {
         return;
     }
     ImGuiContext* prev = ImGui::GetCurrentContext();
-    ImGui::SetCurrentContext(m_pip.m_imgui);
+    ImGui::SetCurrentContext(m_pip.m_session.context());
     const ImGuiIO& io = ImGui::GetIO();
     struct button_map_t {
         int m_imgui;
@@ -809,9 +812,9 @@ void application_t::close_pip() {
     }
     save_geometry();
     release_pip_mouse_buttons(0);
-    if (m_pip.m_imgui) {
+    if (m_pip.m_session.context()) {
         ImGuiContext* prev = ImGui::GetCurrentContext();
-        ImGui::SetCurrentContext(m_pip.m_imgui);
+        ImGui::SetCurrentContext(m_pip.m_session.context());
         ImGui::GetIO().AddMousePosEvent(-FLT_MAX, -FLT_MAX);
         ImGui::SetCurrentContext(prev);
     }
@@ -868,9 +871,9 @@ void application_t::handle_requests(const ui::window_requests_t& r) {
             windows.push_back(&dw.m_win);
         }
         for (window_t* w : windows) {
-            if (w->m_imgui) {
+            if (w->m_session.context()) {
                 ImGuiContext* prev = ImGui::GetCurrentContext();
-                ImGui::SetCurrentContext(w->m_imgui);
+                ImGui::SetCurrentContext(w->m_session.context());
                 ui::apply_theme(m_app->settings().m_theme, ui_scale_for(w->m_window, m_app->settings()));
                 ImGui::SetCurrentContext(prev);
                 w->touch(time::steady_ms());
@@ -963,7 +966,7 @@ void application_t::process_event(const SDL_Event& e) {
     }
     if (e.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED || e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED) {
         ImGuiContext* prev = ImGui::GetCurrentContext();
-        ImGui::SetCurrentContext(target->m_imgui);
+        ImGui::SetCurrentContext(target->m_session.context());
         ui::apply_theme(m_app->settings().m_theme, ui_scale_for(target->m_window, m_app->settings()));
         ImGui::SetCurrentContext(prev);
     }
@@ -981,7 +984,7 @@ void application_t::process_event(const SDL_Event& e) {
         }
         m_main.m_dirty = true;
     }
-    ImGui::SetCurrentContext(target->m_imgui);
+    ImGui::SetCurrentContext(target->m_session.context());
     ImGui_ImplSDL3_ProcessEvent(&e);
     target->touch(now_ms);
 }
@@ -1188,8 +1191,12 @@ bool application_t::open_detached(uint64_t watch_id) {
     dw.m_state.m_watch = watch_id;
     dw.m_state.m_on_top_unsupported = caps.m_always_on_top ? std::string() : caps.m_always_on_top_note;
     SDL_GL_MakeCurrent(window, m_gl);
-    dw.m_win.m_imgui = create_imgui(window, m_gl, m_resources, s);
-    ImGui::SetCurrentContext(m_main.m_imgui);
+    if (!create_imgui(dw.m_win, m_gl, m_resources, s)) {
+        SDL_GL_MakeCurrent(m_main.m_window, m_gl);
+        SDL_DestroyWindow(window);
+        return false;
+    }
+    ImGui::SetCurrentContext(m_main.m_session.context());
     SDL_GL_MakeCurrent(m_main.m_window, m_gl);
     SDL_ShowWindow(window);
     dw.m_win.touch(time::steady_ms());
@@ -1215,8 +1222,8 @@ void application_t::close_detached_window(uint64_t watch, std::string_view reaso
         m_detached_places[watch] = place;
     }
     SDL_GL_MakeCurrent(m_main.m_window, m_gl);
-    destroy_imgui(dw.m_win);
-    ImGui::SetCurrentContext(m_main.m_imgui);
+    dw.m_win.m_session.stop();
+    ImGui::SetCurrentContext(m_main.m_session.context());
     SDL_DestroyWindow(dw.m_win.m_window);
     m_detached.erase(it);
     // Кадр эфира переходит в плитку главного окна (или текстура освобождается вместе с просмотром).
@@ -1372,9 +1379,7 @@ int application_t::compute_timeout_ms() {
 
 void application_t::begin_window_frame(window_t& w) {
     SDL_GL_MakeCurrent(w.m_window, m_gl);
-    ImGui::SetCurrentContext(w.m_imgui);
-    ImGui_ImplOpenGL3_NewFrame();
-    ImGui_ImplSDL3_NewFrame();
+    w.m_session.prepare_frame();
 }
 
 void application_t::end_window_frame(window_t& w, ImVec4 bg, std::string& shot,
@@ -1584,7 +1589,7 @@ void application_t::frame() {
     }
 
     window_t& video_window = m_pip_open ? m_pip : m_main;
-    const bool video_visible = video_window.visible() && !(m_pip_open && !m_pip.m_imgui);
+    const bool video_visible = video_window.visible() && !(m_pip_open && !m_pip.m_session.context());
     update_video_decoding(video_visible, now_ms);
     // Комната в фоне или её эфир открыт плиткой: видео не декодируется, и последний кадр в текстуре
     // устарел. Без сброса возвращённая плитка общего видео показала бы стоп-кадр до первого нового.
@@ -1648,7 +1653,7 @@ void application_t::frame() {
             render_detached(watch, dw);
         }
     }
-    ImGui::SetCurrentContext(m_main.m_imgui);
+    ImGui::SetCurrentContext(m_main.m_session.context());
 }
 
 int application_t::run(int argc, char** argv) {
@@ -1695,19 +1700,21 @@ int application_t::run(int argc, char** argv) {
     }
     while (m_running) {
         SDL_Event event;
-        if (SDL_WaitEventTimeout(&event, compute_timeout_ms())) {
-            process_event(event);
-            while (SDL_PollEvent(&event)) {
+        pshon::app::pump_once(
+            [&] { return SDL_WaitEventTimeout(&event, compute_timeout_ms()); },
+            [&] { return SDL_PollEvent(&event); },
+            [&] {
                 process_event(event);
-            }
-        }
-        if (!m_running) {
-            break;
-        }
-        frame();
-        if (m_app->exit_requested()) {
-            m_running = false;
-        }
+                return true;
+            },
+            [&] {
+                if (m_running) {
+                    frame();
+                    if (m_app->exit_requested()) {
+                        m_running = false;
+                    }
+                }
+            });
     }
     shutdown();
     return m_exit_code;
@@ -1802,7 +1809,7 @@ void application_t::selftest_step(int64_t now_ms) {
     // Окно ImGui главного окна, отрисованное в последнем кадре, по части имени (дочерние окна
     // называются путём от родителя).
     const auto active_window = [&](std::string_view part) -> const ImGuiWindow* {
-        ImGui::SetCurrentContext(m_main.m_imgui);
+        ImGui::SetCurrentContext(m_main.m_session.context());
         for (const ImGuiWindow* w : ImGui::GetCurrentContext()->Windows) {
             if (w->Active && std::string_view(w->Name).find(part) != std::string_view::npos) {
                 return w;
@@ -1980,7 +1987,7 @@ void application_t::selftest_step(int64_t now_ms) {
         break;
     case 13:
         if (elapsed > 300) {
-            ImGui::SetCurrentContext(m_main.m_imgui);
+            ImGui::SetCurrentContext(m_main.m_session.context());
             // Окно настроек комнаты могло ещё не открыться — закрывать нечего.
             if (ImGui::GetCurrentContext()->OpenPopupStack.Size > 0) {
                 ImGui::ClosePopupToLevel(0, false);
@@ -2049,7 +2056,7 @@ void application_t::selftest_step(int64_t now_ms) {
     case 19:
         m_app->settings().m_youtube_auth_browser = t.m_saved_auth_browser;
         if (elapsed > 300 && m_screenshot_main.empty()) {
-            ImGui::SetCurrentContext(m_main.m_imgui);
+            ImGui::SetCurrentContext(m_main.m_session.context());
             if (ImGui::GetCurrentContext()->OpenPopupStack.Size > 0) {
                 ImGui::ClosePopupToLevel(0, false);
             }
@@ -2060,7 +2067,7 @@ void application_t::selftest_step(int64_t now_ms) {
     case 20:
         // Контекстное меню строки очереди: правый щелчок по первой строке списка.
         if (elapsed > 500) {
-            ImGui::SetCurrentContext(m_main.m_imgui);
+            ImGui::SetCurrentContext(m_main.m_session.context());
             const ImGuiWindow* list = nullptr;
             for (const ImGuiWindow* w : ImGui::GetCurrentContext()->Windows) {
                 if (std::string_view(w->Name).find("##queue_list") != std::string_view::npos && w->Active) {
@@ -2083,7 +2090,7 @@ void application_t::selftest_step(int64_t now_ms) {
         break;
     case 21:
         if (elapsed > 800) {
-            ImGui::SetCurrentContext(m_main.m_imgui);
+            ImGui::SetCurrentContext(m_main.m_session.context());
             if (ImGui::GetCurrentContext()->OpenPopupStack.Size == 0) {
                 fail("queue context menu did not open");
                 break;
@@ -2094,7 +2101,7 @@ void application_t::selftest_step(int64_t now_ms) {
         break;
     case 22:
         if (elapsed > 300) {
-            ImGui::SetCurrentContext(m_main.m_imgui);
+            ImGui::SetCurrentContext(m_main.m_session.context());
             ImGui::ClosePopupToLevel(0, false);
             m_main_state.m_tab = ui::sidebar_tab_t::history;
             next();
@@ -2126,7 +2133,7 @@ void application_t::selftest_step(int64_t now_ms) {
         break;
     case 25:
         if (elapsed > 1000) {
-            ImGui::SetCurrentContext(m_main.m_imgui);
+            ImGui::SetCurrentContext(m_main.m_session.context());
             if (ImGui::GetCurrentContext()->OpenPopupStack.Size == 0) {
                 fail("companion dialog did not open");
                 break;
@@ -2141,7 +2148,7 @@ void application_t::selftest_step(int64_t now_ms) {
         break;
     case 26:
         if (elapsed > 300) {
-            ImGui::SetCurrentContext(m_main.m_imgui);
+            ImGui::SetCurrentContext(m_main.m_session.context());
             ImGui::ClosePopupToLevel(0, false);
             m_main_state.m_tab = ui::sidebar_tab_t::queue;
             if (!ui::streams_section_available(*m_app)) {
@@ -2584,7 +2591,7 @@ void application_t::selftest_step(int64_t now_ms) {
             break;
         }
         if (m_main_state.m_room_switcher_visible) {
-            ImGui::SetCurrentContext(m_main.m_imgui);
+            ImGui::SetCurrentContext(m_main.m_session.context());
             ImGui::ClosePopupToLevel(0, false);
             m_main.m_dirty = true;
             break;
@@ -2910,7 +2917,7 @@ std::string application_t::selftest_stage_overlay(int64_t now_ms) {
         if (!m_screenshot_main.empty()) {
             return {};
         }
-        ImGui::SetCurrentContext(m_main.m_imgui);
+        ImGui::SetCurrentContext(m_main.m_session.context());
         ImGui::ClosePopupToLevel(0, false);
         next();
         return {};
@@ -2960,7 +2967,7 @@ std::string application_t::selftest_stage_overlay(int64_t now_ms) {
             log::info("selftest", "main frame: controls faded after {} ms of pointer rest", elapsed);
             m_selftest_pointer = selftest_pointer_t{ImVec2(-FLT_MAX, -FLT_MAX), false};
             // Клавиатурная навигация идёт по окну в фокусе — как после щелчка по главному окну.
-            ImGui::SetCurrentContext(m_main.m_imgui);
+            ImGui::SetCurrentContext(m_main.m_session.context());
             ImGui::SetWindowFocus("##main");
             next();
             return {};
@@ -2976,7 +2983,7 @@ std::string application_t::selftest_stage_overlay(int64_t now_ms) {
         // Нажатие и отпускание ImGui разбирает по кадру на каждое, а итог Tab применяет кадром позже. При медленных
         // кадрах (виртуальная машина CI) новые Tab копились бы в очереди и уводили фокус с кнопок уже после проверки:
         // следующее нажатие — только когда предыдущее разобрано до конца.
-        if (const ImGuiContext& g = *m_main.m_imgui;
+        if (const ImGuiContext& g = *m_main.m_session.context();
             m_selftest_key || !g.InputEventsQueue.empty() || g.NavMoveSubmitted || g.NavMoveScoringItems ||
             g.NavMoveForwardToNextFrame) {
             m_main.m_dirty = true;
@@ -3011,7 +3018,7 @@ std::string application_t::selftest_stage_overlay(int64_t now_ms) {
         if (!m_screenshot_main.empty()) {
             return {};
         }
-        ImGui::SetCurrentContext(m_main.m_imgui);
+        ImGui::SetCurrentContext(m_main.m_session.context());
         ImGui::SetWindowFocus(nullptr); // фокус ушёл из окна
         m_main.m_dirty = true;
         next();
@@ -3061,7 +3068,7 @@ bool application_t::selftest_gesture(ImVec2 from, ImVec2 to) {
 }
 
 std::vector<client::broadcast_tile_t> application_t::selftest_stage_tiles(ImVec2& origin, ImVec2& size) {
-    ImGui::SetCurrentContext(m_main.m_imgui);
+    ImGui::SetCurrentContext(m_main.m_session.context());
     for (const ImGuiWindow* w : ImGui::GetCurrentContext()->Windows) {
         if (w->Active && std::string_view(w->Name).find("##streams_stage") != std::string_view::npos) {
             origin = w->Pos;
@@ -3482,7 +3489,7 @@ void application_t::selftest_live_step(int64_t now_ms) {
         m_screenshot_main = path_to_utf8(t.m_dir / name);
     };
     const auto close_popups = [&] {
-        ImGui::SetCurrentContext(m_main.m_imgui);
+        ImGui::SetCurrentContext(m_main.m_session.context());
         if (ImGui::GetCurrentContext()->OpenPopupStack.Size > 0) {
             ImGui::ClosePopupToLevel(0, false);
         }
@@ -4616,7 +4623,7 @@ void application_t::selftest_multi_step(int64_t now_ms) {
             break;
         }
         if (t.m_overlay_step == 2) {
-            ImGui::SetCurrentContext(m_main.m_imgui);
+            ImGui::SetCurrentContext(m_main.m_session.context());
             ImGui::ClosePopupToLevel(0, false);
             m_selftest_pointer.reset();
             t.m_overlay_step = 0;
@@ -5227,8 +5234,8 @@ void application_t::shutdown() {
         m_app->backdrop().release();
         m_app->player().shutdown();
     }
-    destroy_imgui(m_pip);
-    destroy_imgui(m_main);
+    m_pip.m_session.stop();
+    m_main.m_session.stop();
     m_app.reset();
     if (m_pip.m_window) {
         SDL_DestroyWindow(m_pip.m_window);

@@ -3,6 +3,8 @@
 
 #include <SDL3/SDL_filesystem.h>
 #include <SDL3/SDL_misc.h>
+#include <pshon/platform/open.hpp>
+#include <pshon/platform/desktop.hpp>
 #include <SDL3/SDL_stdinc.h>
 #include <SDL3/SDL_video.h>
 
@@ -18,13 +20,11 @@ std::filesystem::path data_dir() {
         std::filesystem::create_directories(out, ec);
         return out;
     }
-    char* path = SDL_GetPrefPath("PshonHub", "PshonHub");
-    if (!path) {
+    auto path = pshon::platform::data_directory("PshonHub", "PshonHub");
+    if (path.empty()) {
         return std::filesystem::temp_directory_path() / "PshonHub";
     }
-    std::filesystem::path out = utf8_to_path(path);
-    SDL_free(path);
-    return out;
+    return path;
 }
 
 std::filesystem::path resource_dir() {
@@ -72,7 +72,7 @@ std::string platform_name() {
 }
 
 bool open_url(const std::string& url) {
-    return SDL_OpenURL(url.c_str());
+    return pshon::platform::open_external(url, SDL_OpenURL) == pshon::platform::launch_result::accepted;
 }
 
 const char* hotkey_label(hotkey_t key) {
