@@ -7,6 +7,7 @@
 
 #include <filesystem>
 #include <format>
+#include <initializer_list>
 #include <system_error>
 
 namespace ph::tools {
@@ -31,6 +32,61 @@ std::string last_error_line(std::string_view text) {
         }
     }
     return str::truncate_utf8(str::trim(found), 400);
+}
+
+std::string matching_line(std::string_view text, std::initializer_list<std::string_view> needles) {
+    std::string_view prefixed;
+    std::string_view any;
+    for (const auto raw : str::split(text, '\n')) {
+        const std::string_view line = str::trim(raw);
+        if (line.empty()) {
+            continue;
+        }
+        const std::string lower = str::to_lower(line);
+        bool matched = false;
+        for (const std::string_view needle : needles) {
+            if (lower.find(needle) != std::string_view::npos) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            continue;
+        }
+        if (line.starts_with("ERROR:") || line.starts_with("WARNING:")) {
+            prefixed = line;
+        } else {
+            any = line;
+        }
+    }
+    const std::string_view chosen = !prefixed.empty() ? prefixed : any;
+    return chosen.empty() ? last_error_line(text) : str::truncate_utf8(chosen, 400);
+}
+
+// Для журнала объединяем последнюю ошибку с самым содержательным предупреждением (HTTP 403,
+// таймаут API, сбой JS-задачи), не забивая строку общим следствием про «only images».
+std::string stderr_summary(std::string_view text) {
+    const std::string err = last_error_line(text);
+    std::string_view useful_warning;
+    std::string_view last_warning;
+    for (const auto raw : str::split(text, '\n')) {
+        const std::string_view line = str::trim(raw);
+        if (!line.starts_with("WARNING:")) {
+            continue;
+        }
+        last_warning = line;
+        if (str::to_lower(line).find("only images are available") == std::string::npos) {
+            useful_warning = line;
+        }
+    }
+    const std::string_view warning = !useful_warning.empty() ? useful_warning : last_warning;
+    if (warning.empty() || warning == err) {
+        return err;
+    }
+    if (err.empty()) {
+        return str::truncate_utf8(warning, 600);
+    }
+    return str::truncate_utf8(std::format("{} | {}", err, warning), 600);
 }
 
 // Каталог из сообщения yt-dlp «could not find <браузер> cookies database in "<путь>"».
@@ -126,18 +182,8 @@ std::string explain_ytdlp_error(std::string_view text) {
     }
     if (has("sign in to confirm") || has("not a bot")) {
         return "YouTube требует подтверждения, что вы не бот. Попробуйте включить прокси, сменить его адрес "
-               "или обновить yt-dlp. (" + detail + ")";
-    }
-    if (has("no supported javascript runtime") || has("js runtime") || has("javascript runtime")) {
-        return "yt-dlp нужен JavaScript-рантайм (deno) для YouTube. Установите deno или укажите путь в "
-               "настройках зависимостей. (" + detail + ")";
-    }
-    if (has("ejs") && (has("challenge") || has("solver"))) {
-        return "yt-dlp не смог решить JS-задачу YouTube: обновите yt-dlp или разрешите загрузку компонентов EJS. (" +
-               detail + ")";
-    }
-    if (has("signature extraction failed") || has("nsig extraction failed") || has("unable to extract")) {
-        return "yt-dlp устарел для текущей версии сайта — обновите его в настройках зависимостей. (" + detail + ")";
+               "или обновить yt-dlp. (" +
+               matching_line(text, {"sign in to confirm", "not a bot"}) + ")";
     }
     if (has("private video")) {
         return "Видео приватное.";
@@ -151,11 +197,45 @@ std::string explain_ytdlp_error(std::string_view text) {
     if (has("is not currently live") || has("is offline")) {
         return "Канал сейчас не в эфире.";
     }
-    if (has("requested format is not available")) {
-        return "Выбранное качество недоступно для этого видео.";
+    if (has("no supported javascript runtime")) {
+        return "yt-dlp нужен JavaScript-рантайм (deno) для YouTube. Установите deno или укажите путь в "
+               "настройках зависимостей. (" +
+               matching_line(text, {"no supported javascript runtime"}) + ")";
+    }
+    // Проверку сбоя JS-задачи держим раньше общей проверки js/javascript runtime: предупреждение
+    // «n challenge solving failed» упоминает JavaScript runtime даже тогда, когда deno установлен.
+    if (has("challenge solving failed") || (has("ejs") && (has("challenge") || has("solver")))) {
+        return "yt-dlp не смог решить JS-задачу YouTube: обновите yt-dlp или разрешите загрузку компонентов EJS. (" +
+               matching_line(text, {"challenge solving failed", "ejs"}) + ")";
+    }
+    if (has("js runtime") || has("javascript runtime")) {
+        return "yt-dlp нужен JavaScript-рантайм (deno) для YouTube. Установите deno или укажите путь в "
+               "настройках зависимостей. (" +
+               matching_line(text, {"js runtime", "javascript runtime"}) + ")";
+    }
+    if (has("signature extraction failed") || has("nsig extraction failed")) {
+        return "yt-dlp устарел для текущей версии сайта — обновите его в настройках зависимостей. (" +
+               matching_line(text, {"signature extraction failed", "nsig extraction failed"}) + ")";
+    }
+    if (has("http error 429")) {
+        return "Сайт временно ограничил запросы с этого IP-адреса (HTTP 429) — так бывает с общими адресами VPN "
+               "и прокси. Смените сервер VPN/прокси или повторите чуть позже.";
+    }
+    if (has("http error 403")) {
+        return "Сайт отклоняет запросы с этого IP-адреса (HTTP 403) — так бывает с общими адресами VPN и прокси. "
+               "Смените сервер VPN/прокси и нажмите «Повторить».";
     }
     if (has("unable to download") || has("timed out") || has("connection") || has("proxy")) {
-        return "Сетевая ошибка yt-dlp — проверьте подключение и настройки прокси. (" + detail + ")";
+        return "Сетевая ошибка yt-dlp — проверьте подключение и настройки прокси. (" +
+               matching_line(text, {"unable to download", "timed out", "connection", "proxy"}) + ")";
+    }
+    if (has("unable to extract")) {
+        return "yt-dlp устарел для текущей версии сайта — обновите его в настройках зависимостей. (" +
+               matching_line(text, {"unable to extract"}) + ")";
+    }
+    if (has("requested format is not available") || has("only images are available")) {
+        return "Сайт не вернул доступных видеопотоков — попробуйте сменить сервер VPN/прокси или обновить yt-dlp "
+               "в настройках зависимостей.";
     }
     return detail.empty() ? std::string("yt-dlp завершился с ошибкой") : detail;
 }
@@ -171,8 +251,10 @@ result_t<nlohmann::json> ytdlp_t::dump_json(const std::string& url, const std::v
     if (config.m_executable.empty()) {
         return make_error(errc_t::not_found, "yt-dlp не найден. Установите его в настройках зависимостей.");
     }
+    // Не передаём --no-warnings: предупреждения в stderr содержат первопричину (HTTP 403/429,
+    // таймаут API, сбой JS-задачи), тогда как --dump-single-json оставляет stdout чистым JSON.
     std::vector<std::string> args = {
-        "--dump-single-json", "--no-warnings", "--no-progress", "--ignore-config", "--no-cache-dir",
+        "--dump-single-json", "--no-progress", "--ignore-config", "--no-cache-dir",
         // Короткий сетевой таймаут и без повторов извлечения: если сайт недоступен (блокировка,
         // нерабочий прокси), пользователь узнаёт об этом за секунды, а не через минуту.
         "--encoding", "utf-8", "--socket-timeout", "8", "--extractor-retries", "0",
@@ -207,7 +289,7 @@ result_t<nlohmann::json> ytdlp_t::dump_json(const std::string& url, const std::v
         return result.error();
     }
     if (result->m_exit_code != 0) {
-        log::warn(k_log, "exit {}: {}", result->m_exit_code, last_error_line(result->m_stderr));
+        log::warn(k_log, "exit {}: {}", result->m_exit_code, stderr_summary(result->m_stderr));
         if (cookies_failed) {
             *cookies_failed = ytdlp_cookies_error(result->m_stderr);
         }

@@ -364,6 +364,53 @@ TEST_CASE("yt-dlp errors are explained, including browser sign-in problems") {
               .find("подписчикам") != std::string::npos);
     CHECK(explain_ytdlp_error("ERROR: [twitch:vod] 1: Your account does not have access to this subscriber-only content")
               .find("нет подписки") != std::string::npos);
+
+    // Многострочный stderr с предупреждениями: первопричина (403/429/таймаут/EJS/deno) важнее
+    // итогового «Requested format is not available».
+    const std::string blocked_403 = explain_ytdlp_error(
+        "WARNING: [youtube] f_U21TMP6zQ: Unable to download API page: HTTP Error 403: Forbidden\n"
+        "WARNING: Only images are available for download. use --list-formats to see them\n"
+        "ERROR: [youtube] f_U21TMP6zQ: Requested format is not available. Use --list-formats for a list of available formats\n");
+    CHECK(blocked_403.find("HTTP 403") != std::string::npos);
+    CHECK(blocked_403.find("VPN") != std::string::npos);
+    CHECK(blocked_403.find("качество") == std::string::npos);
+
+    const std::string timeout_then_403 = explain_ytdlp_error(
+        "WARNING: [youtube] f_U21TMP6zQ: Unable to download API page: Read timed out. (read timeout=8.0)\n"
+        "WARNING: [youtube] f_U21TMP6zQ: Unable to download API page: HTTP Error 403: Forbidden\n"
+        "ERROR: [youtube] f_U21TMP6zQ: Requested format is not available.\n");
+    CHECK(timeout_then_403.find("HTTP 403") != std::string::npos);
+
+    const std::string rate_429 = explain_ytdlp_error(
+        "WARNING: [youtube] x: Unable to download API page: HTTP Error 429: Too Many Requests\n"
+        "ERROR: [youtube] x: Requested format is not available.\n");
+    CHECK(rate_429.find("HTTP 429") != std::string::npos);
+
+    const std::string api_timeout = explain_ytdlp_error(
+        "WARNING: [youtube] x: Unable to download API page: Read timed out. (read timeout=8.0)\n"
+        "ERROR: [youtube] x: Requested format is not available.\n");
+    CHECK(api_timeout.find("Сетевая ошибка") != std::string::npos);
+    CHECK(api_timeout.find("Read timed out") != std::string::npos);
+    CHECK(api_timeout.find("Requested format") == std::string::npos);
+
+    const std::string ejs_failed = explain_ytdlp_error(
+        "WARNING: [youtube] x: n challenge solving failed: Some formats may be missing. "
+        "Ensure you have a supported JavaScript runtime and challenge solver script distribution\n"
+        "ERROR: [youtube] x: Requested format is not available.\n");
+    CHECK(ejs_failed.find("EJS") != std::string::npos);
+    CHECK(ejs_failed.find("JS-задачу") != std::string::npos);
+    CHECK(ejs_failed.find("Установите deno") == std::string::npos);
+
+    const std::string no_deno = explain_ytdlp_error(
+        "WARNING: [youtube] No supported JavaScript runtime could be found\n"
+        "WARNING: [youtube] x: n challenge solving failed: Some formats may be missing\n"
+        "ERROR: [youtube] x: Requested format is not available.\n");
+    CHECK(no_deno.find("deno") != std::string::npos);
+
+    const std::string bare_no_formats = explain_ytdlp_error(
+        "ERROR: [youtube] x: Requested format is not available. Use --list-formats for a list of available formats\n");
+    CHECK(bare_no_formats.find("видеопотоков") != std::string::npos);
+    CHECK(bare_no_formats.find("Выбранное качество") == std::string::npos);
 }
 
 #if !defined(_WIN32)
@@ -379,6 +426,10 @@ TEST_CASE("browser sign-in is used only when YouTube requires it") {
         std::ofstream out(script);
         out << "#!/bin/sh\n"
             << "echo \"$*\" >> '" << log_file.string() << "'\n"
+            << "case \"$*\" in *IpBlocked01*)\n"
+            << "  echo 'WARNING: [youtube] IpBlocked01: Unable to download API page: HTTP Error 403: Forbidden' >&2;\n"
+            << "  echo 'ERROR: [youtube] IpBlocked01: Requested format is not available' >&2;\n"
+            << "  exit 1;; esac\n"
             << "case \"$*\" in *NoSession01*)\n"
             << "  echo 'ERROR: [youtube] NoSession01: Sign in to confirm your age. This video may be inappropriate' >&2;"
             << " exit 1;; esac\n"
@@ -411,6 +462,14 @@ TEST_CASE("browser sign-in is used only when YouTube requires it") {
     auto c = calls();
     REQUIRE(c.size() == 1);
     CHECK(c[0].find("--cookies-from-browser") == std::string::npos);
+    CHECK(c[0].find("--no-warnings") == std::string::npos);
+
+    // Отказ YouTube по IP (HTTP 403 в WARNING + Requested format в ERROR) не скрывается за
+    // ошибкой качества и не вызывает повтор с cookies браузера.
+    auto ip_blocked = source.resolve_input("https://youtu.be/IpBlocked01", ctx);
+    REQUIRE_FALSE(ip_blocked);
+    CHECK(ip_blocked.error().m_message.find("HTTP 403") != std::string::npos);
+    CHECK(calls().size() == 1);
 
     // Видео 18+: сначала без входа, затем с cookies выбранного браузера.
     REQUIRE(source.resolve_input("https://youtu.be/AgeLimited1", ctx));
