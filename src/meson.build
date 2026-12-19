@@ -126,7 +126,7 @@ source_live_lib = static_library('ph_source_live', 'sources/live/live_source.cpp
 sources_dep = declare_dependency(
   link_with : [source_youtube_lib, source_twitch_lib, source_kick_lib, source_kodik_lib, source_web_lib,
     source_direct_lib, source_local_lib, source_live_lib, ytdlp_formats_lib, source_chat_common_lib],
-  dependencies : [tools_dep, zlib_dep, media_dep, json_dep])
+  dependencies : [tools_dep, media_dep, json_dep])
 
 # --- player: интерфейс и бэкенд libmpv --------------------------------------------
 mpv_dep = dependency('mpv', version : '>=0.35')

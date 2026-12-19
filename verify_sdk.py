@@ -15,7 +15,6 @@ FAILED_MARKER = '.pshon_sdk_verify_failed'
 UNVERIFIED_MARKER = '.pshon_sdk_unverified'
 STAMP_NAME = 'pshon_sdk_verified.stamp'
 ARTIFACT_SUFFIXES = frozenset(('.o', '.obj', '.a', '.lib'))
-CLOCK_MARGIN = 2.0
 REVISION = re.compile(r'[0-9a-f]{40}')
 DIGEST = re.compile(r'[0-9a-f]{64}')
 CANDIDATE = re.compile(r'pshon-[a-z0-9_-]+-([0-9a-f]{40})')
@@ -234,7 +233,7 @@ def write_if_changed(path, text):
 def record_failure(stamp, started):
     marker = stamp.parent / FAILED_MARKER
     if not marker.exists():
-        marker.write_text(f'{started - CLOCK_MARGIN!r}\n', encoding='utf-8')
+        marker.write_text(f'{started!r}\n', encoding='utf-8')
     stamp.unlink(missing_ok=True)
 
 
