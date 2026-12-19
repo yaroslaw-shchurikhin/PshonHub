@@ -255,6 +255,9 @@ result_t<nlohmann::json> ytdlp_t::dump_json(const std::string& url, const std::v
     // таймаут API, сбой JS-задачи), тогда как --dump-single-json оставляет stdout чистым JSON.
     std::vector<std::string> args = {
         "--dump-single-json", "--no-progress", "--ignore-config", "--no-cache-dir",
+        // Приложение само выбирает потоки из formats и не использует requested_formats; без этого флага
+        // yt-dlp проверяет форматы с пометкой __needs_testing, скачивая фрагменты во временный файл .tmp.
+        "--no-check-formats",
         // Короткий сетевой таймаут и без повторов извлечения: если сайт недоступен (блокировка,
         // нерабочий прокси), пользователь узнаёт об этом за секунды, а не через минуту.
         "--encoding", "utf-8", "--socket-timeout", "8", "--extractor-retries", "0",
@@ -279,6 +282,13 @@ result_t<nlohmann::json> ytdlp_t::dump_json(const std::string& url, const std::v
     process_options_t options;
     options.m_timeout = config.m_timeout;
     options.m_cancel = cancel;
+    // На Windows рабочий каталог процесса часто защищён от записи (C:\Windows\system32, Program Files),
+    // а yt-dlp сводит пустой каталог временных файлов к «.». Запускаем его во временном каталоге.
+    std::error_code temp_ec;
+    if (const auto temp_dir = std::filesystem::temp_directory_path(temp_ec);
+        !temp_ec && !temp_dir.empty() && std::filesystem::is_directory(temp_dir, temp_ec)) {
+        options.m_working_dir = temp_dir;
+    }
     log::debug(k_log, "resolving {}", url);
     auto result = run_process(config.m_executable, args, options);
     if (!result) {

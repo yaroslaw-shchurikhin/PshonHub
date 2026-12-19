@@ -15,6 +15,7 @@ struct process_options_t {
     std::chrono::milliseconds m_timeout{60'000};
     size_t m_max_output = 32 * 1024 * 1024; // защита от неограниченного вывода
     cancel_token_t m_cancel;
+    std::filesystem::path m_working_dir; // пусто — наследовать рабочий каталог процесса
 };
 
 struct process_result_t {

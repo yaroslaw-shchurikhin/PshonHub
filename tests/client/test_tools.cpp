@@ -2,6 +2,7 @@
 #include "test_support.hpp"
 #include "tools/dependencies.hpp"
 #include "tools/process.hpp"
+#include "tools/ytdlp.hpp"
 #include "tools/zip_extract.hpp"
 
 #include <doctest/doctest.h>
@@ -267,5 +268,53 @@ TEST_CASE("run_process cancellation does not hang when grandchild inherits pipes
     REQUIRE_FALSE(res);
     CHECK(res.error().m_code == errc_t::cancelled);
     CHECK(elapsed < std::chrono::seconds(2));
+}
+
+TEST_CASE("run_process uses working directory when specified") {
+    const fs::path dir = fresh_dir("pshonhub_proc_cwd");
+    fs::create_directories(dir);
+    tools::process_options_t options;
+    options.m_timeout = std::chrono::seconds(10);
+    options.m_working_dir = dir;
+    auto res = tools::run_process("/bin/sh", {"-c", "pwd"}, options);
+    REQUIRE(res);
+    CHECK(res->m_exit_code == 0);
+    std::string out = res->m_stdout;
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) {
+        out.pop_back();
+    }
+    CHECK(fs::weakly_canonical(out) == fs::weakly_canonical(dir));
+    fs::remove_all(dir);
+}
+
+TEST_CASE("ytdlp_t::dump_json runs in temp directory with --no-check-formats") {
+    const fs::path dir = fresh_dir("pshonhub_ytdlp_cwd");
+    fs::create_directories(dir);
+    const fs::path script = dir / "yt-dlp";
+    const fs::path cwd_file = dir / "cwd.txt";
+    const fs::path args_file = dir / "args.txt";
+    {
+        std::ofstream out(script);
+        out << "#!/bin/sh\n"
+            << "pwd > '" << cwd_file.string() << "'\n"
+            << "printf '%s' \"$*\" > '" << args_file.string() << "'\n"
+            << "echo '{}'\n";
+    }
+    fs::permissions(script, fs::perms::owner_all);
+    tools::ytdlp_t tool([&] {
+        tools::ytdlp_config_t config;
+        config.m_executable = script;
+        return config;
+    });
+    auto res = tool.dump_json("https://example.com/video", {}, std::nullopt, {});
+    REQUIRE(res);
+    std::string cwd = read_file(cwd_file);
+    while (!cwd.empty() && (cwd.back() == '\n' || cwd.back() == '\r')) {
+        cwd.pop_back();
+    }
+    const std::string args = read_file(args_file);
+    CHECK(args.find("--no-check-formats") != std::string::npos);
+    CHECK(fs::weakly_canonical(cwd) == fs::weakly_canonical(fs::temp_directory_path()));
+    fs::remove_all(dir);
 }
 #endif

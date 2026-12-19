@@ -8,6 +8,7 @@
 #include <boost/asio/steady_timer.hpp>
 #include <boost/process/environment.hpp>
 #include <boost/process/process.hpp>
+#include <boost/process/start_dir.hpp>
 #include <boost/process/stdio.hpp>
 
 #if defined(_WIN32)
@@ -89,13 +90,26 @@ result_t<process_result_t> run_process(const std::filesystem::path& executable, 
     std::optional<bp::process> proc;
     try {
         // Boost.Process использует собственный тип пути (boost::filesystem на Windows).
-        proc.emplace(io, bp::filesystem::path(executable.native()), args,
-                     bp::process_stdio{nullptr, out_pipe, err_pipe}
+        const bp::filesystem::path exe(executable.native());
+        if (!options.m_working_dir.empty()) {
+            // На POSIX process_start_dir("") вызывает chdir("") и падает с ENOENT, поэтому
+            // инициализатор передаём только для непустого каталога. Без const: on_exec_setup не const,
+            // иначе Boost.Process молча игнорирует инициализатор.
+            bp::process_start_dir start_dir(bp::filesystem::path(options.m_working_dir.native()));
+            proc.emplace(io, exe, args, bp::process_stdio{nullptr, out_pipe, err_pipe}, start_dir
 #if defined(_WIN32)
-                     ,
-                     hide_console_t{}
+                         ,
+                         hide_console_t{}
 #endif
-        );
+            );
+        } else {
+            proc.emplace(io, exe, args, bp::process_stdio{nullptr, out_pipe, err_pipe}
+#if defined(_WIN32)
+                         ,
+                         hide_console_t{}
+#endif
+            );
+        }
     } catch (const std::exception& e) {
         return make_error(errc_t::external_tool, std::format("cannot start {}: {}", executable.string(), e.what()));
     }
