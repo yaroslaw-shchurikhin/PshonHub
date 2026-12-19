@@ -18,6 +18,8 @@
 Dear ImGui (MIT), doctest (MIT), SDL3 (zlib), libmpv (GPLv2+/LGPLv2.1+), FFmpeg (LGPL/GPL), Boost (BSL-1.0),
 OpenSSL (Apache-2.0), nlohmann/json (MIT), pshon-updater (MIT), miniz (MIT), yt-dlp (Unlicense), deno (MIT). Подробности — `docs/dependencies.md`.
 
+Пять модулей-кандидатов PshonKit (`pshon-core`, `pshon-platform`, `pshon-ui`, `pshon-app`, `pshon-net`) поставляются локальными архивами с контрольными суммами в `subprojects/packagefiles/`; отдельная лицензия на их распространение владельцем ещё не выбрана. Подробности и ревизии — в `docs/dependencies.md`.
+
 
 Тексты для libdatachannel, его зависимостей, Lucide и других компонентов хранятся в
 [`third_party/notices/`](third_party/notices/) и копируются в каталог `licenses` клиентского пакета.

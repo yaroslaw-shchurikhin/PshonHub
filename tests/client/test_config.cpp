@@ -1,5 +1,8 @@
 #include "core/worker_pool.hpp"
 #include <fstream>
+#include <pshon/core/file.hpp>
+#include <thread>
+#include <vector>
 #include "client/room_client.hpp"
 #include "config/settings.hpp"
 #include "net/proxy.hpp"
@@ -254,4 +257,112 @@ TEST_CASE("settings writer drains queued snapshots and preserves legacy input") 
     in.close();
     CHECK_FALSE(config::save(file / "child", *loaded));
     std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("v1.5.0 settings fixture round-trip, schema versions, and preservation on write failure") {
+    const std::string v150_fixture = R"({
+  "version": 2,
+  "display_name": "Зритель 🎬",
+  "theme": "light",
+  "ui_scale": 1.25,
+  "server_url": "wss://watch.example.com/ws",
+  "recent_rooms": [{"server": "wss://watch.example.com/ws", "room": "1e81590d02b5", "name": "Прачечная", "member_id": "m1", "token": "tok"}],
+  "auto_rejoin_room": true,
+  "rejoin_last_room": "1e81590d02b5",
+  "volume": 85.0,
+  "muted": false,
+  "max_height": 1080,
+  "main_window": {"x": 10, "y": 20, "width": 1440, "height": 900, "maximized": true},
+  "pip_window": {"x": 50, "y": 60, "width": 480, "height": 270, "maximized": false},
+  "pip_opacity": 0.9,
+  "pip_always_on_top": true,
+  "pip_hide_main": true,
+  "broadcast_layout": "focus",
+  "broadcast_places": [{"slot": "room", "x": 0.1, "y": 0.2, "w": 0.5, "h": 0.5, "z": 2}],
+  "notify_room_activity": false,
+  "notify_in_fullscreen": true,
+  "notify_sounds": true,
+  "notify_volume": 65,
+  "live_fps": 60.0,
+  "live_height": 720,
+  "live_codec": "hevc"
+})";
+    const auto parsed = config::deserialize(v150_fixture);
+    CHECK(parsed.m_display_name == "Зритель 🎬");
+    CHECK(parsed.m_theme == config::theme_t::light);
+    CHECK(parsed.m_ui_scale == doctest::Approx(1.25));
+    CHECK(parsed.m_main_window.m_width == 1440);
+    CHECK(parsed.m_main_window.m_maximized);
+    CHECK(parsed.m_pip_window.m_width == 480);
+    CHECK(parsed.m_pip_opacity == doctest::Approx(0.9));
+    CHECK(parsed.m_pip_always_on_top);
+    CHECK(parsed.m_pip_hide_main);
+    CHECK(parsed.m_broadcast_layout == "focus");
+    REQUIRE(parsed.m_broadcast_places.size() == 1);
+    CHECK(parsed.m_broadcast_places[0].m_slot == "room");
+    REQUIRE(parsed.m_recent_rooms.size() == 1);
+    CHECK(parsed.m_recent_rooms[0].m_name == "Прачечная");
+    CHECK_FALSE(parsed.m_notify_room_activity);
+    CHECK(parsed.m_notify_in_fullscreen);
+    CHECK(parsed.m_notify_volume == 65);
+    CHECK(parsed.m_live_codec == "hevc");
+
+    const auto roundtrip = config::deserialize(config::serialize(parsed));
+    CHECK(roundtrip.m_display_name == parsed.m_display_name);
+    CHECK(roundtrip.m_pip_hide_main == parsed.m_pip_hide_main);
+    CHECK(roundtrip.m_broadcast_layout == parsed.m_broadcast_layout);
+
+    // Schema version edge cases and corrupted JSON
+    CHECK(config::deserialize(R"({"version":99,"pip_hide_main":true})").m_pip_hide_main);
+    CHECK_FALSE(config::deserialize(R"({"version":-1,"pip_hide_main":true})").m_pip_hide_main);
+    CHECK_FALSE(config::deserialize(R"({"version":"2","pip_hide_main":true})").m_pip_hide_main);
+    CHECK(config::deserialize(R"({"version":2.5,"pip_hide_main":true})").m_pip_hide_main);
+    CHECK(config::deserialize("{broken json").m_volume == doctest::Approx(config::settings_t{}.m_volume));
+
+    // Missing parent dir, Unicode filename, and preservation after failed write
+    const auto root = std::filesystem::temp_directory_path() / "pshonhub_cfg_persist_test";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const auto nested = root / u8"папка" / u8"настройки.json";
+    REQUIRE(config::save(nested, parsed));
+    const std::string valid_before = config::serialize(parsed);
+    config::settings_t modified = parsed;
+    modified.m_volume = 11.0;
+    CHECK_FALSE(config::save(nested / "child.json", modified));
+    std::ifstream in(nested, std::ios::binary);
+    const std::string after(std::istreambuf_iterator<char>{in}, {});
+    CHECK(after == valid_before);
+    std::filesystem::remove_all(root, ec);
+}
+
+TEST_CASE("concurrent atomic writes keep valid complete JSON and leave no temp files") {
+    const auto dir = std::filesystem::temp_directory_path() / "pshonhub_atomic_concurrent";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir);
+    const auto file = dir / "settings.json";
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&, t] {
+            for (int i = 0; i < 20; ++i) {
+                config::settings_t s;
+                s.m_volume = static_cast<double>((t * 20 + i) % 100);
+                s.m_display_name = "user_" + std::to_string(t) + "_" + std::to_string(i);
+                static_cast<void>(pshon::core::write_file_atomic(file, config::serialize(s)));
+            }
+        });
+    }
+    for (auto& th : threads) {
+        th.join();
+    }
+    auto loaded = config::load(file);
+    REQUIRE(loaded);
+    CHECK(loaded->m_display_name.starts_with("user_"));
+    int file_count = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+        ++file_count;
+        CHECK(entry.path().filename() == "settings.json");
+    }
+    CHECK(file_count == 1);
+    std::filesystem::remove_all(dir, ec);
 }

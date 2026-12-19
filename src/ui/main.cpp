@@ -309,7 +309,7 @@ private:
     void live_resize_frame(SDL_WindowID id);
     static bool SDLCALL event_watch(void* user, SDL_Event* e);
     void render_window(window_t& w, bool pip, const ui::video_frame_t& video);
-    void begin_window_frame(window_t& w);
+    bool begin_window_frame(window_t& w);
     void end_window_frame(window_t& w, ImVec4 bg, std::string& shot,
                           const std::map<uint64_t, ui::window_requests_t::tile_t>& tiles);
     void handle_requests(const ui::window_requests_t& requests);
@@ -735,8 +735,7 @@ void application_t::open_pip() {
                 SDL_SetWindowPosition(m_pip.m_window, usable.x + usable.w - w - 24, usable.y + usable.h - h - 24);
             }
         }
-        SDL_GL_MakeCurrent(m_pip.m_window, m_gl);
-        if (!create_imgui(m_pip, m_gl, m_resources, s)) {
+        if (!SDL_GL_MakeCurrent(m_pip.m_window, m_gl) || !create_imgui(m_pip, m_gl, m_resources, s)) {
             SDL_GL_MakeCurrent(m_main.m_window, m_gl);
             SDL_DestroyWindow(m_pip.m_window);
             m_pip.m_window = nullptr;
@@ -744,6 +743,7 @@ void application_t::open_pip() {
             return;
         }
         ImGui::SetCurrentContext(m_main.m_session.context());
+        SDL_GL_MakeCurrent(m_main.m_window, m_gl);
     }
     apply_pip_window();
     SDL_ShowWindow(m_pip.m_window);
@@ -965,10 +965,12 @@ void application_t::process_event(const SDL_Event& e) {
         }
     }
     if (e.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED || e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED) {
-        ImGuiContext* prev = ImGui::GetCurrentContext();
-        ImGui::SetCurrentContext(target->m_session.context());
-        ui::apply_theme(m_app->settings().m_theme, ui_scale_for(target->m_window, m_app->settings()));
-        ImGui::SetCurrentContext(prev);
+        if (target->m_session.context()) {
+            ImGuiContext* prev = ImGui::GetCurrentContext();
+            ImGui::SetCurrentContext(target->m_session.context());
+            ui::apply_theme(m_app->settings().m_theme, ui_scale_for(target->m_window, m_app->settings()));
+            ImGui::SetCurrentContext(prev);
+        }
     }
     // Ссылка или файл, перетащенные на окно, — в конец очереди.
     if ((e.type == SDL_EVENT_DROP_TEXT || e.type == SDL_EVENT_DROP_FILE) && target == &m_main && e.drop.data) {
@@ -984,8 +986,10 @@ void application_t::process_event(const SDL_Event& e) {
         }
         m_main.m_dirty = true;
     }
-    ImGui::SetCurrentContext(target->m_session.context());
-    ImGui_ImplSDL3_ProcessEvent(&e);
+    if (target->m_session.context()) {
+        ImGui::SetCurrentContext(target->m_session.context());
+        ImGui_ImplSDL3_ProcessEvent(&e);
+    }
     target->touch(now_ms);
 }
 
@@ -1190,8 +1194,7 @@ bool application_t::open_detached(uint64_t watch_id) {
     dw.m_win.m_ignore_occlusion = m_main.m_ignore_occlusion;
     dw.m_state.m_watch = watch_id;
     dw.m_state.m_on_top_unsupported = caps.m_always_on_top ? std::string() : caps.m_always_on_top_note;
-    SDL_GL_MakeCurrent(window, m_gl);
-    if (!create_imgui(dw.m_win, m_gl, m_resources, s)) {
+    if (!SDL_GL_MakeCurrent(window, m_gl) || !create_imgui(dw.m_win, m_gl, m_resources, s)) {
         SDL_GL_MakeCurrent(m_main.m_window, m_gl);
         SDL_DestroyWindow(window);
         return false;
@@ -1245,7 +1248,9 @@ void application_t::set_detached_on_top(detached_window_t& dw, bool on_top) {
 }
 
 void application_t::render_detached(uint64_t watch, detached_window_t& dw) {
-    begin_window_frame(dw.m_win);
+    if (!begin_window_frame(dw.m_win)) {
+        return;
+    }
     ImGui::NewFrame();
     ui::window_requests_t requests;
     ui::draw_detached_window(*m_app, dw.m_state, requests);
@@ -1377,9 +1382,15 @@ int application_t::compute_timeout_ms() {
     return static_cast<int>(std::clamp<int64_t>(timeout, 0, 5000));
 }
 
-void application_t::begin_window_frame(window_t& w) {
-    SDL_GL_MakeCurrent(w.m_window, m_gl);
-    w.m_session.prepare_frame();
+bool application_t::begin_window_frame(window_t& w) {
+    if (!w.m_window || !m_gl || !w.m_session.ready()) {
+        return false;
+    }
+    if (!SDL_GL_MakeCurrent(w.m_window, m_gl)) {
+        log::warn(k_log, "SDL_GL_MakeCurrent failed: {}", SDL_GetError());
+        return false;
+    }
+    return w.m_session.prepare_frame();
 }
 
 void application_t::end_window_frame(window_t& w, ImVec4 bg, std::string& shot,
@@ -1444,7 +1455,9 @@ bool application_t::fixture_shot_ready(const std::string& path,
 }
 
 void application_t::render_window(window_t& w, bool pip, const ui::video_frame_t& video) {
-    begin_window_frame(w);
+    if (!begin_window_frame(w)) {
+        return;
+    }
     if (pip && !m_selftest) {
         ImGuiIO& io = ImGui::GetIO();
         if (m_pip_probe.m_state == platform::cursor_state_t::inside) {
@@ -1597,8 +1610,8 @@ void application_t::frame() {
         m_video.clear_frame();
     }
     if (m_app->player().frame_pending()) {
-        SDL_GL_MakeCurrent(video_window.m_window, m_gl);
-        if (video_visible && m_video_request.x > 0) {
+        if (video_visible && m_video_request.x > 0 && video_window.m_window && m_gl &&
+            SDL_GL_MakeCurrent(video_window.m_window, m_gl)) {
             // Пока открыты эфиры, ожидание времени показа кадра комнаты (до 50 мс) задержало бы их кадры в
             // этом же цикле: эфир с частотой выше частоты цикла отставал бы и перезапускался.
             const bool wait = m_app->broadcasts().empty();
@@ -1653,7 +1666,9 @@ void application_t::frame() {
             render_detached(watch, dw);
         }
     }
-    ImGui::SetCurrentContext(m_main.m_session.context());
+    if (m_main.m_session.context()) {
+        ImGui::SetCurrentContext(m_main.m_session.context());
+    }
 }
 
 int application_t::run(int argc, char** argv) {
@@ -1705,7 +1720,7 @@ int application_t::run(int argc, char** argv) {
             [&] { return SDL_PollEvent(&event); },
             [&] {
                 process_event(event);
-                return true;
+                return m_running;
             },
             [&] {
                 if (m_running) {

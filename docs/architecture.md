@@ -372,4 +372,4 @@ sequenceDiagram
 
 Преобразования путей в core/paths.hpp используют pshon-core и сохраняют поведение std::filesystem для char8_t.
 
-Модули PshonKit до публикации подключаются через subprojects/pshon-*.wrap и архивы в subprojects/packagefiles. При настройке Meson проверяет контрольные суммы и распакованные файлы через verify_sdk.py.
+Модули PshonKit до публикации подключаются через `subprojects/pshon-*.wrap` и архивы в `subprojects/packagefiles`. `verify_sdk.py` проверяет контрольные суммы, распакованные файлы и фактические каталоги SDK при настройке Meson, на каждой инкрементальной сборке (`--stamp`) и перед упаковкой (`--check-build`), отклоняя устаревшие или незакреплённые каталоги сборки.

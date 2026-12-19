@@ -317,4 +317,79 @@ TEST_CASE("ytdlp_t::dump_json runs in temp directory with --no-check-formats") {
     CHECK(fs::weakly_canonical(cwd) == fs::weakly_canonical(fs::temp_directory_path()));
     fs::remove_all(dir);
 }
+
+TEST_CASE("ytdlp_t::dump_json resolves relative executable/runtime, forwards proxy, and cancels cleanly") {
+    const fs::path dir = fresh_dir("pshonhub_ytdlp_rel");
+    fs::create_directories(dir);
+    const fs::path orig_cwd = fs::current_path();
+    const fs::path script = dir / "yt-dlp";
+    const fs::path js_bin = dir / "deno";
+    const fs::path args_file = dir / "args.txt";
+    {
+        std::ofstream out(script);
+        out << "#!/bin/sh\n"
+            << "printf '%s' \"$*\" > '" << args_file.string() << "'\n"
+            << "echo '{\"id\":\"ok\"}'\n";
+    }
+    {
+        std::ofstream out(js_bin);
+        out << "#!/bin/sh\nexit 0\n";
+    }
+    fs::permissions(script, fs::perms::owner_all);
+    fs::permissions(js_bin, fs::perms::owner_all);
+
+    struct cwd_guard_t {
+        fs::path m_prev;
+        ~cwd_guard_t() {
+            std::error_code ec;
+            fs::current_path(m_prev, ec);
+        }
+    } guard{orig_cwd};
+    fs::current_path(dir);
+
+    tools::ytdlp_t tool([&] {
+        tools::ytdlp_config_t config;
+        config.m_executable = fs::path("yt-dlp");
+        config.m_js_runtime = fs::path("deno");
+        config.m_js_runtime_name = "deno";
+        return config;
+    });
+    net::socks_proxy_t proxy;
+    proxy.m_host = "127.0.0.1";
+    proxy.m_port = 1080;
+    auto res = tool.dump_json("https://example.com/video", {}, proxy, {});
+    REQUIRE(res);
+    CHECK((*res)["id"] == "ok");
+    const std::string args = read_file(args_file);
+    CHECK(args.find("--proxy socks5h://127.0.0.1:1080") != std::string::npos);
+    CHECK(args.find("--js-runtimes deno:" + fs::weakly_canonical(dir / "deno").string()) != std::string::npos);
+
+    // Cancellation of slow fake yt-dlp
+    const fs::path slow = dir / "yt-dlp-slow";
+    {
+        std::ofstream out(slow);
+        out << "#!/bin/sh\nsleep 10\necho '{}'\n";
+    }
+    fs::permissions(slow, fs::perms::owner_all);
+    tools::ytdlp_t slow_tool([&] {
+        tools::ytdlp_config_t config;
+        config.m_executable = slow;
+        config.m_timeout = std::chrono::seconds(10);
+        return config;
+    });
+    cancel_source_t cancel;
+    std::thread canceller([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        cancel.cancel();
+    });
+    const auto t0 = std::chrono::steady_clock::now();
+    auto cancelled = slow_tool.dump_json("https://example.com/slow", {}, std::nullopt, cancel.token());
+    canceller.join();
+    REQUIRE_FALSE(cancelled);
+    CHECK(cancelled.error().m_code == errc_t::cancelled);
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(3));
+
+    fs::current_path(orig_cwd);
+    fs::remove_all(dir);
+}
 #endif

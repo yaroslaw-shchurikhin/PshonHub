@@ -74,7 +74,7 @@ def check_git_wrap(root, wrap, entry):
         fail(f'Unexpected SDK link {checkout}')
     if checkout.exists():
         check_checkout(checkout, revision)
-    return (wrap.name, 'git', revision)
+    return (wrap.name, 'git', revision), entry.get('directory', wrap.stem)
 
 
 def read_archive(archive, directory):
@@ -143,7 +143,7 @@ def check_file_wrap(root, wrap, entry):
         if not source.is_dir():
             fail(f'Unexpected SDK file {source}')
         check_source(root, source, files, directories)
-    return (wrap.name, 'file', directory + ':' + entry['source_hash'])
+    return (wrap.name, 'file', directory + ':' + entry['source_hash']), directory
 
 
 def check_wrap(root, wrap):
@@ -178,7 +178,7 @@ def check_submodule(base, path):
     if (base / '.git').exists():
         if git(base, 'rev-parse', f'HEAD:{path.as_posix()}').strip() != head:
             fail(f'SDK revision differs from pin {checkout}')
-    return (path.as_posix(), 'submodule', head)
+    return (path.as_posix(), 'submodule', head), path.parts[1]
 
 
 def verify(base, subdir):
@@ -186,15 +186,52 @@ def verify(base, subdir):
     if root.is_symlink() or not root.is_dir():
         fail(f'Missing SDK directory {root}')
     wraps = sorted(root.glob('pshon-*.wrap'))
-    records = [check_wrap(root, wrap) for wrap in wraps]
+    records = []
+    pinned_dirs = set()
+    for wrap in wraps:
+        record, pinned = check_wrap(root, wrap)
+        records.append(record)
+        pinned_dirs.add(pinned)
     wrapped = {wrap.stem for wrap in wraps}
     for path in submodule_paths(base, subdir):
         if path.parts[1] not in wrapped:
-            records.append(check_submodule(base, path))
+            record, pinned = check_submodule(base, path)
+            records.append(record)
+            pinned_dirs.add(pinned)
     if not records:
         fail(f'No pinned SDK dependencies in {root}')
     manifest = ''.join('\0'.join(record) + '\n' for record in records)
-    return sha256(manifest.encode('utf-8')).hexdigest() + '\n'
+    return sha256(manifest.encode('utf-8')).hexdigest() + '\n', pinned_dirs
+
+
+def check_configured_sdk(base, build_dir, subdir, pinned_dirs):
+    info_file = build_dir / 'meson-info' / 'intro-buildsystem_files.json'
+    if not info_file.is_file():
+        return
+    entries = json.loads(info_file.read_text(encoding='utf-8'))
+    raw_sdk_dir = base / subdir
+    resolved_sdk_dir = raw_sdk_dir.resolve()
+    for entry in entries:
+        raw_path = Path(entry)
+        candidates = []
+        try:
+            candidates.append(raw_path.relative_to(raw_sdk_dir))
+        except ValueError:
+            pass
+        try:
+            candidates.append(raw_path.resolve().relative_to(resolved_sdk_dir))
+        except (OSError, ValueError):
+            pass
+        for rel in candidates:
+            if not rel.parts:
+                continue
+            part = rel.parts[0]
+            if not part.startswith('pshon-'):
+                continue
+            if (raw_sdk_dir / part).is_symlink():
+                fail(f'Unexpected SDK link {raw_sdk_dir / part}')
+            if part not in pinned_dirs:
+                fail(f'{build_dir} is configured against unpinned or stale SDK directory {part}. Reconfigure the build')
 
 
 def newest_source_mtime(root):
@@ -237,10 +274,11 @@ def record_failure(stamp, started):
     stamp.unlink(missing_ok=True)
 
 
-def publish_stamp(base, subdir, stamp, digest):
+def publish_stamp(base, subdir, stamp, digest, pinned_dirs):
     build_dir = stamp.parent
     if (build_dir / UNVERIFIED_MARKER).exists():
         fail('Build directory was configured with verify_sdk=false. Create a fresh build directory')
+    check_configured_sdk(base, build_dir, subdir, pinned_dirs)
     marker = build_dir / FAILED_MARKER
     if marker.exists():
         try:
@@ -255,11 +293,12 @@ def publish_stamp(base, subdir, stamp, digest):
     write_if_changed(stamp, digest)
 
 
-def check_build(build_dir, digest):
+def check_build(base, subdir, build_dir, digest, pinned_dirs):
     if (build_dir / UNVERIFIED_MARKER).exists():
         fail(f'{build_dir} was configured with verify_sdk=false')
     if (build_dir / FAILED_MARKER).exists():
         fail(f'{build_dir} was used while SDK verification failed. Rebuild it')
+    check_configured_sdk(base, build_dir, subdir, pinned_dirs)
     options = build_dir / 'meson-info' / 'intro-buildoptions.json'
     if options.is_file():
         for option in json.loads(options.read_text(encoding='utf-8')):
@@ -286,11 +325,11 @@ def main(argv):
         return 0
     stamp = Path(args.stamp).resolve() if args.stamp else None
     try:
-        digest = verify(base, args.subdir)
+        digest, pinned_dirs = verify(base, args.subdir)
         if args.check_build:
-            check_build(Path(args.check_build).resolve(), digest)
+            check_build(base, args.subdir, Path(args.check_build).resolve(), digest, pinned_dirs)
         if stamp:
-            publish_stamp(base, args.subdir, stamp, digest)
+            publish_stamp(base, args.subdir, stamp, digest, pinned_dirs)
     except failure_t as error:
         if stamp:
             record_failure(stamp, started)

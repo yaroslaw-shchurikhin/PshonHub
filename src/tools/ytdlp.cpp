@@ -114,6 +114,16 @@ bool access_denied(const std::string& dir) {
     return ec == std::errc::operation_not_permitted || ec == std::errc::permission_denied;
 }
 
+// yt-dlp запускается во временном каталоге, поэтому относительные пути нужно разрешить заранее.
+std::filesystem::path resolve_for_cwd(const std::filesystem::path& path) {
+    if (path.empty() || !path.is_relative()) {
+        return path;
+    }
+    std::error_code ec;
+    const auto abs = std::filesystem::absolute(path, ec);
+    return ec ? path : abs;
+}
+
 } // namespace
 
 bool ytdlp_needs_sign_in(std::string_view text) {
@@ -264,7 +274,7 @@ result_t<nlohmann::json> ytdlp_t::dump_json(const std::string& url, const std::v
     };
     if (!config.m_js_runtime.empty()) {
         args.push_back("--js-runtimes");
-        args.push_back(std::format("{}:{}", config.m_js_runtime_name, config.m_js_runtime.string()));
+        args.push_back(std::format("{}:{}", config.m_js_runtime_name, path_to_utf8(resolve_for_cwd(config.m_js_runtime))));
     }
     if (config.m_allow_remote_components) {
         args.push_back("--remote-components");
@@ -289,8 +299,9 @@ result_t<nlohmann::json> ytdlp_t::dump_json(const std::string& url, const std::v
         !temp_ec && !temp_dir.empty() && std::filesystem::is_directory(temp_dir, temp_ec)) {
         options.m_working_dir = temp_dir;
     }
+    const auto executable = resolve_for_cwd(config.m_executable);
     log::debug(k_log, "resolving {}", url);
-    auto result = run_process(config.m_executable, args, options);
+    auto result = run_process(executable, args, options);
     if (!result) {
         if (result.error().m_code == errc_t::timeout) {
             return make_error(errc_t::timeout, "Сервис не ответил вовремя — проверьте подключение к интернету и прокси "

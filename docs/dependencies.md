@@ -18,6 +18,11 @@
 | stb_image / stb_image_write | 2.34 / 1.19 | public domain / MIT | PNG/JPEG фонов и миниатюр, снимки самотеста | `third_party/stb` |
 | libwebp | 1.5+ | BSD-3-Clause | декодирование WebP (фоны, миниатюры) | динамическая библиотека (зависимость FFmpeg — уже в пакете) |
 | pshon-updater (PshonKit) | 1.0.0 | MIT | обновление клиента, `pshonhub-updater` | исходники, подпроект Meson |
+| pshon-core (PshonKit) | кандидат `0c697305` | не выбрана владельцем (локальный архив-кандидат PshonKit) | клиент и сервер: атомарная запись файлов, пути UTF-8, проверка версий конфига | `subprojects/packagefiles/pshon-core.tar.gz` + `verify_sdk.py` |
+| pshon-platform (PshonKit) | кандидат `000f62c5` | не выбрана владельцем (локальный архив-кандидат PshonKit) | клиент: каталог данных, открытие внешних URL | `subprojects/packagefiles/pshon-platform.tar.gz` + `verify_sdk.py` |
+| pshon-ui (PshonKit) | кандидат `7374c007` | не выбрана владельцем (локальный архив-кандидат PshonKit) | клиент: геометрия темы ImGui, кнопки и подсказки | `subprojects/packagefiles/pshon-ui.tar.gz` + `verify_sdk.py` |
+| pshon-app (PshonKit) | кандидат `102c6a85` | не выбрана владельцем (локальный архив-кандидат PshonKit) | клиент: цикл событий `pump_once` и жизненный цикл сессий ImGui | `subprojects/packagefiles/pshon-app.tar.gz` + `verify_sdk.py` |
+| pshon-net (PshonKit) | кандидат `38e5a878` | не выбрана владельцем (локальный архив-кандидат PshonKit) | клиент и сервер: приёмник тела HTTP `body_receiver_t` | `subprojects/packagefiles/pshon-net.tar.gz` + `verify_sdk.py` |
 | miniz | 3.1.2 | MIT | распаковка ZIP в pshon-updater | исходники, подпроект Meson (WrapDB) |
 | doctest | 2.5.3 | MIT | тесты | подпроект Meson |
 | шрифт Inter | 4.1 | SIL OFL 1.1 | интерфейс | `assets/fonts` (лицензия рядом) |
