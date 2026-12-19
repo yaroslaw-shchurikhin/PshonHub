@@ -9,7 +9,23 @@ project('pshonhub', ['cpp'],
     'b_ndebug=if-release',
   ])
 
-run_command(import('python').find_installation(), files('verify_sdk.py'), 'subprojects', check: true)
+python_prog = import('python').find_installation()
+if get_option('verify_sdk')
+  run_command(python_prog, files('verify_sdk.py'), 'subprojects', check: true)
+  sdk_verify = custom_target('verify_sdk',
+    output : 'pshon_sdk_verified.stamp',
+    command : [python_prog, files('verify_sdk.py'), 'subprojects', '--stamp', '@OUTPUT@'],
+    build_always_stale : true,
+    build_by_default : true)
+  sdk_verify_dep = declare_dependency(sources : sdk_verify)
+else
+  if get_option('buildtype') == 'release'
+    error('verify_sdk cannot be disabled for release builds')
+  endif
+  warning('verify_sdk is disabled; build output is marked unverified')
+  run_command(python_prog, files('verify_sdk.py'), 'subprojects', '--mark-unverified', meson.project_build_root(), check: true)
+  sdk_verify_dep = declare_dependency()
+endif
 
 cpp = meson.get_compiler('cpp')
 host_system = host_machine.system()

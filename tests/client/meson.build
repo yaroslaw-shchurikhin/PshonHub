@@ -16,5 +16,5 @@ client_tests = executable('client_tests',
   link_with : test_main,
   cpp_args : ['-DPH_TEST_HAVE_WEBP'],
   include_directories : [test_inc, include_directories('..')],
-  dependencies : [doctest_dep, sources_dep, player_dep, config_dep, client_core_dep, server_net_dep, image_dep, update_dep])
+  dependencies : [doctest_dep, sources_dep, player_dep, config_dep, client_core_dep, server_net_dep, image_dep, update_dep, sdk_verify_dep])
 test('client_tests', client_tests, timeout : 120)

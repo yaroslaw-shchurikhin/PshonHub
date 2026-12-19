@@ -115,6 +115,7 @@ jobs:
         run: meson test -C build --print-errorlogs
       - name: Package
         run: |
+          python3 verify_sdk.py subprojects --check-build build
           version=$(grep -m1 "version :" meson.build | sed -E "s/.*'([^']+)'.*/\1/")
           mkdir -p dist
           tar -czf "dist/pshonhub-server-$version-linux-x86_64.tar.gz" \

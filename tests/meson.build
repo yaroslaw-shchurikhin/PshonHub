@@ -18,7 +18,7 @@ server_tests = executable('server_tests',
   link_with : test_main,
   cpp_args : test_args,
   include_directories : test_inc,
-  dependencies : [doctest_dep, room_dep, sync_dep, server_net_dep, webp_test_dep])
+  dependencies : [doctest_dep, room_dep, sync_dep, server_net_dep, webp_test_dep, sdk_verify_dep])
 test('server_tests', server_tests)
 
 if get_option('client')
@@ -31,6 +31,6 @@ if get_option('client') and live_enabled
     'live/test_live_service.cpp',
     link_with : test_main,
     include_directories : include_directories('..'),
-    dependencies : [doctest_dep, live_dep] + live_client_deps)
+    dependencies : [doctest_dep, live_dep, sdk_verify_dep] + live_client_deps)
   test('live_tests', live_tests)
 endif

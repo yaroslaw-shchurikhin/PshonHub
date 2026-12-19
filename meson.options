@@ -3,3 +3,4 @@ option('server', type : 'boolean', value : true, description : 'Собирать
 option('tests', type : 'boolean', value : true, description : 'Собирать модульные и интеграционные тесты')
 option('update_repo', type : 'string', value : 'yaroslaw-shchurikhin/PshonHub-releases', description : 'Репозиторий GitHub (owner/repo), из выпусков которого клиент получает обновления')
 option('live', type : 'feature', value : 'auto', description : 'Прямые трансляции экрана между участниками (libdatachannel, FFmpeg); только клиент')
+option('verify_sdk', type : 'boolean', value : true, description : 'Проверять целостность закреплённых зависимостей SDK')

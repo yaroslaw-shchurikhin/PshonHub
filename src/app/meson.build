@@ -1,14 +1,14 @@
 # Диагностическая утилита без GUI (источник -> потоки -> воспроизведение через libmpv).
 executable('pshonhub-probe',
   'probe_main.cpp',
-  dependencies : [sources_dep, player_dep, net_dep, tools_dep],
+  dependencies : [sources_dep, player_dep, net_dep, sdk_verify_dep],
   install : true)
 
 # Проверка прямой трансляции без сервера и окна (захват → кодирование → P2P → декодирование).
 if live_enabled
   executable('pshonhub-live-probe',
     'live_probe_main.cpp',
-    dependencies : [live_dep, player_dep],
+    dependencies : [live_dep, player_dep, sdk_verify_dep],
     install : false)
 endif
 
@@ -67,8 +67,8 @@ client_exe = executable('pshonhub',
   '../ui/backdrop.cpp',
   '../ui/sound_player.cpp',
   include_directories : [src_inc, stb_inc],
-  dependencies : [pshon_app_dep, pshon_ui_dep, sdl3_dep, platform_dep, image_dep, client_core_dep, sources_dep, player_dep, config_dep, tools_dep,
-                  update_dep, updater_imgui_dep] + live_client_deps,
+  dependencies : [pshon_app_dep, pshon_ui_dep, sdl3_dep, platform_dep, image_dep, client_core_dep, sources_dep, player_dep, config_dep,
+                  update_dep, updater_imgui_dep, sdk_verify_dep] + live_client_deps,
   win_subsystem : 'windows',
   install : true)
 
@@ -80,6 +80,6 @@ elif host_system == 'linux'
 endif
 executable('pshonhub-updater',
   'updater_main.cpp',
-  dependencies : [update_layout_dep],
+  dependencies : [update_layout_dep, sdk_verify_dep],
   link_args : updater_link_args,
   install : true)

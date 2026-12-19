@@ -11,6 +11,7 @@ set -euo pipefail
 build_dir=$(cd "${1:?build dir}" && pwd)
 out_dir=$(mkdir -p "${2:?output dir}" && cd "$2" && pwd)
 root=$(cd "$(dirname "$0")/.." && pwd)
+python3 "$root/verify_sdk.py" subprojects --check-build "$build_dir"
 version=$(grep -m1 "version :" "$root/meson.build" | sed -E "s/.*'([^']+)'.*/\1/")
 arch=$(uname -m)
 name="PshonHub-${version}-linux-${arch}"

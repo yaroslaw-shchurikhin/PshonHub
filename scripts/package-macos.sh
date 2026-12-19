@@ -8,6 +8,7 @@ set -euo pipefail
 build_dir=${1:?build dir}
 out_dir=${2:?output dir}
 root=$(cd "$(dirname "$0")/.." && pwd)
+python3 "$root/verify_sdk.py" subprojects --check-build "$build_dir"
 version=$(grep -m1 "version :" "$root/meson.build" | sed -E "s/.*'([^']+)'.*/\1/")
 arch=$(uname -m)
 

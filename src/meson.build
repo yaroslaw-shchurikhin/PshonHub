@@ -7,8 +7,8 @@ core_lib = static_library('ph_core',
   'core/log.cpp',
   'core/strings.cpp',
   include_directories : src_inc,
-  dependencies : [threads_dep, pshon_core_dep])
-core_dep = declare_dependency(link_with : core_lib, include_directories : src_inc, dependencies : [threads_dep, pshon_core_dep])
+  dependencies : [threads_dep, pshon_core_dep, sdk_verify_dep])
+core_dep = declare_dependency(link_with : core_lib, include_directories : src_inc, dependencies : [threads_dep, pshon_core_dep, sdk_verify_dep])
 
 # --- sync: оценка часов и регулятор рассинхронизации -----------------------------
 sync_lib = static_library('ph_sync',
@@ -66,7 +66,7 @@ server_net_dep = declare_dependency(link_with : server_net_lib, compile_args : a
 if get_option('server')
   executable('pshonhub-server',
     'server/main.cpp',
-    dependencies : [server_net_dep],
+    dependencies : [server_net_dep, sdk_verify_dep],
     install : true)
 endif
 
@@ -84,7 +84,8 @@ tools_lib = static_library('ph_tools',
   'tools/dependencies.cpp',
   'tools/zip_extract.cpp',
   dependencies : [net_dep, json_dep, zlib_dep])
-tools_dep = declare_dependency(link_with : tools_lib, dependencies : [net_dep, json_dep, zlib_dep])
+tools_dep = declare_dependency(link_with : tools_lib, dependencies : [net_dep, json_dep])
+tools_inc_dep = tools_dep.partial_dependency(compile_args : true, includes : true)
 
 # --- sources: каждый источник — отдельная библиотека -----------------------------
 media_dep = declare_dependency(dependencies : [core_dep], include_directories : src_inc)
@@ -101,12 +102,12 @@ source_youtube_lib = static_library('ph_source_youtube',
   'sources/youtube/youtube_source.cpp',
   'sources/youtube/youtube_chat.cpp',
   'sources/youtube/youtube_streamer.cpp',
-  dependencies : [ytdlp_formats_dep, tools_dep, source_chat_common_dep])
+  dependencies : [ytdlp_formats_dep, tools_inc_dep, net_dep, json_dep, source_chat_common_dep])
 source_twitch_lib = static_library('ph_source_twitch',
   'sources/twitch/twitch_source.cpp',
   'sources/twitch/twitch_chat.cpp',
   'sources/twitch/twitch_streamer.cpp',
-  dependencies : [ytdlp_formats_dep, tools_dep, source_chat_common_dep])
+  dependencies : [ytdlp_formats_dep, tools_inc_dep, net_dep, json_dep, source_chat_common_dep])
 source_kick_lib = static_library('ph_source_kick',
   'sources/kick/kick_chat.cpp',
   'sources/kick/kick_streamer.cpp',
@@ -115,7 +116,7 @@ source_kodik_lib = static_library('ph_source_kodik', 'sources/kodik/kodik_source
   dependencies : [media_dep, net_dep, json_dep])
 source_kodik_dep = declare_dependency(link_with : source_kodik_lib, dependencies : [media_dep, net_dep, json_dep])
 source_web_lib = static_library('ph_source_web', 'sources/web/web_source.cpp',
-  dependencies : [ytdlp_formats_dep, tools_dep, source_kodik_dep])
+  dependencies : [ytdlp_formats_dep, tools_inc_dep, net_dep, json_dep, source_kodik_dep])
 source_direct_lib = static_library('ph_source_direct', 'sources/direct/direct_source.cpp',
   dependencies : [media_dep])
 source_local_lib = static_library('ph_source_local', 'sources/local/local_source.cpp',
@@ -125,7 +126,7 @@ source_live_lib = static_library('ph_source_live', 'sources/live/live_source.cpp
 sources_dep = declare_dependency(
   link_with : [source_youtube_lib, source_twitch_lib, source_kick_lib, source_kodik_lib, source_web_lib,
     source_direct_lib, source_local_lib, source_live_lib, ytdlp_formats_lib, source_chat_common_lib],
-  dependencies : [tools_dep, media_dep, json_dep])
+  dependencies : [tools_dep, zlib_dep, media_dep, json_dep])
 
 # --- player: интерфейс и бэкенд libmpv --------------------------------------------
 mpv_dep = dependency('mpv', version : '>=0.35')
@@ -278,9 +279,9 @@ updater_dep = subproject('pshon-updater').get_variable('pshon_updater_dep')
 
 update_layout_lib = static_library('ph_update_layout', 'platform/update_layout.cpp',
   include_directories : src_inc,
-  dependencies : [updater_dep])
+  dependencies : [updater_dep, sdk_verify_dep])
 update_layout_dep = declare_dependency(link_with : update_layout_lib, include_directories : src_inc,
-  dependencies : [updater_dep])
+  dependencies : [updater_dep, sdk_verify_dep])
 
 update_lib = static_library('ph_update', 'update/http_client.cpp',
   dependencies : [net_dep, updater_dep])
