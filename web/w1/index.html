@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<title>PshonHub · W1</title>
+<style>
+body{background:#18191c;color:#eee;font:16px system-ui;margin:3vw}
+button{font:inherit;padding:.6em;margin:.2em;cursor:pointer}
+iframe,video{display:block;width:min(90vw,960px);aspect-ratio:16/9;border:none}
+</style>
+<h1>PshonHub · Проверка совместимости</h1>
+<p>Выберите источник. Плеер подключится к площадке. Проверьте запуск, звук и управление.</p>
+<nav></nav>
+<main></main>
+<pre></pre>
+<script>
+const params = new URLSearchParams(location.search)
+function channel(key, fallback) {
+  const name = params.get(key) || ''
+  return /^[a-z0-9_-]{1,25}$/i.test(name) ? name : fallback
+}
+const sources = {
+  YouTube: 'https://www.youtube.com/embed/M7lc1UVf-VE?enablejsapi=1&origin=' + encodeURIComponent(location.origin),
+  Twitch: 'https://player.twitch.tv/?channel=' + channel('twitch', 'monstercat') + '&parent=' + location.hostname,
+  Kick: 'https://player.kick.com/' + channel('kick', 'odablock'),
+  AnimeGO: 'https://animego.me/anime/o-moyem-pererozhdenii-v-mech-2-3805',
+  Kodik: 'https://kodikplayer.com/seria/1675444/8f5ae48e42bf98760ed65f5d0ee3d8c3/720p'
+}
+for (const [name, url] of Object.entries(sources)) {
+  const button = document.createElement('button')
+  button.textContent = name
+  button.onclick = () => {
+    const frame = document.createElement('iframe')
+    frame.allow = 'autoplay; fullscreen; encrypted-media; picture-in-picture'
+    frame.title = name
+    frame.src = url
+    document.querySelector('main').replaceChildren(frame)
+  }
+  document.querySelector('nav').append(button)
+}
+</script>
+</html>

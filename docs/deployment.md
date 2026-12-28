@@ -41,9 +41,15 @@ meson setup build-server -Dclient=false -Dbuildtype=release && ninja -C build-se
 Параметры (`--help`): `--listen`, `--port`, `--data-dir` (каталог изображений фонов, по умолчанию `./data`),
 `--room <id>:<название>` (постоянная комната, можно несколько раз),
 `--tls-cert`/`--tls-key` (PEM, встроенный TLS без прокси),
-`--trust-forwarded-for`, `--max-rooms`, `--max-members`, `--stun-port`, `--turn-url`, `--turn-secret-file`,
+`--trust-forwarded-for`, `--web-url <url>`, `--max-rooms`, `--max-members`, `--stun-port`, `--turn-url`, `--turn-secret-file`,
 `--log-level`. Переменные окружения: `PSHONHUB_LISTEN`, `PSHONHUB_PORT`, `PSHONHUB_DATA_DIR`,
-`PSHONHUB_TLS_CERT`, `PSHONHUB_TLS_KEY`, `PSHONHUB_TRUST_FORWARDED_FOR`, `PSHONHUB_STUN_PORT`.
+`PSHONHUB_TLS_CERT`, `PSHONHUB_TLS_KEY`, `PSHONHUB_TRUST_FORWARDED_FOR`, `PSHONHUB_WEB_URL`,
+`PSHONHUB_STUN_PORT`.
+
+`--web-url` задаёт канонический origin веб-клиента (например, `https://pshonhub.mooo.com`), который
+сервер передаёт в `welcome.web_url` для кнопки веб-приглашения в настольном приложении.
+`--trust-forwarded-for` читает `X-Forwarded-For` только от непубличных (локальных/приватных)
+адресов обратного прокси.
 
 Помимо `/ws` сервер обслуживает HTTP API фонов (`/api/assets`, `/assets/<id>`, см. [protocol.md](protocol.md)).
 Обратный прокси должен пропускать эти пути и тела запросов до 11 МБ (в `deploy/Caddyfile` это настроено).
@@ -139,3 +145,17 @@ pshonhub-server ... --turn-url "turn:watch.example.com:3478?transport=udp" \
 - Трансляции хранятся только в памяти: после перезапуска список пуст, авторы после переподключения объявляют свои
   трансляции заново автоматически (с новым id), зрители открывают их снова.
 - Логи — в stderr (`docker logs`). `--log-level debug` показывает подключения и события комнат.
+
+## Метаданные серий веб-клиента
+
+Для выбора серий AnimeGO и озвучек Kodik запустите из корня проекта отдельный процесс на Node.js 22 командой `PORT=8081 node web/episodes.mjs`. Ему нужен исходящий HTTPS к площадкам. Процесс слушает только 127.0.0.1.
+
+На домене веб-клиента направьте точный путь `/api/episodes` с параметрами запроса в этот процесс перед общим маршрутом `/api/*`. Пример для Caddy внутри блока сайта с маршрутами handle
+
+```caddyfile
+handle /api/episodes {
+    reverse_proxy 127.0.0.1:8081
+}
+```
+
+Проверьте выбор серии по [сценарию W6](design/web/w6.md). При недоступности сервиса можно добавить исходную прямую ссылку Kodik без списка озвучек.

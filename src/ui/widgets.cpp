@@ -145,6 +145,8 @@ icon_source_t icon_source(icon_t icon) {
         return {"M11 12H3 M16 6H3 M16 18H3 M18 9v6 M21 12h-6"};
     case icon_t::arrow_up: // arrow-up
         return {"M5 12l7-7 7 7 M12 19V5"};
+    case icon_t::globe: // globe
+        return {"O12 12 10 M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20 M2 12h20"};
     case icon_t::count_: break;
     }
     return {};

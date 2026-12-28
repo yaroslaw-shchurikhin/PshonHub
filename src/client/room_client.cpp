@@ -79,11 +79,51 @@ std::optional<join_target_t> parse_join_target(std::string_view text) {
         target.m_room = str::to_lower(*room);
         return target;
     }
+    if ((url->m_scheme == "https" || url->m_scheme == "http") && url->m_user.empty() && url->m_password.empty()) {
+        if (text.find('?') != std::string_view::npos || text.find('#') != std::string_view::npos) {
+            return std::nullopt;
+        }
+        const std::string host = str::to_lower(url->m_host);
+        const bool is_loopback = host == "localhost" || host == "127.0.0.1" || host == "::1";
+        if (url->m_scheme == "http" && !is_loopback) {
+            return std::nullopt;
+        }
+        std::string_view path = url->m_target;
+        if (!path.starts_with("/r/")) {
+            return std::nullopt;
+        }
+        path.remove_prefix(3);
+        if (path.ends_with('/')) {
+            path.remove_suffix(1);
+        }
+        if (!valid_room_id(path)) {
+            return std::nullopt;
+        }
+        const std::string ws_scheme = url->m_scheme == "https" ? "wss" : "ws";
+        const uint16_t default_port = url->m_scheme == "https" ? 443 : 80;
+        const bool ipv6 = host.find(':') != std::string::npos;
+        std::string server = std::format("{}://{}{}{}", ws_scheme, ipv6 ? "[" : "", host, ipv6 ? "]" : "");
+        if (url->m_port != 0 && url->m_port != default_port) {
+            server += std::format(":{}", url->m_port);
+        }
+        server += "/ws";
+        target.m_server = std::move(server);
+        target.m_room = str::to_lower(path);
+        return target;
+    }
     return std::nullopt;
 }
 
 std::string make_invite_link(std::string_view server, std::string_view room) {
     return std::format("pshonhub://join?server={}&room={}", url_encode(server), room);
+}
+
+std::string make_web_invite_link(std::string_view web_url, std::string_view room) {
+    const auto origin = normalize_web_url(web_url);
+    if (!origin || !valid_room_id(room)) {
+        return {};
+    }
+    return std::format("{}/r/{}", *origin, str::to_lower(room));
 }
 
 std::string make_companion_link(std::string_view server, std::string_view code) {
@@ -118,6 +158,7 @@ void room_client_t::connect(std::string server_label, transport_factory_t factor
 
 void room_client_t::open_transport() {
     m_welcomed = false;
+    m_web_url.clear();
     m_clock.reset();
     transport_t::callbacks_t cb;
     cb.m_on_open = [this] { on_open(); };
@@ -142,6 +183,7 @@ void room_client_t::disconnect() {
     m_pending_list_rooms = false;
     m_state = connection_state_t::offline;
     m_welcomed = false;
+    m_web_url.clear();
     if (was_in_room && m_callbacks.m_on_left) {
         m_callbacks.m_on_left("disconnected");
     }
@@ -281,6 +323,7 @@ void room_client_t::handle_message(const std::string& text) {
     if (type == msg::k_welcome) {
         m_welcomed = true;
         m_server_features.clear();
+        m_web_url.clear();
         field_reader_t r(j);
         if (const json_t* features = r.array("features", 32, false)) {
             for (const auto& feature : *features) {
@@ -288,6 +331,9 @@ void room_client_t::handle_message(const std::string& text) {
                     m_server_features.push_back(feature.get<std::string>());
                 }
             }
+        }
+        if (const auto web_url = r.optional_string("web_url", limits::k_max_web_url)) {
+            m_web_url = normalize_web_url(*web_url).value_or(std::string{});
         }
         m_state = connection_state_t::connected;
         m_reconnect_attempt = 0;

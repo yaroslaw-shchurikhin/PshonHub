@@ -24,6 +24,8 @@ void print_usage() {
         "  --tls-cert <file>      PEM-сертификат для wss:// (env PSHONHUB_TLS_CERT)\n"
         "  --tls-key <file>       PEM-ключ (env PSHONHUB_TLS_KEY)\n"
         "  --trust-forwarded-for  брать IP клиента из X-Forwarded-For (только за своим прокси)\n"
+        "  --web-url <url>        веб-адрес для ссылок-приглашений, например https://watch.example.com\n"
+        "                         (env PSHONHUB_WEB_URL)\n"
         "  --data-dir <dir>       каталог данных: изображения фонов (по умолчанию ./data, env PSHONHUB_DATA_DIR)\n"
         "  --room <id>:<название> постоянная комната (можно несколько раз), например abc123:Кино\n"
         "  --max-rooms <n>        лимит комнат (по умолчанию 1000)\n"
@@ -81,6 +83,14 @@ int main(int argc, char** argv) {
     if (env("PSHONHUB_TRUST_FORWARDED_FOR")) {
         config.m_trust_forwarded_for = true;
     }
+    if (const char* v = env("PSHONHUB_WEB_URL")) {
+        const auto normalized = protocol::normalize_web_url(v);
+        if (!normalized) {
+            std::fprintf(stderr, "invalid PSHONHUB_WEB_URL: expected https://<host>[:port] (or loopback http://)\n");
+            return 2;
+        }
+        config.m_service.m_web_url = *normalized;
+    }
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -105,6 +115,13 @@ int main(int argc, char** argv) {
             config.m_tls_key = std::string(next());
         } else if (arg == "--trust-forwarded-for") {
             config.m_trust_forwarded_for = true;
+        } else if (arg == "--web-url") {
+            const auto normalized = protocol::normalize_web_url(next());
+            if (!normalized) {
+                std::fprintf(stderr, "--web-url expects https://<host>[:port] (or loopback http://)\n");
+                return 2;
+            }
+            config.m_service.m_web_url = *normalized;
         } else if (arg == "--data-dir") {
             config.m_data_dir = std::string(next());
         } else if (arg == "--room") {

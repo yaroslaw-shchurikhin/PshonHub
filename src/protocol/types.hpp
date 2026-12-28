@@ -61,6 +61,7 @@ inline constexpr size_t k_max_deferred_items = 500;
 inline constexpr size_t k_max_deferred_items_per_add = 50;
 // Сохранённый прогресс недосмотренных видео комнаты (расширение watch_progress).
 inline constexpr size_t k_max_watch_progress = 500;
+inline constexpr size_t k_max_web_url = 256;
 } // namespace limits
 
 enum class visibility_t { public_room, private_room };

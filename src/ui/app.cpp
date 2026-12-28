@@ -796,6 +796,13 @@ std::string app_t::invite_link() const {
     return client::make_invite_link(m_room->server_label(), m_room->room().m_room_id);
 }
 
+std::string app_t::web_invite_link() const {
+    if (!m_room->in_room() || m_room->is_local() || m_room->web_url().empty()) {
+        return {};
+    }
+    return client::make_web_invite_link(m_room->web_url(), m_room->room().m_room_id);
+}
+
 // ---- очередь и поиск ------------------------------------------------------------------
 
 void app_t::add_input(const std::string& text, std::string_view mode) {

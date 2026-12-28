@@ -198,7 +198,11 @@ struct service_t::impl_t {
     size_t m_errors_sent = 0;
     json_t m_ack;
 
-    impl_t(service_config_t config, crypto_t crypto) : m_config(config), m_crypto(std::move(crypto)) {}
+    impl_t(service_config_t config, crypto_t crypto) : m_config(std::move(config)), m_crypto(std::move(crypto)) {
+        if (!m_config.m_web_url.empty()) {
+            m_config.m_web_url = protocol::normalize_web_url(m_config.m_web_url).value_or(std::string{});
+        }
+    }
 
     // ---- отправка ------------------------------------------------------------
 
@@ -910,6 +914,9 @@ struct service_t::impl_t {
         welcome["features"] = {"queue_groups", "queue_update", "queue_shuffle", "repeat", "skip_sponsors", "reload", "companion",
                                "request_id", "live", "live_seek", "persistent_rooms", "streamers", "deferred",
                                "watch_progress"};
+        if (!m_config.m_web_url.empty()) {
+            welcome["web_url"] = m_config.m_web_url;
+        }
         if (seq) {
             welcome["seq"] = *seq;
         }
@@ -1302,9 +1309,7 @@ struct service_t::impl_t {
             tl.m_paused = false;
             tl.m_reference_time = m_now_ms + m_config.m_start_lead_ms;
         } else if (type == msg::k_pause) {
-            if (pb.m_hold != hold_t::none) {
-                room.m_resume_playing = false;
-            }
+            room.m_resume_playing = false;
             tl.rebase(m_now_ms);
             if (position && !at_edge) {
                 tl.m_position = clamp_pos(*position);

@@ -1237,4 +1237,32 @@ std::optional<member_state_t> parse_member_state(std::string_view text) {
     return std::nullopt;
 }
 
+std::optional<std::string> normalize_web_url(std::string_view raw) {
+    const std::string_view trimmed = str::trim(raw);
+    if (trimmed.empty() || trimmed.size() > limits::k_max_web_url || !str::is_valid_utf8(trimmed)) {
+        return std::nullopt;
+    }
+    for (const unsigned char c : trimmed) {
+        if (c <= 0x20 || c == 0x7F || c == '?' || c == '#' || c == '@') {
+            return std::nullopt;
+        }
+    }
+    const auto url = str::parse_url(trimmed);
+    if (!url || !url->m_user.empty() || !url->m_password.empty() || url->m_host.empty() || url->m_target != "/") {
+        return std::nullopt;
+    }
+    const std::string host = str::to_lower(url->m_host);
+    const bool is_loopback = host == "localhost" || host == "127.0.0.1" || host == "::1";
+    if (url->m_scheme != "https" && !(url->m_scheme == "http" && is_loopback)) {
+        return std::nullopt;
+    }
+    const uint16_t default_port = url->m_scheme == "https" ? 443 : 80;
+    const bool ipv6 = host.find(':') != std::string::npos;
+    std::string out = std::format("{}://{}{}{}", url->m_scheme, ipv6 ? "[" : "", host, ipv6 ? "]" : "");
+    if (url->m_port != 0 && url->m_port != default_port) {
+        out += std::format(":{}", url->m_port);
+    }
+    return out;
+}
+
 } // namespace ph::protocol

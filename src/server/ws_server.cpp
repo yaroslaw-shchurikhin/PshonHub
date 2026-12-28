@@ -409,16 +409,23 @@ struct ws_server_t::impl_t : std::enable_shared_from_this<impl_t> {
     };
 
     std::string client_ip(const tcp::socket& socket, const http::request<http::string_body>& request) const {
-        if (m_config.m_trust_forwarded_for) {
+        beast::error_code ec;
+        const auto endpoint = socket.remote_endpoint(ec);
+        if (ec) {
+            return "unknown";
+        }
+        // Доверяем X-Forwarded-For только от локальных/приватных адресов обратного прокси.
+        if (m_config.m_trust_forwarded_for && !net::is_public_address(endpoint.address())) {
             const auto header = request["X-Forwarded-For"];
             if (!header.empty()) {
                 const auto comma = header.find(',');
-                return std::string(str::trim(header.substr(0, comma)));
+                const auto forwarded = str::trim(header.substr(0, comma));
+                if (!forwarded.empty()) {
+                    return std::string(forwarded);
+                }
             }
         }
-        beast::error_code ec;
-        const auto endpoint = socket.remote_endpoint(ec);
-        return ec ? std::string("unknown") : endpoint.address().to_string();
+        return endpoint.address().to_string();
     }
 
     using string_response_t = http::response<http::string_body>;

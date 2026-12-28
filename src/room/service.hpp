@@ -112,6 +112,7 @@ struct service_config_t {
     std::string m_turn_secret;            // общий секрет TURN REST API (coturn static-auth-secret)
     int64_t m_turn_ttl_s = 6 * 3600;
     std::function<int64_t()> m_unix_seconds; // время для срока действия учётных данных TURN
+    std::string m_web_url;                   // канонический origin веб-клиента (опционально)
 };
 
 // Внедряемые зависимости, чтобы логику можно было тестировать детерминированно.

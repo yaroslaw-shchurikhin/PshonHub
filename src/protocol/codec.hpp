@@ -91,4 +91,7 @@ std::optional<std::string> parse_live_locator(std::string_view locator);
 json_t make_message(std::string_view type);
 json_t make_error_message(std::string_view code, std::string_view text, std::optional<int64_t> ref_seq = std::nullopt);
 
+// Проверка и канонизация базового веб-адреса сервера (только origin: https://... или loopback http://...).
+std::optional<std::string> normalize_web_url(std::string_view raw);
+
 } // namespace ph::protocol

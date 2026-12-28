@@ -1688,6 +1688,28 @@ TEST_CASE("live: queue item points to a stream and ending the stream returns to 
     CHECK(pb.m_timeline.m_position == doctest::Approx(before).epsilon(0.05));
 }
 
+TEST_CASE("live: a video paused after loading stays paused when the screen ends") {
+    harness_t h;
+    h.connect(1);
+    h.create_room(1);
+    h.send(1, {{"type", "queue_add"}, {"items", json_t::array({harness_t::item("a")})}});
+    h.report(1, "ready", h.playback(1));
+    REQUIRE_FALSE(h.playback(1).m_timeline.m_paused);
+    h.send(1, {{"type", "pause"}, {"item", "i1"}, {"pos", 8.717}});
+    const auto id = start_stream(h, 1, {{"name", "Экран"}});
+    h.send(1, {{"type", "queue_add"}, {"mode", "play"},
+               {"items", json_t::array({{{"source", "live"}, {"locator", "stream:" + id}}})}});
+    REQUIRE(h.playback(1).m_is_live);
+    h.send(1, {{"type", "stream_stop"}, {"stream", id}});
+    h.report(1, "ready", h.playback(1));
+    h.advance_ms(3000);
+    const auto restored = h.playback(1);
+    CHECK(restored.m_hold == hold_t::none);
+    CHECK(restored.m_timeline.m_item_id == "i1");
+    CHECK(restored.m_timeline.m_paused);
+    CHECK(restored.m_timeline.position_at(h.now_ms()) == doctest::Approx(8.717));
+}
+
 TEST_CASE("live: stream items of a persistent room do not survive a server restart") {
     service_config_t config;
     config.m_persistent_rooms = {{"laundry", "Прачечная", {}}};
@@ -2746,5 +2768,27 @@ TEST_CASE("watch progress eviction stays synchronized with deferred shelf and pe
 
         h4.send(1, {{"type", "deferred_take"}, {"entry", snap4->m_deferred.m_entries[0].m_id}, {"mode", "play"}});
         CHECK(h4.playback(1).m_timeline.m_position == doctest::Approx(0.0));
+    }
+}
+
+TEST_CASE("welcome includes normalized web_url when configured") {
+    {
+        service_config_t config;
+        config.m_web_url = "https://PSHONHUB.mooo.com:443/";
+        harness_t h(config);
+        h.connect(1, "Аня");
+        const json_t* welcome = h.last(1, "welcome");
+        REQUIRE(welcome);
+        REQUIRE(welcome->contains("web_url"));
+        CHECK((*welcome)["web_url"] == "https://pshonhub.mooo.com");
+    }
+    {
+        service_config_t config;
+        config.m_web_url = "http://insecure.example.com";
+        harness_t h(config);
+        h.connect(1, "Аня");
+        const json_t* welcome = h.last(1, "welcome");
+        REQUIRE(welcome);
+        CHECK_FALSE(welcome->contains("web_url"));
     }
 }

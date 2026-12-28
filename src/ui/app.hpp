@@ -208,6 +208,7 @@ public:
     void auto_rejoin_last_room();
     void clear_rejoin_last_room();
     std::string invite_link() const;
+    std::string web_invite_link() const;
     const std::vector<protocol::room_summary_t>& public_rooms() const { return m_public_rooms; }
     bool public_rooms_loaded() const { return m_public_rooms_loaded; }
     bool connecting_for_join() const { return m_pending_join.has_value(); }

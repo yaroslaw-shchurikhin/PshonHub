@@ -850,7 +850,9 @@ void draw_top_bar(app_t& app, main_ui_state_t& state, window_requests_t& request
     const bool local = room.is_local();
     const bool owner = in_room && room.is_owner();
 
-    // Справа: приглашение, настройки комнаты, выход и общие настройки.
+    // Справа: приглашение, веб-приглашение, настройки комнаты, выход и общие настройки.
+    const std::string web_link = in_room && !local ? app.web_invite_link() : std::string();
+    const bool has_web_invite = !web_link.empty();
     const float room_w = button_w("Комната");
     float right_w = btn;
     if (in_room) {
@@ -860,6 +862,9 @@ void draw_top_bar(app_t& app, main_ui_state_t& state, window_requests_t& request
         }
         if (!local) {
             right_w += gap + btn;
+            if (has_web_invite) {
+                right_w += gap + btn;
+            }
         }
     }
     const float right_x = ww - pad - right_w;
@@ -871,6 +876,14 @@ void draw_top_bar(app_t& app, main_ui_state_t& state, window_requests_t& request
             app.notify("Ссылка-приглашение скопирована", toast_level_t::success);
         }
         ImGui::SameLine(0, gap);
+        if (has_web_invite) {
+            const std::string web_tip = std::format("Скопировать веб-ссылку · {}", web_link);
+            if (icon_button("##copy_web_invite", icon_t::globe, {.m_tooltip = web_tip.c_str()})) {
+                ImGui::SetClipboardText(web_link.c_str());
+                app.notify("Веб-ссылка скопирована", toast_level_t::success);
+            }
+            ImGui::SameLine(0, gap);
+        }
     }
     if (owner) {
         if (ImGui::Button("Комната", ImVec2(room_w, btn))) {

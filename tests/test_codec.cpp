@@ -591,3 +591,23 @@ TEST_CASE("watch_progress round trip, validation and snapshot compatibility") {
     bad_snap["progress"][0]["pos"] = 0.0;
     CHECK_FALSE(parse_room_snapshot(bad_snap));
 }
+
+TEST_CASE("normalize_web_url validates and canonicalizes origins") {
+    CHECK(normalize_web_url("https://pshonhub.mooo.com") == "https://pshonhub.mooo.com");
+    CHECK(normalize_web_url("  https://pshonhub.mooo.com/  ") == "https://pshonhub.mooo.com");
+    CHECK(normalize_web_url("https://EXAMPLE.com:443/") == "https://example.com");
+    CHECK(normalize_web_url("https://EXAMPLE.com:8443/") == "https://example.com:8443");
+    CHECK(normalize_web_url("http://127.0.0.1:8080") == "http://127.0.0.1:8080");
+    CHECK(normalize_web_url("http://localhost:80/") == "http://localhost");
+    CHECK(normalize_web_url("http://[::1]:3000/") == "http://[::1]:3000");
+
+    CHECK_FALSE(normalize_web_url(""));
+    CHECK_FALSE(normalize_web_url("http://example.com"));
+    CHECK_FALSE(normalize_web_url("https://user@example.com"));
+    CHECK_FALSE(normalize_web_url("https://@example.com"));
+    CHECK_FALSE(normalize_web_url("https://example.com?a=1"));
+    CHECK_FALSE(normalize_web_url("https://example.com#frag"));
+    CHECK_FALSE(normalize_web_url("https://example.com/r/123"));
+    CHECK_FALSE(normalize_web_url("javascript:alert(1)"));
+    CHECK_FALSE(normalize_web_url("https://example.com/" + std::string(limits::k_max_web_url, 'a')));
+}

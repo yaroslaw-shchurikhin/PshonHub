@@ -1529,3 +1529,60 @@ TEST_CASE("watch progress end-to-end across switching, reconnect and forget") {
     pump_until(main, [] { return false; }, std::chrono::milliseconds(100));
     server_io.run_sync([&] { server.reset(); });
 }
+
+TEST_CASE("server web_url is exposed via welcome and cleared when absent") {
+    task_queue_t main;
+    io_thread_t server_io;
+    io_thread_t client_io;
+
+    auto start_server = [&](std::string web_url) {
+        server::server_config_t config;
+        config.m_listen_address = "127.0.0.1";
+        config.m_port = 0;
+        config.m_service.m_web_url = std::move(web_url);
+        std::unique_ptr<server::ws_server_t> server;
+        uint16_t port = 0;
+        server_io.run_sync([&] {
+            server = std::make_unique<server::ws_server_t>(server_io.io(), config);
+            port = server->start();
+        });
+        REQUIRE(port != 0);
+        return std::pair{std::move(server), "ws://127.0.0.1:" + std::to_string(port) + "/ws"};
+    };
+
+    auto [srv1, url1] = start_server("https://pshonhub.mooo.com/");
+    auto [srv2, url2] = start_server("");
+
+    worker_pool_t pool(1);
+    media::source_registry_t registry;
+    registry.add(std::make_unique<fake_source_t>());
+    participant_t alice(main, registry, pool);
+
+    alice.m_room.connect(url1, [&](client::transport_t::callbacks_t cb) {
+        return client::make_ws_transport(client_io.io(), main, url1, std::nullopt, std::move(cb));
+    }, "Alice");
+    alice.m_room.create_room({.m_name = "Web"});
+    REQUIRE(pump_until(main, [&] { return alice.m_room.in_room(); }, std::chrono::seconds(5), [&] { alice.tick(); }));
+    CHECK(alice.m_room.web_url() == "https://pshonhub.mooo.com");
+    CHECK(client::make_web_invite_link(alice.m_room.web_url(), alice.m_room.room().m_room_id) ==
+          "https://pshonhub.mooo.com/r/" + alice.m_room.room().m_room_id);
+
+    alice.m_room.connect(url2, [&](client::transport_t::callbacks_t cb) {
+        return client::make_ws_transport(client_io.io(), main, url2, std::nullopt, std::move(cb));
+    }, "Alice");
+    alice.m_room.create_room({.m_name = "NoWeb"});
+    REQUIRE(pump_until(main, [&] { return alice.m_room.in_room(); }, std::chrono::seconds(5), [&] { alice.tick(); }));
+    CHECK(alice.m_room.web_url().empty());
+
+    alice.m_room.disconnect();
+    main.drain();
+    server_io.run_sync([&] {
+        srv1->stop();
+        srv2->stop();
+    });
+    pump_until(main, [] { return false; }, std::chrono::milliseconds(100));
+    server_io.run_sync([&] {
+        srv1.reset();
+        srv2.reset();
+    });
+}

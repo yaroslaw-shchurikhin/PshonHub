@@ -37,6 +37,7 @@ struct join_target_t {
 // Разбор ссылки-приглашения: pshonhub://join?server=...&room=..., ws(s)://host/ws?room=..., или id.
 std::optional<join_target_t> parse_join_target(std::string_view text);
 std::string make_invite_link(std::string_view server, std::string_view room);
+std::string make_web_invite_link(std::string_view web_url, std::string_view room);
 std::string make_companion_link(std::string_view server, std::string_view code);
 
 struct companion_code_t {
@@ -169,6 +170,7 @@ public:
     bool in_room() const { return m_in_room; }
     bool is_local() const { return m_transport && m_transport->is_local(); }
     const std::string& server_label() const { return m_server_label; }
+    const std::string& web_url() const { return m_web_url; }
     const std::string& last_error() const { return m_last_close_reason; }
     const protocol::room_snapshot_t& room() const { return m_room; }
     const std::string& member_id() const { return m_member_id; }
@@ -192,6 +194,7 @@ public:
 
 private:
     std::vector<std::string> m_server_features;
+    std::string m_web_url;
     companion_code_t m_companion_code;
     void open_transport();
     void on_open();

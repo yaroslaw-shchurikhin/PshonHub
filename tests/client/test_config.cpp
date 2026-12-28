@@ -97,6 +97,25 @@ TEST_CASE("join targets and invite links") {
     REQUIRE(t);
     CHECK(t->m_server == "ws://host:8787/ws");
     CHECK_FALSE(client::parse_join_target("bad room!"));
+
+    CHECK(client::make_web_invite_link("https://pshonhub.mooo.com/", "ABC123def456") ==
+          "https://pshonhub.mooo.com/r/abc123def456");
+    CHECK(client::make_web_invite_link("http://insecure.example.com", "abc123").empty());
+    CHECK(client::make_web_invite_link("https://pshonhub.mooo.com", "bad room!").empty());
+
+    t = client::parse_join_target("https://pshonhub.mooo.com/r/1e81590d02b5");
+    REQUIRE(t);
+    CHECK(t->m_server == "wss://pshonhub.mooo.com/ws");
+    CHECK(t->m_room == "1e81590d02b5");
+
+    t = client::parse_join_target("http://127.0.0.1:8080/r/ABC123/");
+    REQUIRE(t);
+    CHECK(t->m_server == "ws://127.0.0.1:8080/ws");
+    CHECK(t->m_room == "abc123");
+
+    CHECK_FALSE(client::parse_join_target("https://pshonhub.mooo.com/r/bad!id"));
+    CHECK_FALSE(client::parse_join_target("https://pshonhub.mooo.com/other/abc123"));
+    CHECK_FALSE(client::parse_join_target("http://example.com/r/abc123"));
 }
 
 TEST_CASE("youtube sign-in browser setting accepts only known browsers") {

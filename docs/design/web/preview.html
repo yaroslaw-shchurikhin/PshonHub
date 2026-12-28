@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PshonHub · Макет веб-комнаты</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#090909;color:#fff;font:15px/1.5 system-ui}
+header,nav,footer{display:flex;align-items:center;justify-content:space-between;gap:8px}
+header{padding:12px 4vw;border-bottom:1px solid #292929}strong{font-size:21px;letter-spacing:-1px}
+b,.primary{color:black;background:#f90;font-weight:700}b{border-radius:5px;padding:0 4px}
+small,p{color:#bbb}button,input{font:inherit;color:inherit;background:#262626;border:0;border-radius:8px;min-height:44px;padding:0 14px}
+button{cursor:pointer}button:hover{filter:brightness(1.2)}
+form,aside{background:#161616;border:1px solid #303030;border-radius:16px;padding:20px}
+form{width:min(380px,92%);margin:14vh auto;padding:30px}
+input,form button{width:100%;margin-top:8px}form button{margin-top:22px}
+h1{font-size:24px;margin:6px 0 18px}
+main{width:min(1440px,94%);margin:4vh auto}
+article{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:20px}
+figure{margin:0;aspect-ratio:16/9;background:#000 url(../pshonhub-0.6/film-frame.jpg) center/cover;border-radius:12px;display:grid;place-items:center}
+footer{padding:12px 0}
+aside{min-width:0}li{padding:10px 0;border-bottom:1px solid #333;overflow-wrap:anywhere}
+li button{padding:0 10px;margin:6px 4px 0 0;min-height:34px}
+li.active{color:#f90}ol{padding-left:24px}
+select{font:inherit;background:#262626;color:white;padding:8px;border-radius:6px}
+footer{flex-wrap:wrap}progress{width:100%;accent-color:#f90}
+button:disabled{opacity:.42;cursor:default}
+@media(max-width:900px){article{grid-template-columns:1fr}main{margin:18px auto}aside{padding:12px}form{margin-top:9vh}}
+</style>
+<header><strong>Pshon<b>Hub</b></strong><small>Макет · без подключения</small><select id="role" aria-label="Права"><option>Управление и очередь</option><option>Только просмотр</option><option>Только очередь</option><option>Только управление</option></select><button hidden id="leave">Выйти</button></header>
+<form><small>PshonHub Web</small><h1>Вход в комнату</h1>
+<label>Ваше имя<input required maxlength="32" placeholder="Например, Саша" autocomplete="off"></label>
+<button class="primary">Войти в комнату</button></form>
+<main hidden>
+<nav><h1>Кино по пятницам</h1><p>Миша · Лена · <span id="person"></span> (вы)</p></nav>
+<article><div>
+<figure><button class="primary" id="start">▶ Смотреть со звуком</button></figure>
+<progress value="768" max="3600"></progress>
+<footer><button id="pause">Пауза</button><button id="seek">+10 с</button><span id="time"></span><button id="sound">Включить звук</button></footer>
+<h2 id="title"></h2><p id="state" aria-live="polite">Вы начнёте с текущего момента комнаты.</p>
+</div>
+<aside><nav><strong>Очередь</strong><small id="count"></small></nav>
+<div id="entry"><input id="url" type="url" placeholder="Ссылка на видео" aria-label="Ссылка на видео"><button class="primary" id="add">Добавить в конец</button></div>
+<ol></ol></aside></article></main>
+<script>
+const el=s=>document.querySelector(s)
+let items=[{name:'YouTube · Ночной рейс'},{name:'Twitch · канал',live:true},{name:'Kick · канал',live:true},{name:'Kodik · Серия 2'}]
+let current=items[0], pos=768, audio=false, paused=false
+function render(){
+  const role=el('#role').selectedIndex
+  const queue=role===0||role===2, control=role===0||role===3
+  el('#entry').hidden=!queue
+  el('#count').textContent=items.length
+  el('#title').textContent=current.name
+  el('#pause').textContent=paused?'Продолжить':'Пауза'
+  el('#pause').disabled=el('#seek').disabled=!control||!!current.live
+  el('progress').hidden=!!current.live
+  el('progress').value=pos
+  el('#time').textContent=current.live?'В эфире':Math.floor(pos/60)+':'+String(pos%60).padStart(2,'0')+' / 60:00'
+  el('#sound').textContent=audio?'Выключить звук':'Включить звук'
+  el('ol').replaceChildren()
+  items.forEach((item,i)=>{
+    const row=document.createElement('li')
+    row.textContent=item.name
+    if(item===current)row.className='active'
+    row.append(document.createElement('br'))
+    function action(label,fn){
+      const button=document.createElement('button')
+      button.textContent=label
+      button.onclick=()=>{fn();render()}
+      row.append(button)
+    }
+    if(queue&&control&&item!==current)action('Включить',()=>{
+      current=item;pos=0;paused=false
+      el('#state').textContent=item.live?'Прямой эфир · задержка индивидуальна':'Синхронно с комнатой'
+    })
+    if(queue&&i)action('↑ Выше',()=>items.splice(i-1,0,items.splice(i,1)[0]))
+    if(queue&&item!==current)action('Убрать',()=>items.splice(i,1))
+    el('ol').append(row)
+  })
+}
+el('form').onsubmit=e=>{
+  e.preventDefault()
+  el('#person').textContent=el('input').value
+  el('form').hidden=true
+  el('main').hidden=el('#leave').hidden=false
+  render()
+}
+el('#role').onchange=render
+el('#leave').onclick=()=>location.reload()
+el('#add').onclick=()=>{
+  const input=el('#url')
+  if(!input.value||!input.reportValidity())return
+  items.push({name:new URL(input.value).hostname||'Видео'})
+  input.value=''
+  render()
+}
+el('#pause').onclick=()=>{paused=!paused;render()}
+el('#seek').onclick=()=>{pos=Math.min(3600,pos+10);render()}
+el('#start').onclick=()=>{
+  el('#start').hidden=true
+  audio=true
+  el('#state').textContent='Синхронно с комнатой'
+  render()
+}
+el('#sound').onclick=()=>{audio=!audio;render()}
+</script>
+</html>
